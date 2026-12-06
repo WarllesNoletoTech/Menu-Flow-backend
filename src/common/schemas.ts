@@ -307,6 +307,8 @@ export class Order {
   @Prop({ default: 0 }) deliveryFee!: number;
   @Prop({ default: 0, min: 0 }) deliveryFeeCents!: number;
   @Prop({ default: 0, min: 0 }) customerServiceFeeCents!: number;
+  @Prop({ default: 0, min: 0, validate: Number.isSafeInteger, immutable: true })
+  developmentFeeCents!: number;
   @Prop({ default: 0 }) discount!: number;
   @Prop({ default: 0, min: 0 }) discountCents!: number;
   @Prop({ required: true }) total!: number;

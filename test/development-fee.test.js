@@ -1,11 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { Types } = require('mongoose');
 const { DevelopmentFeeService } = require('../dist/development-fee/development-fee.service');
 
 const FIRST_ADMIN = { id: '000000000000000000000001', name: 'Ana', role: 'SUPER_ADMIN' };
 const SECOND_ADMIN = { id: '000000000000000000000002', name: 'Bruno', role: 'SUPER_ADMIN' };
 
-function createService({ databaseError, admin = FIRST_ADMIN } = {}) {
+function createService({ databaseError, admin = FIRST_ADMIN, restaurantSettings } = {}) {
   const records = [];
   let duplicateInserts = 0;
 
@@ -40,8 +41,41 @@ function createService({ databaseError, admin = FIRST_ADMIN } = {}) {
     profile: async id => id === SECOND_ADMIN.id ? SECOND_ADMIN : admin,
   };
 
-  return { service: new DevelopmentFeeService(revisions, auth), records, duplicateInserts: () => duplicateInserts };
+  return { service: new DevelopmentFeeService(revisions, auth, restaurantSettings), records, duplicateInserts: () => duplicateInserts };
 }
+
+test('order eligibility uses tenant settings and an explicit server-side source', async () => {
+  const restaurantId = new Types.ObjectId();
+  let lookupCount = 0;
+  let settings = null;
+  const restaurantSettings = {
+    findById(id) {
+      assert.equal(id, restaurantId);
+      lookupCount += 1;
+      return {
+        select() { return this; },
+        lean() { return this; },
+        async exec() { return settings; },
+      };
+    },
+  };
+  const { service } = createService({ restaurantSettings });
+
+  for (const source of ['IFOOD', 'WAITER', 'TABLE', 'POS']) {
+    assert.equal(await service.getOrderFeeCents(restaurantId, source), 0);
+  }
+  assert.equal(lookupCount, 0);
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'WEB'), 0);
+  settings = { developmentFeeEnabled: false, developmentFeeMode: 'ALL_DIGITAL', aiEnabled: true };
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'AI'), 0);
+  settings = { developmentFeeEnabled: true, developmentFeeMode: 'AI_ONLY' };
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'WEB'), 0);
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'AI'), 100);
+  settings.developmentFeeMode = 'ALL_DIGITAL';
+  await service.updateAmount(175, FIRST_ADMIN.id);
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'WEB'), 175);
+  assert.equal(await service.getOrderFeeCents(restaurantId, 'AI'), 175);
+});
 
 test('the initial development fee is 100 cents without a synthetic administrator change', async () => {
   const { service, records } = createService();

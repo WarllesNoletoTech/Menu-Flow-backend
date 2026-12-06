@@ -404,6 +404,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
           deliveryFeeCents: order.deliveryFeeCents ?? Math.round(Number(order.deliveryFee || 0) * 100),
           customerServiceFeeCents: order.customerServiceFeeCents ?? 0,
           discountCents: order.discountCents ?? Math.round(Number(order.discount || 0) * 100),
+          // The courier collects the checkout total. Courier payout uses Rappidex's own delivery rate.
           totalCents: order.totalCents ?? Math.round(Number(order.total || 0) * 100),
           paymentMethod: order.paymentMethod,
           needsChange: order.needsChange,

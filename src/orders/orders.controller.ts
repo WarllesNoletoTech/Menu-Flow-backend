@@ -1,14 +1,61 @@
-import { Body, Controller, Get, Headers, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Type } from 'class-transformer';
-import { ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsObject, IsOptional, IsString, Matches, MaxLength, Min, ValidateNested } from 'class-validator';
-import { JwtGuard } from '../auth/jwt.guard'; import { OptionalJwtGuard } from '../auth/optional-jwt.guard'; import { Role } from '../common/roles'; import { Roles, RolesGuard } from '../common/roles.guard'; import { TenantGuard } from '../common/tenant.guard'; import { CheckoutInput, OrdersService } from './orders.service';
+import { ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
+import { JwtGuard } from '../auth/jwt.guard'; import { OptionalJwtGuard } from '../auth/optional-jwt.guard'; import { Role } from '../common/roles'; import { Roles, RolesGuard } from '../common/roles.guard'; import { TenantGuard } from '../common/tenant.guard'; import { OrdersService } from './orders.service';
 class AddonSelectionDto { @IsMongoId() groupId!: string; @IsMongoId() addonId!: string; }
 class CheckoutItemDto { @IsMongoId() productId!: string; @IsInt() @Min(1) quantity!: number; @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => AddonSelectionDto) addons?: AddonSelectionDto[]; @IsOptional() @IsArray() @IsString({ each: true }) addonNames?: string[]; @IsOptional() @IsString() @MaxLength(500) observation?: string; }
-class CreateOrderDto { @IsString() customerName!: string; @IsString() phone!: string; @IsIn(['DELIVERY', 'PICKUP']) fulfillment!: 'DELIVERY'|'PICKUP'; @IsIn(['PIX','CASH','CREDIT_CARD','DEBIT_CARD']) paymentMethod!: string; @IsOptional() @IsMongoId() deliveryZoneId?: string; @IsOptional() @IsObject() address?: Record<string,string>; @IsOptional() @IsBoolean() needsChange?: boolean; @IsOptional() @IsInt() @Min(0) changeForCents?: number; @IsOptional() @IsString() couponCode?: string; @IsArray() @ArrayMinSize(1) @ValidateNested({each:true}) @Type(()=>CheckoutItemDto) items!: CheckoutItemDto[]; }
+const checkoutPaymentMethods = ['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD'];
+
+class CheckoutPricingDto {
+  @IsIn(['DELIVERY', 'PICKUP']) fulfillment!: 'DELIVERY' | 'PICKUP';
+  @IsOptional() @IsMongoId() deliveryZoneId?: string;
+  @IsOptional() @IsObject() address?: Record<string, string>;
+  @IsOptional() @IsString() couponCode?: string;
+  @IsArray() @ArrayMinSize(1) @ValidateNested({ each: true }) @Type(() => CheckoutItemDto)
+  items!: CheckoutItemDto[];
+}
+
+class QuoteOrderDto extends CheckoutPricingDto {
+  @IsOptional() @IsIn(checkoutPaymentMethods) paymentMethod?: string;
+}
+
+class ConfirmedPricingDto {
+  @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) developmentFeeCents!: number;
+  @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) totalCents!: number;
+}
+
+class CreateOrderDto extends CheckoutPricingDto {
+  @IsString() customerName!: string;
+  @IsString() phone!: string;
+  @IsIn(checkoutPaymentMethods) paymentMethod!: string;
+  @IsOptional() @IsBoolean() needsChange?: boolean;
+  @IsOptional() @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) changeForCents?: number;
+  @ValidateIf((_, value) => value !== undefined) @IsObject() @ValidateNested() @Type(() => ConfirmedPricingDto)
+  confirmedPricing?: ConfirmedPricingDto;
+}
 class UpdateOrderStatusDto { @IsIn(['ACCEPTED','PREPARING','READY','DELIVERED_TO_TABLE','OUT_FOR_DELIVERY','COMPLETED','REJECTED','CANCELLED']) status!: string; @IsOptional() @IsString() @MaxLength(500) reason?: string; }
 class OrderListQueryDto { @IsOptional() @IsIn(['pending','in_progress','completed','cancelled']) group?: string; @IsOptional() @Type(()=>Number) @IsInt() @Min(1) page?: number; @IsOptional() @Type(()=>Number) @IsInt() @Min(1) limit?: number; @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) start?: string; @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) end?: string; }
 class AdminOrderListQueryDto extends OrderListQueryDto { @IsOptional() @IsString() city?: string; @IsOptional() @Matches(/^[A-Za-z]{2}$/) state?: string; }
-@Controller('restaurants/:restaurantId/orders') export class OrdersController { constructor(private readonly orders:OrdersService){} @Post() @UseGuards(OptionalJwtGuard) create(@Param('restaurantId') id:string,@Body() body:CreateOrderDto,@Req() req:{user?:{sub:string;role:Role}},@Headers('idempotency-key') key?:string){return this.orders.create(id,body as CheckoutInput,req.user?.sub,key?.slice(0,128));} @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)} @Patch(':orderId/status') @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN,Role.SUPER_ADMIN) update(@Param('restaurantId') rid:string,@Param('orderId') oid:string,@Body() body:UpdateOrderStatusDto,@Req() req:{user:{sub:string}}){return this.orders.updateStatus(rid,oid,body.status,req.user.sub,body.reason)} }
+@Controller('restaurants/:restaurantId/orders')
+export class OrdersController {
+  constructor(private readonly orders: OrdersService) {}
+
+  @Post('quote')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  quote(@Param('restaurantId') id: string, @Body() body: QuoteOrderDto) {
+    return this.orders.quote(id, body);
+  }
+
+  @Post()
+  @UseGuards(OptionalJwtGuard)
+  create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user?: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
+    return this.orders.create(id, body, req.user?.sub, key?.slice(0, 128));
+  }
+
+  @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}
+  @Patch(':orderId/status') @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN,Role.SUPER_ADMIN) update(@Param('restaurantId') rid:string,@Param('orderId') oid:string,@Body() body:UpdateOrderStatusDto,@Req() req:{user:{sub:string}}){return this.orders.updateStatus(rid,oid,body.status,req.user.sub,body.reason)}
+}
 @Controller('admin/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.SUPER_ADMIN) export class AdminOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Query() query:AdminOrderListQueryDto){return this.orders.listAdminGrouped(query.group??'pending',query.page,query.limit,query.start,query.end,query.city,query.state)} }
 @Controller('customer/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.CUSTOMER) export class CustomerOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{sub:string}}){return this.orders.forCustomer(req.user.sub)} @Patch(':orderId/cancel') cancel(@Req() req:{user:{sub:string}},@Param('orderId') id:string,@Body() body:{reason?:string}){return this.orders.cancelByCustomer(req.user.sub,id,body.reason)} }
 @Controller('track/orders') export class PublicOrderController { constructor(private readonly orders:OrdersService){} @Get(':orderNumber/:token') get(@Param('orderNumber') number:string,@Param('token') token:string){return this.orders.publicOrder(number,token)} }

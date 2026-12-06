@@ -5,7 +5,6 @@ import { AuditLog, AuditLogSchema, DeliveryZone, DeliveryZoneSchema, Establishme
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 import { LocationsModule } from '../locations/locations.module';
 import { PublicRestaurantsController } from './public-restaurants.controller';
-import { RestaurantDevelopmentSettings, RestaurantDevelopmentSettingsSchema } from './restaurant-development-settings.schema';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 
@@ -14,7 +13,6 @@ import { RestaurantsService } from './restaurants.service';
     { name: Restaurant.name, schema: RestaurantSchema },
     { name: EstablishmentTypeDefinition.name, schema: EstablishmentTypeDefinitionSchema },
     { name: RestaurantSettings.name, schema: RestaurantSettingsSchema },
-    { name: RestaurantDevelopmentSettings.name, schema: RestaurantDevelopmentSettingsSchema },
     { name: AuditLog.name, schema: AuditLogSchema },
     { name: DeliveryZone.name, schema: DeliveryZoneSchema },
     { name: Payment.name, schema: PaymentSchema },

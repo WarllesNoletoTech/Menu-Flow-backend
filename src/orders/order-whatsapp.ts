@@ -12,6 +12,7 @@ export type WhatsAppOrder = {
   subtotalCents: number;
   deliveryFeeCents: number;
   customerServiceFeeCents?: number;
+  developmentFeeCents?: number;
   discountCents: number;
   totalCents: number;
   items: Array<{
@@ -124,10 +125,12 @@ export function buildOrderWhatsAppMessage(
   );
   if ((order.customerServiceFeeCents ?? 0) > 0)
     lines.push(`Taxa de serviço Menu Flow: ${money(order.customerServiceFeeCents ?? 0)}`);
+  if (order.developmentFeeCents && order.developmentFeeCents > 0)
+    lines.push(`Taxa de desenvolvimento: ${money(order.developmentFeeCents)}`);
   if (order.discountCents)
     lines.push(`Desconto: -${money(order.discountCents)}`);
   lines.push(
-    `Total pago pelo cliente: ${money(order.totalCents)}`,
+    `Total do pedido: ${money(order.totalCents)}`,
     "",
     "Status: Aguardando aceitação.",
   );

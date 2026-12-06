@@ -3,22 +3,40 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AuthService } from '../auth/auth.service';
 import { Role } from '../common/roles';
+import { DevelopmentFeeMode, RestaurantDevelopmentSettings } from '../restaurants/restaurant-development-settings.schema';
 import { DevelopmentFeeRevision } from './development-fee.schema';
 
 const INITIAL_AMOUNT_CENTS = 100;
 const HISTORY_PAGE_SIZE = 25;
 const MAX_UPDATE_ATTEMPTS = 10;
 
+type OrderSource = 'WEB' | 'AI' | 'IFOOD' | 'WAITER' | 'TABLE' | 'POS';
+
 @Injectable()
 export class DevelopmentFeeService {
   constructor(
     @InjectModel(DevelopmentFeeRevision.name) private readonly revisions: Model<DevelopmentFeeRevision>,
     private readonly auth: AuthService,
+    @InjectModel(RestaurantDevelopmentSettings.name) private readonly restaurantSettings: Model<RestaurantDevelopmentSettings>,
   ) {}
 
   async getAmountCents(): Promise<number> {
     const latest = await this.latestRevision();
     return latest?.amountCents ?? INITIAL_AMOUNT_CENTS;
+  }
+
+  async getOrderFeeCents(restaurantId: Types.ObjectId, source: OrderSource): Promise<number> {
+    if (source !== 'WEB' && source !== 'AI') return 0;
+
+    const settings = await this.restaurantSettings.findById(restaurantId)
+      .select('developmentFeeEnabled developmentFeeMode')
+      .lean()
+      .exec();
+    if (!settings?.developmentFeeEnabled) return 0;
+    if (settings.developmentFeeMode !== DevelopmentFeeMode.ALL_DIGITAL &&
+        !(settings.developmentFeeMode === DevelopmentFeeMode.AI_ONLY && source === 'AI')) return 0;
+
+    return this.getAmountCents();
   }
 
   async getSettings(before?: number) {

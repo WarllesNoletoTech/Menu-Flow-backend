@@ -15,7 +15,7 @@ test('persiste pagamento no tenant e o contrato público devolve apenas métodos
     find(filter) { return query(stored.filter(item => item.active && item.restaurantId.equals(filter.restaurantId))); },
   };
   const zones = { find: () => query([]) };
-  const service = new RestaurantsService(restaurants, settings, {}, {}, zones, payments, {}, {});
+  const service = new RestaurantsService(restaurants, settings, {}, {}, zones, payments, {}, {}, {}, { getOrderFeeCents: async () => 0 });
   const saved = await service.savePaymentMethod(restaurantId.toString(), { method: 'CASH', name: 'Dinheiro', active: true });
   assert.equal(saved.method, 'CASH');
   const publicRestaurant = await service.bySlug('loja');

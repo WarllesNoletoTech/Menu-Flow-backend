@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
   Optional,
@@ -30,6 +31,7 @@ import { zonedDateRange, type ZonedRange } from "../common/date-range";
 import { RappidexIntegrationService } from "../integrations/rappidex.service";
 import { applyAddonPricing } from "./addon-pricing";
 import { NotificationsService } from "../notifications/notifications.service";
+import { DevelopmentFeeService } from "../development-fee/development-fee.service";
 
 export type CheckoutItem = {
   productId: string;
@@ -38,17 +40,22 @@ export type CheckoutItem = {
   addonNames?: string[];
   observation?: string;
 };
-export type CheckoutInput = {
-  customerName: string;
-  phone: string;
+type CheckoutPricingInput = {
   fulfillment: "DELIVERY" | "PICKUP";
-  paymentMethod: string;
+  paymentMethod?: string;
   deliveryZoneId?: string;
   address?: Record<string, string>;
-  needsChange?: boolean;
-  changeForCents?: number;
   couponCode?: string;
   items: CheckoutItem[];
+};
+type CheckoutSource = 'WEB' | 'AI';
+export type CheckoutInput = CheckoutPricingInput & {
+  customerName: string;
+  phone: string;
+  paymentMethod: string;
+  needsChange?: boolean;
+  changeForCents?: number;
+  confirmedPricing?: { developmentFeeCents: number; totalCents: number };
 };
 export type TableOrderInput = {
   tableId: string;
@@ -90,7 +97,7 @@ export function expectedChangeCents(
     return undefined;
   }
   if (!needsChange) return undefined;
-  if (!Number.isInteger(changeForCents) || changeForCents! < totalCents)
+  if (!Number.isSafeInteger(changeForCents) || changeForCents! < totalCents)
     throw new BadRequestException(
       "O valor para troco não pode ser menor que o total do pedido.",
     );
@@ -102,12 +109,14 @@ export function calculateOrderTotalCents(
   deliveryFeeCents: number,
   discountCents: number,
   customerServiceFeeCents: number,
+  developmentFeeCents = 0,
 ) {
   return (
-    subtotalCents +
-    deliveryFeeCents -
+    subtotalCents -
     discountCents +
-    customerServiceFeeCents
+    deliveryFeeCents +
+    customerServiceFeeCents +
+    developmentFeeCents
   );
 }
 
@@ -194,28 +203,17 @@ export class OrdersService {
     private readonly config: ConfigService,
     private readonly notifications: NotificationsService,
     @Optional()
-    private readonly rappidex?: RappidexIntegrationService,
+    @Inject(RappidexIntegrationService)
+    private readonly rappidex: RappidexIntegrationService | undefined,
+    private readonly developmentFee: DevelopmentFeeService,
   ) {}
 
-  async create(
-    restaurantId: string,
-    input: CheckoutInput,
-    customerId?: string,
-    idempotencyKey?: string,
-  ) {
-    if (!Types.ObjectId.isValid(restaurantId))
-      throw new NotFoundException("Estabelecimento não encontrado.");
-    const rid = new Types.ObjectId(restaurantId);
-    const authenticatedCustomerId = customerId ? this.objectId(customerId, "Cliente autenticado inválido.") : undefined;
-    if (idempotencyKey) {
-      const existing = await this.orders
-        .findOne({ restaurantId: rid, idempotencyKey })
-        .lean();
-      if (existing) {
-        const restaurant = await this.restaurants.findById(rid).lean();
-        return this.checkoutResponse(existing, restaurant!);
-      }
-    }
+  async quote(restaurantId: string, input: CheckoutPricingInput, source: CheckoutSource = 'WEB') {
+    const rid = this.objectId(restaurantId, "Estabelecimento não encontrado.", true);
+    return (await this.priceCheckout(rid, input, source)).pricing;
+  }
+
+  private async priceCheckout(rid: Types.ObjectId, input: CheckoutPricingInput, source: CheckoutSource) {
     const [restaurant, settings] = await Promise.all([
       this.restaurants.findById(rid).lean(),
       this.settings.findOne({ restaurantId: rid }).lean(),
@@ -237,28 +235,31 @@ export class OrdersService {
     if (input.fulfillment === "DELIVERY" && !settings?.deliveryEnabled)
       throw new BadRequestException("Entrega não está disponível.");
     if (
-      !(await this.payments.exists({
+      input.paymentMethod !== undefined && !(await this.payments.exists({
         restaurantId: rid,
         method: input.paymentMethod,
         active: true,
       }))
     )
       throw new BadRequestException("Forma de pagamento indisponível.");
-    if (!input.customerName?.trim() || !input.phone?.trim())
-      throw new BadRequestException("Nome e telefone são obrigatórios.");
-    let deliveryAddress: Record<string, string> | undefined;
+    let neighborhood: string | undefined;
     if (input.fulfillment === "DELIVERY") {
-      this.validateAddress(input.address);
       if (!restaurant.city?.trim() || !restaurant.state?.trim())
         throw new BadRequestException(
           "A cidade e a UF do estabelecimento precisam estar configuradas para entrega.",
         );
-      if (!addressBelongsToRestaurant(input.address!, restaurant)) {
-        throw new BadRequestException(
-          `Este estabelecimento realiza entregas somente em ${restaurant.city} - ${restaurant.state.toUpperCase()}.`,
-        );
+      if (input.address) {
+        const value = input.address.neighborhood;
+        if (typeof value !== "string" || !value.trim() || value.trim().length > 100)
+          throw new BadRequestException("Informe um bairro válido para a entrega.");
+        if (!addressBelongsToRestaurant(input.address, restaurant))
+          throw new BadRequestException(
+            `Este estabelecimento realiza entregas somente em ${restaurant.city} - ${restaurant.state.toUpperCase()}.`,
+          );
+        neighborhood = value.trim();
+      } else if (!input.deliveryZoneId) {
+        throw new BadRequestException("Informe o bairro ou selecione uma região de entrega.");
       }
-      deliveryAddress = deliveryAddressSnapshot(input.address!, restaurant);
     }
 
     const productIds = input.items.map(({ productId }) => productId);
@@ -375,7 +376,7 @@ export class OrdersService {
       );
     let deliveryFeeCents = 0;
     if (input.fulfillment === "DELIVERY") {
-      const neighborhood = deliveryAddress!.neighborhood;
+      const neighborhoodPattern = new RegExp(`^${escapeRegex(neighborhood ?? "")}$`, "i");
       const zone = input.deliveryZoneId
         ? await this.zones
             .findOne({
@@ -392,11 +393,11 @@ export class OrdersService {
                 { coverageType: DeliveryCoverageType.ALL },
                 {
                   coverageType: DeliveryCoverageType.SPECIFIC,
-                  name: new RegExp(`^${escapeRegex(neighborhood)}$`, "i"),
+                  name: neighborhoodPattern,
                 },
                 {
                   coverageType: { $exists: false },
-                  name: new RegExp(`^${escapeRegex(neighborhood)}$`, "i"),
+                  name: neighborhoodPattern,
                 },
               ],
             })
@@ -405,7 +406,7 @@ export class OrdersService {
         throw new BadRequestException(
           "Este endereço está fora da área de entrega deste estabelecimento.",
         );
-      if (!zoneMatchesNeighborhood(zone, neighborhood))
+      if (neighborhood !== undefined && !zoneMatchesNeighborhood(zone, neighborhood))
         throw new BadRequestException(
           "A região selecionada não corresponde ao bairro informado.",
         );
@@ -426,15 +427,58 @@ export class OrdersService {
       discountCents = Math.min(discountCents, subtotalCents);
       couponId = coupon._id;
     }
-    // The backend defines the order's only Menu Flow fee and stores a snapshot.
-    // Values sent by checkout are intentionally not part of CheckoutInput.
     const customerServiceFeeCents = MENU_FLOW_ORDER_SERVICE_FEE_CENTS;
+    const developmentFeeCents = await this.developmentFee.getOrderFeeCents(rid, source);
     const totalCents = calculateOrderTotalCents(
       subtotalCents,
       deliveryFeeCents,
       discountCents,
       customerServiceFeeCents,
+      developmentFeeCents,
     );
+
+    const pricing = { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents };
+    if (Object.values(pricing).some(amount => !Number.isSafeInteger(amount) || amount < 0))
+      throw new BadRequestException("Não foi possível calcular um total válido para este pedido.");
+    return { restaurant, items, couponId, pricing };
+  }
+
+  async create(
+    restaurantId: string,
+    input: CheckoutInput,
+    customerId?: string,
+    idempotencyKey?: string,
+    source: CheckoutSource = 'WEB',
+  ) {
+    const rid = this.objectId(restaurantId, "Estabelecimento não encontrado.", true);
+    const authenticatedCustomerId = customerId ? this.objectId(customerId, "Cliente autenticado inválido.") : undefined;
+    const retryFilter = idempotencyKey ? {
+      restaurantId: rid,
+      idempotencyKey,
+      customerId: authenticatedCustomerId ? { $in: [authenticatedCustomerId, authenticatedCustomerId.toHexString()] } : null,
+    } : undefined;
+    if (retryFilter) {
+      const existing = await this.orders.findOne(retryFilter).lean();
+      if (existing) {
+        const restaurant = await this.restaurants.findById(rid).lean();
+        return this.checkoutResponse(existing, restaurant!);
+      }
+    }
+    if (!input.customerName?.trim() || !input.phone?.trim())
+      throw new BadRequestException("Nome e telefone são obrigatórios.");
+    if (input.fulfillment === "DELIVERY") this.validateAddress(input.address);
+
+    const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source);
+    const { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents } = pricing;
+    const confirmation = input.confirmedPricing;
+    if (confirmation ? confirmation.developmentFeeCents !== developmentFeeCents || confirmation.totalCents !== totalCents : developmentFeeCents > 0)
+      throw new ConflictException({
+        code: "CHECKOUT_QUOTE_CHANGED",
+        message: "Revise o resumo atualizado e confirme o pedido novamente.",
+        quote: pricing,
+      });
+
+    const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
     const needsChange =
       input.paymentMethod === "CASH" && Boolean(input.needsChange);
     const calculatedChangeCents = expectedChangeCents(
@@ -471,6 +515,7 @@ export class OrdersService {
             deliveryFee: deliveryFeeCents / 100,
             deliveryFeeCents,
             customerServiceFeeCents,
+            developmentFeeCents,
             discount: discountCents / 100,
             discountCents,
             total: totalCents / 100,
@@ -533,11 +578,12 @@ export class OrdersService {
       }).catch(() => undefined);
       return this.checkoutResponse(order.toObject(), restaurant);
     } catch (error) {
-      if ((error as { code?: number }).code === 11000 && idempotencyKey) {
-        const existing = await this.orders
-          .findOne({ restaurantId: rid, idempotencyKey })
-          .lean();
+      const mongoError = error as { code?: number; keyPattern?: Record<string, number> };
+      if (mongoError.code === 11000 && retryFilter) {
+        const existing = await this.orders.findOne(retryFilter).lean();
         if (existing) return this.checkoutResponse(existing, restaurant);
+        if (mongoError.keyPattern?.idempotencyKey === 1)
+          throw new ConflictException("Esta chave de confirmação já está em uso.");
       }
       throw error;
     }
@@ -580,6 +626,7 @@ export class OrdersService {
           deliveryFee: 0,
           deliveryFeeCents: 0,
           customerServiceFeeCents: 0,
+          developmentFeeCents: 0,
           discount: 0,
           discountCents: 0,
           total: subtotalCents / 100,
@@ -860,7 +907,12 @@ export class OrdersService {
     return order;
   }
   async cancelByCustomer(customerId: string, id: string, reason?: string) {
-    const order = await this.orders.findOne({ _id: id, customerId });
+    const orderId = this.objectId(id, "Pedido não encontrado.", true);
+    const ownerId = this.objectId(customerId, "Pedido não encontrado.", true);
+    const order = await this.orders.findOne({
+      _id: orderId,
+      customerId: { $in: [ownerId, ownerId.toHexString()] },
+    });
     if (!order) throw new NotFoundException("Pedido não encontrado.");
     if (order.status !== "PENDING")
       throw new ConflictException(

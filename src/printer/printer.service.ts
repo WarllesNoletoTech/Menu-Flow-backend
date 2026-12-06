@@ -54,6 +54,28 @@ export class PrinterService {
     return this.queueProductionOrder(actor.restaurantId, orderId, false);
   }
 
+  async queueDigitalReceiptForActor(actor: PrinterActor, orderId: string) {
+    const restaurantId = this.rid(actor);
+    const orderObjectId = this.oid(orderId, 'Pedido não encontrado.');
+    const settings = await this.settings.findOne({ restaurantId }).lean();
+    if (!settings?.printerEnabled) return { queued: false, reason: 'PRINTER_DISABLED' };
+
+    const [order, restaurant] = await Promise.all([
+      this.orders.findOne({ _id: orderObjectId, restaurantId, fulfillment: { $in: ['DELIVERY', 'PICKUP'] } }).lean(),
+      this.restaurants.findById(restaurantId).select('name tradeName').lean(),
+    ]);
+    if (!order) throw new NotFoundException('Pedido digital não encontrado.');
+
+    const job = await this.createJob({
+      restaurantId,
+      printerRole: 'CASHIER',
+      type: 'ORDER_RECEIPT',
+      content: this.digitalReceiptContent(order, restaurant?.tradeName || restaurant?.name || 'Menu Flow', settings.printerPaperWidth ?? 80),
+      payload: { orderId: order._id.toString(), orderNumber: order.orderNumber },
+    });
+    return { queued: true, jobId: job._id.toString() };
+  }
+
   async queueOrderSectorForActor(actor: PrinterActor, orderId: string, sectorValue: string) {
     await this.assertPrint(actor);
     const sector = sectorValue.toUpperCase();
@@ -276,6 +298,43 @@ export class PrinterService {
     }
     lines.push(this.hr(w), this.center(sector === 'BAR' ? 'BAR' : 'COZINHA', w), '', '');
     return lines.join('\n');
+  }
+
+  private digitalReceiptContent(order: Order, restaurantName: string, paper: 58 | 80) {
+    const width = paper === 58 ? 30 : 46;
+    const amount = (cents: number | undefined, legacy: number | undefined) => cents ?? Math.round((legacy ?? 0) * 100);
+    const paymentLabels: Record<string, string> = { PIX: 'Pix', CASH: 'Dinheiro', CREDIT_CARD: 'Cartão de crédito', DEBIT_CARD: 'Cartão de débito' };
+    const lines = [
+      this.center(restaurantName, width),
+      this.center('COMPROVANTE DO PEDIDO', width),
+      this.hr(width),
+      ...this.wrap(`Pedido: ${order.orderNumber ?? ''}`, width),
+      ...this.wrap(`Cliente: ${order.customerName}`, width),
+      `Modalidade: ${order.fulfillment === 'DELIVERY' ? 'Entrega' : 'Retirada'}`,
+      ...this.wrap(`Pagamento: ${paymentLabels[order.paymentMethod] ?? order.paymentMethod}`, width),
+    ];
+    if (order.status === 'CANCELLED') lines.push('Pedido cancelado');
+    if (order.status === 'REJECTED') lines.push('Pedido recusado');
+    lines.push(this.hr(width));
+    for (const item of order.items ?? []) {
+      lines.push(...this.wrap(`${item.quantity}x ${item.productName}`, width));
+      for (const addon of item.addons ?? []) lines.push(...this.wrap(`+ ${addon.name}`, width));
+    }
+
+    const discountCents = amount(order.discountCents, order.discount);
+    lines.push(
+      this.hr(width),
+      ...this.itemLine('Subtotal', this.money(amount(order.subtotalCents, order.subtotal)), width),
+      ...this.itemLine('Taxa de entrega', this.money(amount(order.deliveryFeeCents, order.deliveryFee)), width),
+    );
+    if (discountCents > 0) lines.push(...this.itemLine('Desconto', `-${this.money(discountCents)}`, width));
+    if (order.customerServiceFeeCents > 0) lines.push(...this.itemLine('Taxa de serviço Menu Flow', this.money(order.customerServiceFeeCents), width));
+    if (order.developmentFeeCents && order.developmentFeeCents > 0) lines.push(...this.itemLine('Taxa de desenvolvimento', this.money(order.developmentFeeCents), width));
+    lines.push(this.hr(width), ...this.itemLine('Total do pedido', this.money(amount(order.totalCents, order.total)), width));
+    if (order.needsChange && order.changeForCents !== undefined) lines.push(...this.itemLine('Troco para', this.money(order.changeForCents), width));
+    if (order.needsChange && order.expectedChangeCents !== undefined) lines.push(...this.itemLine('Troco', this.money(order.expectedChangeCents), width));
+    lines.push(this.hr(width), this.center('Sem valor fiscal', width), '', '');
+    return lines.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n');
   }
 
   private async billContent(rid: Types.ObjectId, session: any, paper: 58 | 80) {

@@ -11,14 +11,26 @@ function harness(overrides = {}, rappidex) {
   const orderId = new Types.ObjectId();
   const actorId = new Types.ObjectId();
   const published = [];
+  const filters = [];
   const order = {
     _id: orderId, restaurantId, status: 'PENDING', fulfillment: 'DELIVERY', statusHistory: [], customerId: new Types.ObjectId(),
     async save() {}, toJSON() { return { ...this }; }, ...overrides,
   };
-  const orders = { async findOne(filter) { harness.lastFilter = filter; return overrides.missing ? null : order; } };
+  const orders = {
+    async findOne(filter) {
+      harness.lastFilter = filter;
+      filters.push(filter);
+      if (overrides.missing) return null;
+      if (filter.customerId && !filter.customerId.$in.some(id => (
+        order.customerId instanceof Types.ObjectId ? id instanceof Types.ObjectId && order.customerId.equals(id) : id === order.customerId
+      ))) return null;
+      return order;
+    },
+  };
   const gateway = { publishOrderUpdated(...args) { published.push(args); } };
-  const service = new OrdersService(orders, {}, {}, {}, {}, {}, {}, {}, {}, gateway, undefined, rappidex);
-  return { service, order, restaurantId, orderId, actorId, published };
+  const notifications = { notifyOrderStatus: async () => {}, notifyOrderCancelled: async () => {} };
+  const service = new OrdersService(orders, {}, {}, {}, {}, {}, {}, {}, {}, gateway, undefined, notifications, rappidex);
+  return { service, order, restaurantId, orderId, actorId, published, filters };
 }
 
 test('PENDING -> ACCEPTED persists audit data and publishes the update', async () => {
@@ -82,6 +94,19 @@ test('Menu Flow keeps the order active when Rappidex refuses cancellation', asyn
   );
   assert.equal(h.order.status, 'ACCEPTED');
   assert.equal(h.published.length, 0);
+});
+
+test('customer cancellation recognizes the owner in both BSON ObjectId and legacy string orders', async () => {
+  const customerId = new Types.ObjectId();
+  for (const storedId of [customerId, customerId.toHexString()]) {
+    const h = harness({ customerId: storedId, developmentFeeCents: 125 });
+    await assert.rejects(h.service.cancelByCustomer(new Types.ObjectId().toHexString(), h.orderId.toHexString()), { status: 404 });
+    assert.equal(h.order.status, 'PENDING');
+    const result = await h.service.cancelByCustomer(customerId.toHexString(), h.orderId.toHexString());
+    assert.equal(result.status, 'CANCELLED');
+    assert.equal(result.developmentFeeCents, 125);
+    assert.deepEqual(h.filters[1], { _id: h.orderId, customerId: { $in: [customerId, customerId.toHexString()] } });
+  }
 });
 
 test('TenantGuard returns 403 when URL and authenticated tenant differ', () => {

@@ -22,7 +22,8 @@ test('public restaurant response carries enabled, available, and the active R$ 9
   const settings = { findOne: () => query({ restaurantId, pickupEnabled: true, deliveryEnabled: true, openingHours: week }) };
   const zones = { find: () => query([{ _id: new Types.ObjectId(), name: 'todos', active: true, fee: 9, feeCents: 900 }]) };
   const payments = { find: () => query([]) };
-  const value = await new RestaurantsService(restaurants, settings, {}, {}, zones, payments, {}, {}).bySlug('sabor-da-praca-teste');
+  const service = new RestaurantsService(restaurants, settings, {}, {}, zones, payments, {}, {}, {}, { getOrderFeeCents: async () => 0 });
+  const value = await service.bySlug('sabor-da-praca-teste');
   assert.equal(value.pickupEnabled, true); assert.equal(value.deliveryEnabled, true); assert.equal(value.deliveryAvailable, true);
   assert.equal(value.deliveryZones.length, 1); assert.equal(value.deliveryZones[0].feeCents, 900);
 });

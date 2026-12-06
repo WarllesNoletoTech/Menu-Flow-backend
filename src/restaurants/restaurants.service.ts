@@ -327,7 +327,34 @@ export class RestaurantsService {
     return { items: filtered.slice(start, start + query.limit), pagination: { page: query.page, limit: query.limit, total, pages: Math.ceil(total / query.limit) } };
   }
 
-  async bySlug(slug: string): Promise<Record<string, unknown>> { const restaurant = await this.restaurants.findOne({ slug, blocked: false }).select('name slug tradeName address city state mapUrl pickupInstructions logoUrl bannerUrl bannerDesktopUrl bannerMobileUrl description phone orderWhatsapp instagram establishmentType establishmentTypeId restaurantCategories timezone open blocked').lean(); if (!restaurant) throw new NotFoundException('Establishment not found'); const [resolvedRestaurant] = await this.resolveTypes([restaurant]); const [settings, deliveryZones, paymentMethods] = await Promise.all([this.settings.findOne({ restaurantId: restaurant._id }).select('openingHours minimumOrder minimumOrderCents pickupEnabled deliveryEnabled').lean(), this.deliveryZones.find({ restaurantId: restaurant._id, active: true }).select('name coverageType fee feeCents active').sort({ name: 1 }).lean(), this.payments.find({ restaurantId: restaurant._id, active: true }).select('name method active').sort({ method: 1 }).lean()]); const businessHours = settings?.openingHours ?? []; const delivery = deliveryAvailability(settings?.deliveryEnabled ?? false, deliveryZones.length); return { ...withResolvedType(resolvedRestaurant), timezone: restaurant.timezone || DEFAULT_TIMEZONE, deliveryZones, paymentMethods, pickupEnabled: settings?.pickupEnabled ?? true, ...delivery, minimumOrderCents: settings?.minimumOrderCents ?? Math.round((settings?.minimumOrder ?? 0) * 100), customerServiceFeeCents: MENU_FLOW_ORDER_SERVICE_FEE_CENTS, ...restaurantAvailability(businessHours, restaurant.timezone, restaurant.open, restaurant.blocked) }; }
+  async bySlug(slug: string): Promise<Record<string, unknown>> {
+    const restaurant = await this.restaurants.findOne({ slug, blocked: false })
+      .select('name slug tradeName address city state mapUrl pickupInstructions logoUrl bannerUrl bannerDesktopUrl bannerMobileUrl description phone orderWhatsapp instagram establishmentType establishmentTypeId restaurantCategories timezone open blocked')
+      .lean();
+    if (!restaurant) throw new NotFoundException('Establishment not found');
+
+    const [[resolvedRestaurant], settings, deliveryZones, paymentMethods, developmentFeeCents] = await Promise.all([
+      this.resolveTypes([restaurant]),
+      this.settings.findOne({ restaurantId: restaurant._id }).select('openingHours minimumOrder minimumOrderCents pickupEnabled deliveryEnabled').lean(),
+      this.deliveryZones.find({ restaurantId: restaurant._id, active: true }).select('name coverageType fee feeCents active').sort({ name: 1 }).lean(),
+      this.payments.find({ restaurantId: restaurant._id, active: true }).select('name method active').sort({ method: 1 }).lean(),
+      this.developmentFee.getOrderFeeCents(restaurant._id, 'WEB'),
+    ]);
+    const businessHours = settings?.openingHours ?? [];
+    const delivery = deliveryAvailability(settings?.deliveryEnabled ?? false, deliveryZones.length);
+    return {
+      ...withResolvedType(resolvedRestaurant),
+      timezone: restaurant.timezone || DEFAULT_TIMEZONE,
+      deliveryZones,
+      paymentMethods,
+      pickupEnabled: settings?.pickupEnabled ?? true,
+      ...delivery,
+      minimumOrderCents: settings?.minimumOrderCents ?? Math.round((settings?.minimumOrder ?? 0) * 100),
+      customerServiceFeeCents: MENU_FLOW_ORDER_SERVICE_FEE_CENTS,
+      developmentFeeCents,
+      ...restaurantAvailability(businessHours, restaurant.timezone, restaurant.open, restaurant.blocked),
+    };
+  }
   async ensureAcceptingOrders(restaurantId: string) { if (!Types.ObjectId.isValid(restaurantId)) throw new NotFoundException('Restaurant not found'); const restaurant = await this.restaurants.findOne({ _id: restaurantId, blocked: false }).lean(); if (!restaurant) throw new NotFoundException('Restaurant not found'); const settings = await this.settings.findOne({ restaurantId }).lean(); return { restaurant, settings }; }
   async update(id: string, input: RestaurantInput, actorRole: Role) {
     input.orderWhatsapp = normalizeBrazilianWhatsApp(input.orderWhatsapp);

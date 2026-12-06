@@ -24,7 +24,7 @@ function harness() {
     findOne: ({ restaurantId }) => query(settingsData.find((item) => item.restaurantId.equals(restaurantId)) || null),
   };
   const empty = { find: () => query([]) };
-  return new RestaurantsService(restaurants, settings, {}, {}, empty, empty, {}, {});
+  return new RestaurantsService(restaurants, settings, {}, {}, empty, empty, {}, {}, {}, { getOrderFeeCents: async () => 0 });
 }
 const params = { page: 1, limit: 12 };
 

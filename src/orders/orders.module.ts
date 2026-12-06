@@ -8,9 +8,10 @@ import { AuthModule } from '../auth/auth.module';
 import { IntegrationsModule } from '../integrations/integrations.module';
 import { OrdersRealtimeModule } from './orders-realtime.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 
 @Module({
-  imports: [AuthModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, MongooseModule.forFeature([
+  imports: [AuthModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
     { name: Order.name, schema: OrderSchema },
     { name: Category.name, schema: CategorySchema },
     { name: Product.name, schema: ProductSchema },

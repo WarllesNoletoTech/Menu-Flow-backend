@@ -1147,7 +1147,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           status: "COMPLETED",
           completedAt: { $gte: start, $lte: end },
         })
-        .select("orderNumber completedAt fulfillment paymentMethod items subtotal subtotalCents deliveryFee deliveryFeeCents discount discountCents total totalCents customerServiceFeeCents waiterId tableSessionId")
+        .select("orderNumber completedAt fulfillment paymentMethod items subtotal subtotalCents deliveryFee deliveryFeeCents discount discountCents total totalCents customerServiceFeeCents developmentFeeCents waiterId tableSessionId")
         .sort({ completedAt: 1 })
         .lean(),
       this.tableSessions
@@ -1163,7 +1163,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
             { status: "CANCELLED", cancelledAt: { $gte: start, $lte: end } },
           ],
         })
-        .select("orderNumber fulfillment total totalCents customerServiceFeeCents rejectionReason cancellationReason rejectedAt cancelledAt waiterId tableSessionId")
+        .select("orderNumber fulfillment total totalCents customerServiceFeeCents developmentFeeCents rejectionReason cancellationReason rejectedAt cancelledAt waiterId tableSessionId")
         .sort({ cancelledAt: -1, rejectedAt: -1 })
         .lean(),
       this.cashMovements
@@ -1231,7 +1231,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
     const productMap = new Map<string, { productName: string; quantity: number; productRevenueCents: number }>();
     const categoryMap = new Map<string, { categoryName: string; quantity: number; salesCents: number }>();
-    const paymentMap = new Map<string, { method: string; transactions: number; salesCents: number }>();
+    const paymentMap = new Map<string, { method: string; transactions: number; salesCents: number; developmentFeeCents: number; totalReceivedCents: number }>();
     const fulfillmentMap = new Map<string, { fulfillment: string; orders: number; salesCents: number }>();
     const dailyMap = new Map<string, { date: string; orders: number; salesCents: number }>();
     const hourlyMap = new Map<number, { hour: number; orders: number; salesCents: number }>();
@@ -1256,11 +1256,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       hourly.salesCents += amountCents;
       hourlyMap.set(hour, hourly);
     };
-    const addPayment = (method: string, amountCents: number) => {
+    const addPayment = (method: string, salesCents: number, totalReceivedCents = salesCents, developmentFeeCents = 0) => {
       const key = method || "OTHER";
-      const payment = paymentMap.get(key) ?? { method: key, transactions: 0, salesCents: 0 };
+      const payment = paymentMap.get(key) ?? { method: key, transactions: 0, salesCents: 0, totalReceivedCents: 0, developmentFeeCents: 0 };
       payment.transactions += 1;
-      payment.salesCents += amountCents;
+      payment.salesCents += salesCents;
+      payment.totalReceivedCents += totalReceivedCents;
+      payment.developmentFeeCents += developmentFeeCents;
       paymentMap.set(key, payment);
     };
 
@@ -1268,19 +1270,24 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     let deliveryFeesCents = 0;
     let discountsCents = 0;
     let legacyMenuFlowFeesCents = 0;
+    let developmentFeeTotalCents = 0;
     let grossRevenueCents = 0;
+    let totalReceivedCents = 0;
     let serviceFeeTotalCents = 0;
 
     for (const order of nonTableOrders as any[]) {
       const orderTotalCents = cents(order.totalCents, order.total);
       const legacyFeeCents = order.customerServiceFeeCents ?? 0;
-      const merchantSalesCents = Math.max(0, orderTotalCents - legacyFeeCents);
+      const developmentFeeCents = order.developmentFeeCents ?? 0;
+      const merchantSalesCents = Math.max(0, orderTotalCents - legacyFeeCents - developmentFeeCents);
       subtotalCents += cents(order.subtotalCents, order.subtotal);
       deliveryFeesCents += cents(order.deliveryFeeCents, order.deliveryFee);
       discountsCents += cents(order.discountCents, order.discount);
       legacyMenuFlowFeesCents += legacyFeeCents;
+      developmentFeeTotalCents += developmentFeeCents;
       grossRevenueCents += merchantSalesCents;
-      addPayment(order.paymentMethod, merchantSalesCents);
+      totalReceivedCents += orderTotalCents;
+      addPayment(order.paymentMethod, merchantSalesCents, orderTotalCents, developmentFeeCents);
       const fulfillment = fulfillmentMap.get(order.fulfillment) ?? { fulfillment: order.fulfillment, orders: 0, salesCents: 0 };
       fulfillment.orders += 1;
       fulfillment.salesCents += merchantSalesCents;
@@ -1304,6 +1311,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       serviceFeeTotalCents += Number(session.serviceFeeCents || 0);
       discountsCents += Number(session.discountCents || 0);
       grossRevenueCents += totalCents;
+      totalReceivedCents += totalCents;
       for (const payment of session.payments ?? []) addPayment(payment.method, Number(payment.amountCents || 0));
       const fulfillment = fulfillmentMap.get("TABLE") ?? { fulfillment: "TABLE", orders: 0, salesCents: 0 };
       fulfillment.orders += 1;
@@ -1393,7 +1401,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       return {
         orderNumber: order.orderNumber || "Pedido",
         fulfillment: order.fulfillment,
-        amountCents: Math.max(0, rawTotal - Number(order.customerServiceFeeCents || 0)),
+        amountCents: Math.max(0, rawTotal - (order.customerServiceFeeCents ?? 0) - (order.developmentFeeCents ?? 0)),
         reason: order.cancellationReason || order.rejectionReason || "Motivo não informado",
         date: dateValue,
       };
@@ -1444,6 +1452,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         cancelledOrders: cancelledRows.length,
         serviceFeeTotalCents,
         legacyMenuFlowFeesCents,
+        developmentFeeTotalCents,
+        totalReceivedCents,
       },
       details: {
         subtotalCents,

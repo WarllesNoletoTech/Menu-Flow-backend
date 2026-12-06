@@ -497,6 +497,8 @@ type MerchantSalesReportPdf = {
     tableSessions?: number;
     grossRevenueCents: number;
     grossOrderVolumeCents: number;
+    totalReceivedCents?: number;
+    developmentFeeTotalCents?: number;
     averageTicketCents: number;
     cancelledOrders: number;
     serviceFeeTotalCents?: number;
@@ -566,7 +568,8 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
     { kind: "metric", label: "Pedidos concluídos", value: String(report.salesMetrics.completedOrders) },
     { kind: "metric", label: "Faturamento de vendas", value: money(report.salesMetrics.grossRevenueCents), strong: true },
     { kind: "metric", label: "Taxa de serviço do salão", value: money(report.salesMetrics.serviceFeeTotalCents ?? report.details.serviceFeeTotalCents ?? 0) },
-    { kind: "metric", label: "Total vendido", value: money(report.salesMetrics.grossOrderVolumeCents), strong: true },
+    { kind: "metric", label: "Taxa de desenvolvimento", value: money(report.salesMetrics.developmentFeeTotalCents ?? 0) },
+    { kind: "metric", label: "Total com taxas", value: money(report.salesMetrics.totalReceivedCents ?? report.salesMetrics.grossOrderVolumeCents), strong: true },
     { kind: "metric", label: "Ticket médio", value: money(report.salesMetrics.averageTicketCents) },
     { kind: "metric", label: "Pedidos cancelados", value: String(report.salesMetrics.cancelledOrders) },
     { kind: "metric", label: "Taxas de entrega", value: money(report.details.deliveryFeesCents) },
@@ -908,7 +911,7 @@ export function renderBillingInvoicePdf(invoice: BillingInvoicePdfInput, logo?: 
   t(MARGIN_LEFT, 346, "COMO O VALOR FOI CALCULADO", 10.5, true);
   raw("0.14 0.12 0.11 rg");
   t(MARGIN_LEFT, 323, "Base: produtos vendidos menos descontos no mês de referência.", 9);
-  t(MARGIN_LEFT, 305, "Não entram na faixa: taxa de entrega, taxa de serviço do garçom e pedidos cancelados.", 8.5);
+  t(MARGIN_LEFT, 305, "Fora da base: entrega, serviço do garçom, taxa de desenvolvimento e cancelamentos.", 8.5);
   t(MARGIN_LEFT, 287, `Período apurado: ${date(invoice.periodStart, tz)} a ${date(invoice.periodEnd, tz)}.`, 8.5);
 
   // Pagamento

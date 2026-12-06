@@ -7,6 +7,7 @@ export type OrderMetrics = {
   completedOrders: number;
   grossSalesCents: number;
   menuFlowServiceFeesCollectedCents: number;
+  developmentFeeTotalCents: number;
   grossOrderVolumeCents: number;
   /** @deprecated Use grossSalesCents. */
   grossRevenueCents: number;
@@ -23,22 +24,30 @@ export class OrderMetricsService {
 
   async summarize(restaurantId: string | Types.ObjectId, start: Date, end: Date): Promise<OrderMetrics> {
     const rid = restaurantId instanceof Types.ObjectId ? restaurantId : objectId(restaurantId);
-    const rows = await this.orders.aggregate<{ _id: string; count: number; grossOrderVolumeCents: number; serviceFeesCents: number }>([
+    const rows = await this.orders.aggregate<{ _id: string; count: number; grossOrderVolumeCents: number; serviceFeesCents: number; developmentFeeCents: number }>([
       { $match: { restaurantId: rid, $or: [
         { status: 'COMPLETED', completedAt: { $gte: start, $lte: end } },
         { status: { $ne: 'COMPLETED' }, createdAt: { $gte: start, $lte: end } },
       ] } },
-      { $group: { _id: '$status', count: { $sum: 1 }, grossOrderVolumeCents: { $sum: { $cond: [{ $eq: ['$status', 'COMPLETED'] }, { $ifNull: ['$totalCents', { $round: [{ $multiply: [{ $ifNull: ['$total', 0] }, 100] }, 0] }] }, 0] } }, serviceFeesCents: { $sum: { $cond: [{ $eq: ['$status', 'COMPLETED'] }, { $ifNull: ['$customerServiceFeeCents', 0] }, 0] } } } },
+      { $group: {
+        _id: '$status',
+        count: { $sum: 1 },
+        grossOrderVolumeCents: { $sum: { $ifNull: ['$totalCents', { $round: [{ $multiply: [{ $ifNull: ['$total', 0] }, 100] }, 0] }] } },
+        serviceFeesCents: { $sum: { $ifNull: ['$customerServiceFeeCents', 0] } },
+        developmentFeeCents: { $sum: { $ifNull: ['$developmentFeeCents', 0] } },
+      } },
     ]);
     const byStatus = new Map(rows.map((row) => [row._id, row]));
     const completedOrders = byStatus.get('COMPLETED')?.count ?? 0;
     const grossOrderVolumeCents = byStatus.get('COMPLETED')?.grossOrderVolumeCents ?? 0;
     const menuFlowServiceFeesCollectedCents = byStatus.get('COMPLETED')?.serviceFeesCents ?? 0;
-    const grossSalesCents = grossOrderVolumeCents - menuFlowServiceFeesCollectedCents;
+    const developmentFeeTotalCents = byStatus.get('COMPLETED')?.developmentFeeCents ?? 0;
+    const grossSalesCents = grossOrderVolumeCents - menuFlowServiceFeesCollectedCents - developmentFeeTotalCents;
     return {
       completedOrders,
       grossSalesCents,
       menuFlowServiceFeesCollectedCents,
+      developmentFeeTotalCents,
       grossOrderVolumeCents,
       grossRevenueCents: grossSalesCents,
       averageTicketCents: completedOrders ? Math.round(grossSalesCents / completedOrders) : 0,

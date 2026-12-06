@@ -15,7 +15,7 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
   if(String(url).startsWith('https://graph.facebook.com/')){
    if(options.method==='GET')return new Response(JSON.stringify({id:String(url).match(/\/(\d+)\?/)[1],display_phone_number:'+55 11 90000-0000'}));
    const outbound=JSON.parse(options.body);attempted.push(outbound);
-   if(mode==='recipient'&&outbound.to==='559481234567')return new Response(JSON.stringify({error:{code:131030}}),{status:400});
+   if(mode==='recipient'&&['559481234567','551187654321'].includes(outbound.to))return new Response(JSON.stringify({error:{code:131030}}),{status:400});
    if(mode==='timeout')throw Error('network');
    if(mode==='reject')return new Response(JSON.stringify({error:{code:190}}),{status:400});
    sent.push(JSON.parse(options.body));return new Response(JSON.stringify({messages:[{id:'out-'+sent.length}]}));
@@ -66,7 +66,8 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
    await webhook(incoming('111111','timeout','1'));await service.tick();mode='timeout';await service.tick();mode='ok';const before=sent.length;await drain();assert.equal(sent.length,before);assert.equal(await messages.countDocuments({status:'unknown'}),1);
   });
   await t.test('test recipient fallback works for bot and manual replies without creating duplicate conversations',async()=>{
-   const previous=process.env.WHATSAPP_TEST_BR_RECIPIENTS;
+   const previous=process.env.WHATSAPP_TEST_BR_RECIPIENTS, previousSenders=process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS;
+   delete process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS;
    const original='559481234567',alternate='5594981234567';
    process.env.WHATSAPP_TEST_BR_RECIPIENTS=`222222:${alternate}`;mode='recipient';
    try {
@@ -79,7 +80,17 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
     const manual=await call(`/whatsapp/conversations/${c.id}/messages`,other,'POST',{text:'Resposta manual',requestId:crypto.randomUUID()});assert.equal(manual.status,201);await drain();
     assert.deepEqual(attempted.slice(before).map(p=>p.to),[original,alternate,original,alternate]);
     assert.equal(await messages.countDocuments({conversationId:c._id,direction:'OUT',status:'sent'}),2);
-   } finally {mode='ok';if(previous===undefined)delete process.env.WHATSAPP_TEST_BR_RECIPIENTS;else process.env.WHATSAPP_TEST_BR_RECIPIENTS=previous;}
+    const second='551187654321', secondAlternate='5511987654321';
+    await webhook(incoming('222222','br-fallback-second','Oi',second));await drain();
+    assert.deepEqual(attempted.slice(before+4).map(p=>p.to),[second,secondAlternate]);
+    const secondConversation=await conversations.findOne({restaurantId:b._id,customerPhone:second});assert.ok(secondConversation);
+    assert.equal(await messages.countDocuments({conversationId:secondConversation._id,direction:'OUT',status:'sent'}),1);
+    assert.equal(await conversations.countDocuments({restaurantId:b._id,customerPhone:secondAlternate}),0);
+    await webhook(incoming('111111','br-production','Oi',second));await drain();
+    assert.deepEqual(attempted.slice(before+6).map(p=>p.to),[second]);
+    const productionConversation=await conversations.findOne({restaurantId:a._id,customerPhone:second});assert.ok(productionConversation);
+    assert.equal(await messages.countDocuments({conversationId:productionConversation._id,direction:'OUT',status:'failed'}),1);
+   } finally {mode='ok';if(previous===undefined)delete process.env.WHATSAPP_TEST_BR_RECIPIENTS;else process.env.WHATSAPP_TEST_BR_RECIPIENTS=previous;if(previousSenders===undefined)delete process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS;else process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS=previousSenders;}
   });
   await t.test('paused bot still records inbound; disconnected number cannot send',async()=>{
    await service.updateSettings(a.id,{enabled:false});const before=sent.length;await webhook(incoming('111111','paused'));await drain();assert.equal(sent.length,before);

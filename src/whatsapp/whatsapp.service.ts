@@ -4,7 +4,7 @@ import { Model, Types } from 'mongoose';
 import { Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { botReply, decryptToken, encryptToken, normalize, withinWindow } from './whatsapp.logic';
-import { isExplicitRecipientRejection, sendWithTestRecipientFallback } from './whatsapp.recipient';
+import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
 
 class MetaRecipientNotAllowedException extends BadRequestException {}
 
@@ -188,10 +188,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if (!claim.modifiedCount) return;
       const token = decryptToken(connection.encryptedToken, process.env.WHATSAPP_ENCRYPTION_KEY!);
       const data = await sendWithTestRecipientFallback(
-        connection.phoneNumberId, c.customerPhone, process.env.WHATSAPP_TEST_BR_RECIPIENTS,
+        connection.phoneNumberId, c.customerPhone,
+        testSenderIds(process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS, process.env.WHATSAPP_TEST_BR_RECIPIENTS),
         (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text', text: { preview_url: true, body: message.text } }),
         (error) => error instanceof MetaRecipientNotAllowedException,
-        () => this.logger.log('WhatsApp: erro 131030; tentando formato alternativo de destinatário de teste autorizado.'),
+        () => this.logger.log('WhatsApp: erro 131030; tentando uma vez o formato brasileiro alternativo no remetente de teste.'),
       );
       if (!data.messages?.[0]?.id) throw new ServiceUnavailableException('Meta não confirmou o identificador da mensagem.');
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'sent', metaId: data.messages[0].id, sentAt: new Date() } });

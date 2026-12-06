@@ -4,6 +4,9 @@ import { Model, Types } from 'mongoose';
 import { Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { botReply, decryptToken, encryptToken, normalize, withinWindow } from './whatsapp.logic';
+import { isExplicitRecipientRejection, sendWithTestRecipientFallback } from './whatsapp.recipient';
+
+class MetaRecipientNotAllowedException extends BadRequestException {}
 
 @Injectable()
 export class WhatsappService implements OnModuleInit, OnModuleDestroy {
@@ -62,7 +65,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       response = await fetch(`https://graph.facebook.com/${process.env.WHATSAPP_GRAPH_VERSION}/${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(12000) });
     } catch { throw new ServiceUnavailableException('Sem confirmação da Meta. Verifique a conversa antes de reenviar.'); }
     const data = await response.json().catch(() => ({})) as any;
-    if (!response.ok || data.error) throw new BadRequestException(`Meta recusou a operação (código ${Number(data.error?.code) || response.status}). Verifique token, permissões e número no painel da Meta.`);
+    if (!response.ok || data.error) {
+      const reason = `Meta recusou a operação (código ${Number(data.error?.code) || response.status}). Verifique token, permissões e número no painel da Meta.`;
+      if (isExplicitRecipientRejection(response.status, data.error?.code)) throw new MetaRecipientNotAllowedException(reason);
+      throw new BadRequestException(reason);
+    }
     return data;
   }
   async connect(id: string, input: { phoneNumberId: string; accessToken: string }) {
@@ -179,7 +186,13 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if ((c.optedOut && message.controlReply !== 'stop') || (message.key.startsWith('bot:') && (!connection.enabled || (c.human && !message.controlReply)))) { await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled' } }); return; }
       const claim = await this.messages.updateOne({ _id: message._id, status: 'pending' }, { $set: { status: 'sending' } });
       if (!claim.modifiedCount) return;
-      const data = await this.graph(`${connection.phoneNumberId}/messages`, decryptToken(connection.encryptedToken, process.env.WHATSAPP_ENCRYPTION_KEY!), { messaging_product: 'whatsapp', recipient_type: 'individual', to: c.customerPhone, type: 'text', text: { preview_url: true, body: message.text } });
+      const token = decryptToken(connection.encryptedToken, process.env.WHATSAPP_ENCRYPTION_KEY!);
+      const data = await sendWithTestRecipientFallback(
+        connection.phoneNumberId, c.customerPhone, process.env.WHATSAPP_TEST_BR_RECIPIENTS,
+        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text', text: { preview_url: true, body: message.text } }),
+        (error) => error instanceof MetaRecipientNotAllowedException,
+        () => this.logger.log('WhatsApp: erro 131030; tentando formato alternativo de destinatário de teste autorizado.'),
+      );
       if (!data.messages?.[0]?.id) throw new ServiceUnavailableException('Meta não confirmou o identificador da mensagem.');
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'sent', metaId: data.messages[0].id, sentAt: new Date() } });
       await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: '' } }); return;

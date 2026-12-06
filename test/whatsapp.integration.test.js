@@ -10,10 +10,12 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
  const app=await NestFactory.create(TestModule,{logger:false,rawBody:true});app.useGlobalPipes(new ValidationPipe({whitelist:true,forbidNonWhitelisted:true,transform:true}));await app.listen(0,'127.0.0.1');
  const base=await app.getUrl();const service=app.get(WhatsappService);service.onModuleDestroy();
  const model=n=>app.get(getModelToken(n.name));const connections=model(WhatsappConnection),conversations=model(WhatsappConversation),messages=model(WhatsappMessage),restaurants=model(Restaurant),settings=model(RestaurantSettings),users=model(User);
- const nativeFetch=global.fetch;const sent=[];let mode='ok';
+ const nativeFetch=global.fetch;const sent=[],attempted=[];let mode='ok';
  global.fetch=async(url,options)=>{
   if(String(url).startsWith('https://graph.facebook.com/')){
    if(options.method==='GET')return new Response(JSON.stringify({id:String(url).match(/\/(\d+)\?/)[1],display_phone_number:'+55 11 90000-0000'}));
+   const outbound=JSON.parse(options.body);attempted.push(outbound);
+   if(mode==='recipient'&&outbound.to==='559481234567')return new Response(JSON.stringify({error:{code:131030}}),{status:400});
    if(mode==='timeout')throw Error('network');
    if(mode==='reject')return new Response(JSON.stringify({error:{code:190}}),{status:400});
    sent.push(JSON.parse(options.body));return new Response(JSON.stringify({messages:[{id:'out-'+sent.length}]}));
@@ -62,6 +64,22 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
   });
   await t.test('network failure is unknown and never automatically resent',async()=>{
    await webhook(incoming('111111','timeout','1'));await service.tick();mode='timeout';await service.tick();mode='ok';const before=sent.length;await drain();assert.equal(sent.length,before);assert.equal(await messages.countDocuments({status:'unknown'}),1);
+  });
+  await t.test('test recipient fallback works for bot and manual replies without creating duplicate conversations',async()=>{
+   const previous=process.env.WHATSAPP_TEST_BR_RECIPIENTS;
+   const original='559481234567',alternate='5594981234567';
+   process.env.WHATSAPP_TEST_BR_RECIPIENTS=`222222:${alternate}`;mode='recipient';
+   try {
+    const before=attempted.length;
+    await webhook(incoming('222222','br-fallback','Oi',original));await drain();
+    assert.deepEqual(attempted.slice(before).map(p=>p.to),[original,alternate]);
+    const c=await conversations.findOne({restaurantId:b._id,customerPhone:original});assert.ok(c);
+    assert.equal(await conversations.countDocuments({restaurantId:b._id,customerPhone:alternate}),0);
+    assert.equal(await messages.countDocuments({conversationId:c._id,direction:'OUT',status:'sent'}),1);
+    const manual=await call(`/whatsapp/conversations/${c.id}/messages`,other,'POST',{text:'Resposta manual',requestId:crypto.randomUUID()});assert.equal(manual.status,201);await drain();
+    assert.deepEqual(attempted.slice(before).map(p=>p.to),[original,alternate,original,alternate]);
+    assert.equal(await messages.countDocuments({conversationId:c._id,direction:'OUT',status:'sent'}),2);
+   } finally {mode='ok';if(previous===undefined)delete process.env.WHATSAPP_TEST_BR_RECIPIENTS;else process.env.WHATSAPP_TEST_BR_RECIPIENTS=previous;}
   });
   await t.test('paused bot still records inbound; disconnected number cannot send',async()=>{
    await service.updateSettings(a.id,{enabled:false});const before=sent.length;await webhook(incoming('111111','paused'));await drain();assert.equal(sent.length,before);

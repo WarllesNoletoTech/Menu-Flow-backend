@@ -6,6 +6,8 @@ import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './wha
 import { botReply, decryptToken, encryptToken, normalize, withinWindow } from './whatsapp.logic';
 import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
 
+import { activateSignup, SignupError, SignupInput, verifySignupAssets, verifySignupToken } from './whatsapp.signup';
+
 class MetaRecipientNotAllowedException extends BadRequestException {}
 
 @Injectable()
@@ -39,18 +41,24 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     return { ready: missing.length === 0, missing };
   }
   private ensureReady() { if (!this.readiness().ready) throw new ServiceUnavailableException('O administrador precisa concluir a configuração do WhatsApp no servidor.'); }
+  private signupConfig() {
+    const appId = process.env.WHATSAPP_APP_ID || '';
+    const configId = process.env.WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID || '';
+    return this.readiness().ready && /^\d{5,30}$/.test(appId) && /^\d{5,30}$/.test(configId)
+      ? { appId, configId, graphVersion: process.env.WHATSAPP_GRAPH_VERSION! } : null;
+  }
   private publicConnection(c: any) {
-    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, greeting: c?.greeting || '', deliveryText: c?.deliveryText || '', handoffText: c?.handoffText || '', verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
+    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), coexistence: c?.coexistence === true, connectionSource: c?.connectionSource || 'manual', wabaId: c?.wabaId || '', phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, greeting: c?.greeting || '', deliveryText: c?.deliveryText || '', handoffText: c?.handoffText || '', verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
   }
   async getSettings(id: string) {
     const rid = this.oid(id); const [c, store] = await Promise.all([this.connections.findOne({ restaurantId: rid }).lean(), this.restaurants.findById(rid).lean()]);
     if (!store) throw new NotFoundException('Loja não encontrada.');
-    return { ...this.publicConnection(c), serverReady: this.readiness().ready, menuUrl: this.menuUrl(store.slug) };
+    return { ...this.publicConnection(c), serverReady: this.readiness().ready, signup: this.signupConfig(), menuUrl: this.menuUrl(store.slug) };
   }
   private menuUrl(slug: string) { const base = process.env.WHATSAPP_PUBLIC_MENU_URL?.replace(/\/+$/, ''); return base ? `${base}/${encodeURIComponent(slug)}` : ''; }
   async updateSettings(id: string, input: { enabled?: boolean; greeting?: string; deliveryText?: string; handoffText?: string }) {
     const rid = this.oid(id); const c = await this.connections.findOne({ restaurantId: rid }).lean();
-    if (!c) throw new BadRequestException('Solicite a conexão do número ao administrador.');
+    if (!c) throw new BadRequestException('Conecte seu número de WhatsApp primeiro.');
     if (input.enabled) { this.ensureReady(); if (!c.verifiedAt || !c.phoneNumberId) throw new BadRequestException('Conecte um número primeiro.'); }
     await this.connections.updateOne({ restaurantId: rid }, { $set: input }); return this.getSettings(id);
   }
@@ -62,7 +70,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private async graph(path: string, token: string, body?: unknown) {
     let response: Response;
     try {
-      response = await fetch(`https://graph.facebook.com/${process.env.WHATSAPP_GRAPH_VERSION}/${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(12000) });
+      response = await fetch(`https://graph.facebook.com/${process.env.WHATSAPP_GRAPH_VERSION}/${path}`, { method: body ? 'POST' : 'GET', headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(12000) });
     } catch { throw new ServiceUnavailableException('Sem confirmação da Meta. Verifique a conversa antes de reenviar.'); }
     const data = await response.json().catch(() => ({})) as any;
     if (!response.ok || data.error) {
@@ -76,17 +84,66 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     this.ensureReady(); const rid = this.oid(id);
     if (!await this.restaurants.exists({ _id: rid })) throw new NotFoundException('Loja não encontrada.');
     const existing = await this.connections.findOne({ restaurantId: rid }).lean();
+    if (existing?.leaseUntil && new Date(existing.leaseUntil).getTime() > Date.now()) throw new ConflictException('Conexão ocupada. Tente novamente em instantes.');
     if (existing?.phoneNumberId && existing.phoneNumberId !== input.phoneNumberId) throw new ConflictException('Desconecte o número atual antes de trocar.');
     const meta = await this.graph(`${input.phoneNumberId}?fields=id,display_phone_number`, input.accessToken);
     if (meta.id !== input.phoneNumberId || !meta.display_phone_number) throw new BadRequestException('Número não validado pela Meta.');
     try {
-      await this.connections.findOneAndUpdate({ restaurantId: rid }, { $set: { phoneNumberId: input.phoneNumberId, displayPhone: meta.display_phone_number, encryptedToken: encryptToken(input.accessToken, process.env.WHATSAPP_ENCRYPTION_KEY!), verifiedAt: new Date(), lastError: '' }, $setOnInsert: { restaurantId: rid, enabled: false } }, { upsert: true, runValidators: true });
+      await this.connections.findOneAndUpdate({ restaurantId: rid, $and: [{ $or: [{ phoneNumberId: input.phoneNumberId }, { phoneNumberId: { $exists: false } }] }, { $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] }] }, { $set: { phoneNumberId: input.phoneNumberId, displayPhone: meta.display_phone_number, encryptedToken: encryptToken(input.accessToken, process.env.WHATSAPP_ENCRYPTION_KEY!), verifiedAt: new Date(), lastError: '' }, $setOnInsert: { restaurantId: rid, enabled: false } }, { upsert: true, runValidators: true });
     } catch (error: any) { if (error.code === 11000) throw new ConflictException('Este número já está vinculado a outra loja.'); throw error; }
     return this.getSettings(id);
   }
-  async disconnect(id: string) {
+  async embeddedSignup(id: string, input: SignupInput) {
+    this.ensureReady(); const config = this.signupConfig();
+    if (!config) throw new ServiceUnavailableException('O administrador ainda não configurou o cadastro integrado da Meta.');
     const rid = this.oid(id);
-    const c = await this.connections.findOneAndUpdate({ restaurantId: rid, $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] }, { $set: { enabled: false }, $unset: { phoneNumberId: 1, displayPhone: 1, encryptedToken: 1, verifiedAt: 1 } });
+    const store = await this.restaurants.findById(rid).lean();
+    if (!store || store.blocked) throw new BadRequestException('Loja indisponível.');
+    const existing = await this.connections.findOne({ restaurantId: rid }).lean();
+    if (existing?.phoneNumberId && existing.phoneNumberId !== input.phoneNumberId) throw new ConflictException('Desconecte o número atual antes de trocar.');
+    // A code is short-lived and single-use. Only the server knows the app secret.
+    const query = new URLSearchParams({ client_id: config.appId, client_secret: process.env.WHATSAPP_APP_SECRET!, code: input.code });
+    const exchange = await this.graph(`oauth/access_token?${query}`, '');
+    if (typeof exchange.access_token !== 'string' || !exchange.access_token) throw new BadRequestException('A Meta não retornou um token de integração.');
+    const token = exchange.access_token as string;
+    const graph = (path: string, accessToken: string, body?: unknown) => this.graph(path, accessToken, body);
+    let lease = new Date();
+    let reserved = false;
+    try {
+      const debug = await this.graph(`debug_token?${new URLSearchParams({ input_token: token })}`, `${config.appId}|${process.env.WHATSAPP_APP_SECRET!}`);
+      verifySignupToken(debug.data, config.appId);
+      const meta = await verifySignupAssets(input, token, graph);
+      // Reserve the number atomically before register/subscribe, using the existing unique indexes.
+      lease = new Date(Date.now() + 180000);
+      const claimed = await this.connections.findOneAndUpdate({ restaurantId: rid, $and: [
+        { $or: [{ phoneNumberId: input.phoneNumberId }, { phoneNumberId: { $exists: false } }] },
+        { $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] },
+      ] }, { $set: { phoneNumberId: input.phoneNumberId, leaseUntil: lease }, $setOnInsert: { restaurantId: rid, enabled: false } }, { upsert: true, new: true });
+      if (!claimed) throw new ConflictException('Conexão ocupada. Tente novamente.');
+      reserved = true;
+      await activateSignup(input, token, graph, meta.coexistence, Boolean(claimed.verifiedAt));
+      const saved = await this.connections.updateOne({ restaurantId: rid, phoneNumberId: input.phoneNumberId, leaseUntil: lease }, { $set: {
+        wabaId: input.wabaId, displayPhone: meta.displayPhone, coexistence: meta.coexistence, connectionSource: 'embedded',
+        encryptedToken: encryptToken(token, process.env.WHATSAPP_ENCRYPTION_KEY!), verifiedAt: new Date(), lastError: '',
+      }, $unset: { leaseUntil: 1 } });
+      if (!saved.matchedCount) throw new ConflictException('Conexão mudou durante o cadastro. Confira a configuração.');
+      reserved = false;
+    } catch (error: any) {
+      if (error instanceof SignupError) throw new BadRequestException(error.message);
+      if (error?.code === 11000) throw new ConflictException('Número vinculado a outra loja ou conexão ocupada.');
+      throw error;
+    } finally {
+      if (reserved) {
+        // Keep an existing working connection intact. Release only our reservation.
+        await this.connections.updateOne({ restaurantId: rid, leaseUntil: lease, verifiedAt: { $exists: false } }, { $unset: { phoneNumberId: 1, leaseUntil: 1 } });
+        await this.connections.updateOne({ restaurantId: rid, leaseUntil: lease }, { $unset: { leaseUntil: 1 } });
+      }
+    }
+    return this.getSettings(id);
+  }
+  async disconnect(id: string, embeddedOnly = false) {
+    const rid = this.oid(id);
+    const c = await this.connections.findOneAndUpdate({ restaurantId: rid, ...(embeddedOnly ? { connectionSource: 'embedded' } : {}), $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] }, { $set: { enabled: false }, $unset: { phoneNumberId: 1, displayPhone: 1, encryptedToken: 1, verifiedAt: 1, wabaId: 1, coexistence: 1, connectionSource: 1 } });
     if (!c) throw new ConflictException('Conexão ocupada ou inexistente. Tente novamente em alguns segundos.');
     await this.messages.updateMany({ restaurantId: rid, status: 'pending' }, { $set: { status: 'cancelled', error: 'Número desconectado.' } });
     return { disconnected: true };
@@ -120,11 +177,15 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   async receive(payload: any) {
     if (payload?.object !== 'whatsapp_business_account' || !Array.isArray(payload.entry)) return;
     for (const entry of payload.entry) for (const change of Array.isArray(entry.changes) ? entry.changes : []) {
-      if (change.field !== 'messages') continue;
+      if (!['messages', 'smb_message_echoes'].includes(change.field)) continue;
       const value = change.value; const phoneNumberId = value?.metadata?.phone_number_id;
       if (typeof phoneNumberId !== 'string') continue;
       const connection = await this.connections.findOne({ phoneNumberId }).lean();
-      if (!connection) continue;
+      if (!connection?.verifiedAt || (connection.wabaId && connection.wabaId !== entry.id)) continue;
+      if (change.field === 'smb_message_echoes') {
+        if (connection.coexistence) await this.receiveEchoes(connection, value);
+        continue;
+      }
       for (const status of Array.isArray(value.statuses) ? value.statuses : []) {
         if (typeof status.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
         const previous = status.status === 'read' ? ['sending','sent','delivered'] : status.status === 'delivered' ? ['sending','sent'] : ['sending','sent'];
@@ -149,6 +210,26 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       }
     }
   }
+  private async receiveEchoes(connection: any, value: any) {
+    for (const echo of Array.isArray(value.message_echoes) ? value.message_echoes : []) {
+      if (typeof echo.id !== 'string' || !echo.id || echo.id.length > 500 || !/^\d{8,15}$/.test(echo.to || '')) continue;
+      const at = new Date(Number(echo.timestamp) * 1000);
+      if (!Number.isFinite(at.getTime()) || !withinWindow(at)) continue;
+      const text = echo.type === 'text' && typeof echo.text?.body === 'string' ? echo.text.body : '[Mensagem enviada pelo WhatsApp Business]';
+      const filter = { restaurantId: connection.restaurantId, phoneNumberId: connection.phoneNumberId, customerPhone: echo.to };
+      let c;
+      try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }); }
+      catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
+      if (!c) continue;
+      const key = `echo:${connection.phoneNumberId}:${echo.id}`;
+      try {
+        const saved = await this.messages.updateOne({ key }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'OUT', text: text.slice(0,4000), status: 'sent', metaId: echo.id, sentAt: at } }, { upsert: true });
+        if (!saved.upsertedCount) continue;
+      } catch (error: any) { if (error.code === 11000) continue; throw error; }
+      // An app-originated reply is human, never an inbound command to the bot.
+      await this.conversations.updateOne({ _id: c._id }, { $set: { human: true, lastText: text.slice(0,300) } });
+    }
+  }
   async tick() {
     if (this.busy || !this.readiness().ready) return;
     this.busy = true;
@@ -158,7 +239,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const tenantIds = await this.messages.distinct('restaurantId', { status: 'pending' });
       for (const rid of tenantIds.slice(0,100)) {
         const lease = new Date(Date.now()+45000);
-        const connection = await this.connections.findOneAndUpdate({ restaurantId: rid, phoneNumberId: { $exists: true }, $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] }, { $set: { leaseUntil: lease } }, { new: true }).select('+encryptedToken').lean();
+        const connection = await this.connections.findOneAndUpdate({ restaurantId: rid, phoneNumberId: { $exists: true }, verifiedAt: { $exists: true }, $or: [{ leaseUntil: { $lte: new Date() } }, { leaseUntil: { $exists: false } }] }, { $set: { leaseUntil: lease } }, { new: true }).select('+encryptedToken').lean();
         if (!connection) continue;
         try {
           const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).sort({ createdAt: 1, _id: 1 }).lean();

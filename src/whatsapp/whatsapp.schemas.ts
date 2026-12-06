@@ -6,6 +6,9 @@ export class WhatsappConnection {
   @Prop({ type: Types.ObjectId, required: true, unique: true }) restaurantId!: Types.ObjectId;
   @Prop({ unique: true, sparse: true }) phoneNumberId?: string;
   @Prop() displayPhone?: string;
+  @Prop() wabaId?: string;
+  @Prop({ default: false }) coexistence?: boolean;
+  @Prop({ enum: ['manual', 'embedded'] }) connectionSource?: string;
   @Prop({ select: false }) encryptedToken?: string;
   @Prop({ default: false }) enabled!: boolean;
   @Prop({ default: '' }) greeting!: string;

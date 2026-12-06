@@ -66,7 +66,10 @@ export class WhatsappAiService implements OnModuleInit {
  }
  private checkoutInput(c:any,d:Draft):CheckoutInput{return {items:d.items,customerName:c.customerName,phone:c.customerPhone,fulfillment:d.fulfillment!,address:d.fulfillment==='DELIVERY'?d.address:undefined,paymentMethod:d.paymentMethod!,needsChange:d.needsChange===true,changeForCents:d.needsChange?d.changeForCents:undefined,confirmedPricing:d.quote?.pricing};}
  async respond(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]):Promise<{text:string;human?:boolean;optedOut?:boolean}|null>{
-  if(!await this.enabled(c.restaurantId))return null;const text=message.text.trim(),command=normalize(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
+  if(!await this.enabled(c.restaurantId))return null;
+  if(typeof message.text !== 'string')return null;
+  const text: string = message.text.trim();
+  const command = normalize(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
   if(!this.ready() && !d.pendingKey)return null;
   if(pilot&&command==='cancelar carrinho'){if(d.pendingKey)return {text:'Já existe uma confirmação em processamento. Fale com a loja (4) antes de iniciar outro pedido.',human:true};await this.save(c,null);return {text:'Carrinho descartado. Nenhum novo pedido foi criado.'};}
   if(pilot&&/^confirmar\s+/.test(command)){

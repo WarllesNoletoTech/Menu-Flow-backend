@@ -499,6 +499,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   private async billingLogo() {
     if (this.logoCache) return this.logoCache;
     const candidates = [
+      resolve(__dirname, "assets/menu-flow-pdf-wordmark.png"),
       resolve(
         process.cwd(),
         "Menu-Flow-frontend/public/assets/branding/menu-flow-wordmark.png",
@@ -669,6 +670,32 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     await this.ensureDefaultRevenuePlan();
     return this.plans.find().sort({ isDefault: -1, active: -1, name: 1 }).lean();
   }
+
+  async publicDefaultPlan() {
+    const plan = await this.plans.findOne({
+      isDefault: true,
+      active: true,
+      "tiers.minRevenueCents": { $exists: true },
+    }).select("tiers -_id").lean();
+    if (!plan?.tiers?.length) return { tiers: [] };
+
+    try {
+      const tiers = this.validateTiers(plan.tiers).map(({ minRevenueCents, maxRevenueCents, amountCents }) => ({
+        minRevenueCents,
+        maxRevenueCents,
+        amountCents,
+      }));
+      return {
+        tiers: tiers.every((tier) => [tier.minRevenueCents, tier.maxRevenueCents ?? 0, tier.amountCents].every(Number.isSafeInteger))
+          ? tiers
+          : [],
+      };
+    } catch (error) {
+      if (error instanceof BadRequestException) return { tiers: [] };
+      throw error;
+    }
+  }
+
   async createPlan(input: Partial<BillingPlan>) {
     const tiers = this.validateTiers(input.tiers ?? []);
     if (input.isDefault)
@@ -855,6 +882,11 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       },
       ...basis,
       plan: { id: plan._id, name: plan.name },
+      availableTiers: plan.tiers.map(({ minRevenueCents, maxRevenueCents, amountCents }) => ({
+        minRevenueCents,
+        maxRevenueCents,
+        amountCents,
+      })),
       tier: {
         minRevenueCents: tier.minRevenueCents,
         maxRevenueCents: tier.maxRevenueCents,
@@ -966,26 +998,37 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     }
     return { period, billingModel: "REVENUE_TIERS_V1", results };
   }
-  async listInvoices(page = 1, limit = 20, status?: string) {
+  async listInvoices(page = 1, limit = 20, status?: string, period?: string) {
+    if (period !== undefined && (typeof period !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period))) {
+      throw new BadRequestException("Competência deve usar YYYY-MM.");
+    }
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new BadRequestException("Paginação inválida.");
+    }
     await this.invoices.updateMany(
       { status: BillingInvoiceStatus.OPEN, dueDate: { $lt: new Date() } },
       { $set: { status: BillingInvoiceStatus.OVERDUE } },
     );
-    const filter = status ? { status } : {};
-    const [items, total] = await Promise.all([
+    const filter = { ...(status && { status }), ...(period && { period }) };
+    const [items, total, summary] = await Promise.all([
       this.invoices
         .find(filter)
         .populate("restaurantId", "name tradeName cnpj")
         .populate("billingPlanId", "name")
-        .sort({ period: -1 })
+        .sort({ period: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
       this.invoices.countDocuments(filter),
+      period ? this.invoices.aggregate<{ _id: BillingInvoiceStatus; count: number; amountCents: number }>([
+        { $match: { period } },
+        { $group: { _id: "$status", count: { $sum: 1 }, amountCents: { $sum: "$amountCents" } } },
+      ]) : undefined,
     ]);
     return {
       items,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      ...(summary && { summary: summary.map(({ _id, ...value }) => ({ status: _id, ...value })) }),
     };
   }
   async invoice(id: string) {

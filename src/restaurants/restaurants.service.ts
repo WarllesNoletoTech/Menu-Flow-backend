@@ -191,7 +191,7 @@ export class RestaurantsService {
   }
 
   async list(): Promise<Array<Record<string, unknown>>> {
-    const fields = 'name slug tradeName cnpj email phone whatsapp orderWhatsapp instagram address state city description logoUrl bannerUrl bannerDesktopUrl bannerMobileUrl establishmentType establishmentTypeId restaurantCategories open blocked timezone';
+    const fields = 'name slug tradeName cnpj email phone whatsapp orderWhatsapp instagram address state city description logoUrl bannerUrl bannerDesktopUrl bannerMobileUrl establishmentType establishmentTypeId restaurantCategories open blocked timezone createdAt';
     const restaurants = (await this.resolveTypes(await this.restaurants.find().select(fields).sort({ createdAt: -1 }).lean())).map(withResolvedType);
     const restaurantIds = restaurants.map((item) => item._id);
     const [owners, employeeCounts] = await Promise.all([

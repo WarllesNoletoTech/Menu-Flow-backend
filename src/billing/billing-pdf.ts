@@ -32,9 +32,12 @@ const MARGIN_RIGHT = 57;
 const MARGIN_TOP = 85;
 const MARGIN_BOTTOM = 57;
 const CONTENT_RIGHT = PAGE_WIDTH - MARGIN_RIGHT;
-const BRAND_R = 0.48;
-const BRAND_G = 0.18;
-const BRAND_B = 0.18;
+const GRAPHITE = "0.059 0.078 0.102";
+const EMERALD = "0 0.49 0.384";
+const LIME = "0.714 1 0.231";
+const BORDER = "0.831 0.855 0.875";
+const ICE = "0.961 0.969 0.976";
+const MUTED = "0.306 0.361 0.416";
 
 export const normalizePdfText = (value: unknown) =>
   String(value ?? "")
@@ -188,8 +191,19 @@ function pngImage(png: Buffer): PngImage {
   };
 }
 
-function approximateWidth(value: unknown, size: number) {
-  return normalizePdfText(value).length * size * 0.51;
+const helveticaWidths: Record<string, number> = {
+  A: 667, B: 667, C: 722, D: 722, E: 667, F: 611, G: 778, H: 722, I: 278, J: 500,
+  K: 667, L: 556, M: 833, N: 722, O: 778, P: 667, Q: 778, R: 722, S: 667, T: 611,
+  U: 722, V: 667, W: 944, X: 667, Y: 667, Z: 611,
+  c: 500, f: 278, i: 222, j: 222, k: 500, l: 222, m: 833, r: 333, s: 500,
+  t: 278, v: 500, w: 722, x: 500, y: 500, z: 500,
+  " ": 278, ",": 278, ".": 278, ":": 278, "-": 333, "/": 278, "%": 889,
+};
+
+function approximateWidth(value: unknown, size: number, bold = false) {
+  const text = normalizePdfText(value).normalize("NFD").replace(/\p{Mark}/gu, "");
+  const width = Array.from(text).reduce((total, glyph) => total + (helveticaWidths[glyph] ?? 556), 0);
+  return width * size / 1000 * (bold ? 1.025 : 1);
 }
 
 export function renderBillingReportPdf(
@@ -268,18 +282,19 @@ export function renderBillingReportPdf(
       value: unknown,
       size = 10,
       b = false,
-    ) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size)), y, value, size, b);
+    ) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size, b)), y, value, size, b);
     const line = (y: number, branded = false) =>
       raw(
-        `${branded ? `${BRAND_R} ${BRAND_G} ${BRAND_B}` : "0.82 0.79 0.75"} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`,
+        `${branded ? EMERALD : BORDER} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`,
       );
 
     // Número de página na margem superior, no padrão de paginação acadêmica.
-    raw("0.35 0.32 0.30 rg");
+    raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, PAGE_HEIGHT - 35, `Página ${page + 1} de ${pages}`, 8);
 
     // Cabeçalho institucional.
-    raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+    raw(`${LIME} rg ${MARGIN_LEFT} 719 ${CONTENT_RIGHT - MARGIN_LEFT} 3 re f`);
+    raw(`${GRAPHITE} rg`);
     if (imageId && imageSize) {
       const maxW = 155;
       const maxH = 52;
@@ -293,9 +308,10 @@ export function renderBillingReportPdf(
       t(MARGIN_LEFT, 775, "Menu Flow", 16, true);
     }
     tRight(CONTENT_RIGHT, 778, "RELATÓRIO DE SERVIÇOS", 14, true);
-    raw("0.16 0.14 0.13 rg");
+    raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, 761, report.reportNumber, 8, true);
     line(710, true);
+    raw(`${GRAPHITE} rg`);
 
     let y = 684;
     if (page === 0) {
@@ -361,7 +377,9 @@ export function renderBillingReportPdf(
     }
 
     // Cabeçalho da tabela repetido em todas as páginas.
-    t(MARGIN_LEFT, y, "PEDIDO", 7.5, true);
+    raw(`${ICE} rg ${MARGIN_LEFT} ${y - 7} ${CONTENT_RIGHT - MARGIN_LEFT} 20 re f`);
+    raw(`${GRAPHITE} rg`);
+    t(MARGIN_LEFT + 6, y, "PEDIDO", 7.5, true);
     t(MARGIN_LEFT + 82, y, "DATA", 7.5, true);
     t(MARGIN_LEFT + 145, y, "HORA", 7.5, true);
     t(MARGIN_LEFT + 190, y, "MODALIDADE", 7.5, true);
@@ -404,10 +422,10 @@ export function renderBillingReportPdf(
         true,
       );
       y -= 27;
-      raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+      raw(`${EMERALD} rg`);
       t(MARGIN_LEFT + 155, y, "TOTAL A PAGAR", 13, true);
       tRight(CONTENT_RIGHT, y, money(report.totalCents), 13, true);
-      raw("0.16 0.14 0.13 rg");
+      raw(`${GRAPHITE} rg`);
       y -= 31;
       line(y);
       y -= 22;
@@ -431,9 +449,9 @@ export function renderBillingReportPdf(
     }
 
     // Rodapé discreto dentro da margem inferior.
-    raw("0.45 0.42 0.40 rg");
+    raw(`${MUTED} rg`);
     line(MARGIN_BOTTOM - 4);
-    t(MARGIN_LEFT, 37, "Menu Flow - Cardápios mais simples, clientes mais felizes.", 7);
+    t(MARGIN_LEFT, 37, "Menu Flow · Seu negócio em movimento.", 7);
     tRight(CONTENT_RIGHT, 37, report.reportNumber, 7);
 
     const stream = Buffer.concat(out);
@@ -690,12 +708,13 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
     const t = (x: number, y: number, value: unknown, size = 9, isBold = false) => {
       out.push(Buffer.from(`BT /${isBold ? "B" : "F"} ${size} Tf ${x} ${y} Td (`, "ascii"), encodeWinAnsi(value), Buffer.from(") Tj ET\n", "ascii"));
     };
-    const tRight = (right: number, y: number, value: unknown, size = 9, isBold = false) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size)), y, value, size, isBold);
-    const line = (y: number, branded = false) => raw(`${branded ? `${BRAND_R} ${BRAND_G} ${BRAND_B}` : "0.82 0.79 0.75"} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`);
+    const tRight = (right: number, y: number, value: unknown, size = 9, isBold = false) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size, isBold)), y, value, size, isBold);
+    const line = (y: number, branded = false) => raw(`${branded ? EMERALD : BORDER} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`);
 
-    raw("0.35 0.32 0.30 rg");
+    raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, PAGE_HEIGHT - 35, `Página ${pageIndex + 1} de ${pages.length}`, 8);
-    raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+    raw(`${LIME} rg ${MARGIN_LEFT} 719 ${CONTENT_RIGHT - MARGIN_LEFT} 3 re f`);
+    raw(`${GRAPHITE} rg`);
     if (imageId && imageSize) {
       const maxW = 155;
       const maxH = 52;
@@ -707,9 +726,10 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
       t(MARGIN_LEFT, 775, "Menu Flow", 16, true);
     }
     tRight(CONTENT_RIGHT, 778, "RELATÓRIO DE FATURAMENTO", 13, true);
-    raw("0.16 0.14 0.13 rg");
+    raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, 760, clipPdfText(businessName, 38), 8, true);
     line(710, true);
+    raw(`${GRAPHITE} rg`);
 
     let y = BODY_TOP;
     for (const entry of pageLines) {
@@ -718,9 +738,9 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
         continue;
       }
       if (entry.kind === "section") {
-        raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+        raw(`${EMERALD} rg`);
         t(MARGIN_LEFT, y, entry.title, 10.5, true);
-        raw("0.16 0.14 0.13 rg");
+        raw(`${GRAPHITE} rg`);
         y -= 9;
         line(y, true);
         y -= 19;
@@ -733,12 +753,14 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
         continue;
       }
       if (entry.kind === "tableHeader") {
-        raw("0.35 0.32 0.30 rg");
-        t(MARGIN_LEFT, y, entry.first, 7.5, true);
+        raw(`${ICE} rg ${MARGIN_LEFT} ${y - 7} ${CONTENT_RIGHT - MARGIN_LEFT} 20 re f`);
+        raw(`${MUTED} rg`);
+        t(MARGIN_LEFT + 6, y, entry.first, 7.5, true);
         tRight(MARGIN_LEFT + 330, y, entry.second, 7.5, true);
         tRight(CONTENT_RIGHT, y, entry.third, 7.5, true);
         y -= 8;
         line(y);
+        raw(`${GRAPHITE} rg`);
         y -= 15;
         continue;
       }
@@ -748,9 +770,9 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
       y -= 19;
     }
 
-    raw("0.45 0.42 0.40 rg");
+    raw(`${MUTED} rg`);
     line(MARGIN_BOTTOM - 4);
-    t(MARGIN_LEFT, 37, "Menu Flow - Relatório gerado pelo painel do estabelecimento.", 7);
+    t(MARGIN_LEFT, 37, "Menu Flow · Seu negócio em movimento.", 7);
     tRight(CONTENT_RIGHT, 37, `${date(report.periodStart, report.timezone)} a ${date(report.periodEnd, report.timezone)}`, 7);
 
     const stream = Buffer.concat(out);
@@ -841,8 +863,8 @@ export function renderBillingInvoicePdf(invoice: BillingInvoicePdfInput, logo?: 
   const t = (x: number, y: number, value: unknown, size = 10, isBold = false) => {
     out.push(Buffer.from(`BT /${isBold ? "B" : "F"} ${size} Tf ${x} ${y} Td (`, "ascii"), encodeWinAnsi(value), Buffer.from(") Tj ET\n", "ascii"));
   };
-  const tRight = (right: number, y: number, value: unknown, size = 10, isBold = false) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size)), y, value, size, isBold);
-  const line = (y: number, branded = false) => raw(`${branded ? `${BRAND_R} ${BRAND_G} ${BRAND_B}` : "0.84 0.81 0.78"} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`);
+  const tRight = (right: number, y: number, value: unknown, size = 10, isBold = false) => t(Math.max(MARGIN_LEFT, right - approximateWidth(value, size, isBold)), y, value, size, isBold);
+  const line = (y: number, branded = false) => raw(`${branded ? EMERALD : BORDER} RG ${MARGIN_LEFT} ${y} m ${CONTENT_RIGHT} ${y} l S`);
   const box = (x: number, y: number, w: number, h: number, fill: string) => raw(`${fill} rg ${x} ${y} ${w} ${h} re f`);
 
   const tz = invoice.timezone || "America/Sao_Paulo";
@@ -856,21 +878,22 @@ export function renderBillingInvoicePdf(invoice: BillingInvoicePdfInput, logo?: 
     : "Faixa por faturamento";
 
   // Cabeçalho institucional
-  box(0, 700, PAGE_WIDTH, 142, `${BRAND_R} ${BRAND_G} ${BRAND_B}`);
+  box(0, PAGE_HEIGHT - 8, PAGE_WIDTH, 8, GRAPHITE);
+  box(MARGIN_LEFT, 717, CONTENT_RIGHT - MARGIN_LEFT, 3, LIME);
   if (imageId && imageSize) {
     const maxW = 145, maxH = 54;
     const scale = Math.min(maxW / imageSize.width, maxH / imageSize.height);
     const w = imageSize.width * scale, h = imageSize.height * scale;
     raw(`q ${w.toFixed(2)} 0 0 ${h.toFixed(2)} ${MARGIN_LEFT} ${(774 - h / 2).toFixed(2)} cm /Logo Do Q`);
   } else {
-    raw("1 1 1 rg");
+    raw(`${GRAPHITE} rg`);
     t(MARGIN_LEFT, 775, "Menu Flow", 18, true);
   }
-  raw("1 1 1 rg");
+  raw(`${GRAPHITE} rg`);
   tRight(CONTENT_RIGHT, 786, "MENSALIDADE MENU FLOW", 14, true);
   tRight(CONTENT_RIGHT, 764, `Referência: ${invoicePeriodLabel(invoice.period)}`, 9);
   tRight(CONTENT_RIGHT, 746, `Status: ${invoiceStatusLabel(invoice.status)}`, 9, true);
-  raw("0.14 0.12 0.11 rg");
+  raw(`${GRAPHITE} rg`);
 
   // Estabelecimento
   t(MARGIN_LEFT, 670, businessName, 15, true);
@@ -881,9 +904,9 @@ export function renderBillingInvoicePdf(invoice: BillingInvoicePdfInput, logo?: 
   line(617, true);
 
   // Resumo da cobrança
-  raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+  raw(`${EMERALD} rg`);
   t(MARGIN_LEFT, 592, "RESUMO DA COBRANÇA", 10.5, true);
-  raw("0.14 0.12 0.11 rg");
+  raw(`${GRAPHITE} rg`);
   const rows: Array<[string, string, boolean?]> = [
     ["Faturamento considerado", money(invoice.revenueCents), true],
     ["Vendas consideradas", String(invoice.completedOrderCount)],
@@ -900,31 +923,32 @@ export function renderBillingInvoicePdf(invoice: BillingInvoicePdfInput, logo?: 
   }
 
   // Destaque do total
-  box(MARGIN_LEFT, 382, CONTENT_RIGHT - MARGIN_LEFT, 62, "0.97 0.94 0.90");
-  raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+  box(MARGIN_LEFT, 382, CONTENT_RIGHT - MARGIN_LEFT, 62, ICE);
+  box(MARGIN_LEFT, 382, 4, 62, LIME);
+  raw(`${GRAPHITE} rg`);
   t(MARGIN_LEFT + 16, 417, "VALOR DA MENSALIDADE", 9, true);
   tRight(CONTENT_RIGHT - 16, 403, money(invoice.amountCents), 20, true);
-  raw("0.14 0.12 0.11 rg");
+  raw(`${GRAPHITE} rg`);
 
   // Regra transparente
-  raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+  raw(`${EMERALD} rg`);
   t(MARGIN_LEFT, 346, "COMO O VALOR FOI CALCULADO", 10.5, true);
-  raw("0.14 0.12 0.11 rg");
+  raw(`${GRAPHITE} rg`);
   t(MARGIN_LEFT, 323, "Base: produtos vendidos menos descontos no mês de referência.", 9);
   t(MARGIN_LEFT, 305, "Fora da base: entrega, serviço do garçom, taxa de desenvolvimento e cancelamentos.", 8.5);
   t(MARGIN_LEFT, 287, `Período apurado: ${date(invoice.periodStart, tz)} a ${date(invoice.periodEnd, tz)}.`, 8.5);
 
   // Pagamento
-  raw(`${BRAND_R} ${BRAND_G} ${BRAND_B} rg`);
+  raw(`${EMERALD} rg`);
   t(MARGIN_LEFT, 246, "DADOS PARA PAGAMENTO", 10.5, true);
-  raw("0.14 0.12 0.11 rg");
+  raw(`${GRAPHITE} rg`);
   t(MARGIN_LEFT, 222, `Favorecido: ${invoice.paymentSnapshot?.pixReceiverName || "Consulte o Menu Flow"}`, 9, true);
   t(MARGIN_LEFT, 202, `Chave PIX: ${invoice.paymentSnapshot?.pixKey || "Não informada"}`, 9);
   t(MARGIN_LEFT, 177, "Após a confirmação do pagamento, o status da mensalidade será atualizado no painel.", 8.5);
 
   line(102);
-  raw("0.42 0.39 0.37 rg");
-  t(MARGIN_LEFT, 78, "Menu Flow - Cardápio digital e gestão para restaurantes", 7.5, true);
+  raw(`${MUTED} rg`);
+  t(MARGIN_LEFT, 78, "Menu Flow · Seu negócio em movimento.", 7.5, true);
   t(MARGIN_LEFT, 62, "Instagram: @menuflow_oficial", 7.5);
   tRight(CONTENT_RIGHT, 62, `Documento emitido em ${date(invoice.createdAt || new Date(), tz)}`, 7.5);
 

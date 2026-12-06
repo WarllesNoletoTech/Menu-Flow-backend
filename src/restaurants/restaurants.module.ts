@@ -1,9 +1,10 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
-import { AuditLog, AuditLogSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Payment, PaymentSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema } from '../common/schemas';
+import { AuditLog, AuditLogSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableSession, TableSessionSchema } from '../common/schemas';
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 import { LocationsModule } from '../locations/locations.module';
+import { MerchantOverviewController, MerchantOverviewService } from './merchant-overview';
 import { PublicRestaurantsController } from './public-restaurants.controller';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
@@ -16,9 +17,13 @@ import { RestaurantsService } from './restaurants.service';
     { name: AuditLog.name, schema: AuditLogSchema },
     { name: DeliveryZone.name, schema: DeliveryZoneSchema },
     { name: Payment.name, schema: PaymentSchema },
+    { name: Order.name, schema: OrderSchema },
+    { name: Product.name, schema: ProductSchema },
+    { name: RestaurantTable.name, schema: RestaurantTableSchema },
+    { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [RestaurantsController, PublicRestaurantsController],
-  providers: [RestaurantsService],
+  controllers: [RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService],
 })
 export class RestaurantsModule {}

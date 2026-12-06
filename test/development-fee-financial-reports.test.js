@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const test = require('node:test');
 const { Module } = require('@nestjs/common');
 const { ConfigModule } = require('@nestjs/config');
@@ -9,7 +11,7 @@ const { Types } = require('mongoose');
 const { BillingModule } = require('../dist/billing/billing.module');
 const { BillingService } = require('../dist/billing/billing.service');
 const { renderMerchantSalesReportPdf } = require('../dist/billing/billing-pdf');
-const { Order, Restaurant, TableSession } = require('../dist/common/schemas');
+const { BillingInvoice, Order, Restaurant, TableSession } = require('../dist/common/schemas');
 const { OrderMetricsService } = require('../dist/orders/order-metrics.service');
 
 const day = '2026-09-10';
@@ -40,7 +42,9 @@ test('o PDF de vendas separa a taxa de desenvolvimento da taxa de salão e do fa
       daily: [],
     },
   };
-  const pdf = renderMerchantSalesReportPdf(report).toString('latin1');
+  const logo = readFileSync(join(__dirname, '../dist/billing/assets/menu-flow-pdf-wordmark.png'));
+  const pdf = renderMerchantSalesReportPdf(report, logo).toString('latin1');
+  assert.match(pdf, /\/Logo Do/);
   for (const [label, amount] of [
     ['Faturamento de vendas', '55,00'],
     ['Taxa de serviço do salão', '0,00'],
@@ -122,6 +126,9 @@ test('MongoDB separa a taxa em vendas concluídas, mensalidade, pagamentos e can
   assert.equal(estimate.revenueCents, 100000);
   assert.equal(estimate.amountCents, 4990);
   assert.equal(estimate.completedOrderCount, 3);
+  assert.ok(estimate.availableTiers.some(({ minRevenueCents, maxRevenueCents, amountCents }) =>
+    minRevenueCents === 0 && maxRevenueCents === 100000 && amountCents === 4990,
+  ));
 
   const metrics = await app.get(OrderMetricsService).summarize(
     restaurantId, new Date(`${day}T03:00:00.000Z`), new Date('2026-09-11T02:59:59.999Z'),
@@ -132,4 +139,18 @@ test('MongoDB separa a taxa em vendas concluídas, mensalidade, pagamentos e can
   assert.equal(metrics.grossSalesCents, 100500);
   assert.equal(metrics.cancelledOrders, 1);
   assert.equal(metrics.pendingOrders, 1);
+
+  const futureDueDate = new Date(Date.now() + 86400000);
+  await model(BillingInvoice).collection.insertMany([
+    { restaurantId, period: '2026-09', amountCents: 4990, status: 'PAID' },
+    { restaurantId: new Types.ObjectId(), period: '2026-09', amountCents: 6990, status: 'OPEN', dueDate: futureDueDate },
+    { restaurantId, period: '2026-08', amountCents: 9990, status: 'PAID' },
+  ]);
+  const invoices = await billing.listInvoices(1, 1, 'PAID', '2026-09');
+  assert.equal(invoices.pagination.total, 1);
+  assert.equal(invoices.items[0].amountCents, 4990);
+  assert.deepEqual(invoices.summary.sort((a, b) => a.status.localeCompare(b.status)), [
+    { status: 'OPEN', count: 1, amountCents: 6990 },
+    { status: 'PAID', count: 1, amountCents: 4990 },
+  ]);
 });

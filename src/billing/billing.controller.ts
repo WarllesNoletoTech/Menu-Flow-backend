@@ -106,8 +106,9 @@ export class BillingController {
     @Query("page") p = "1",
     @Query("limit") l = "20",
     @Query("status") s?: string,
+    @Query("period") period?: string,
   ) {
-    return this.billing.listInvoices(+p, Math.min(100, +l), s);
+    return this.billing.listInvoices(+p, Math.min(100, +l), s, period);
   }
   @Get("invoices/:id") @Roles(Role.SUPER_ADMIN) invoice(
     @Param("id") id: string,

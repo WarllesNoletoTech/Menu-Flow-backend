@@ -36,6 +36,7 @@ import {
 import { OrderMetricsService } from "../orders/order-metrics.service";
 import { BillingController } from "./billing.controller";
 import { BillingService } from "./billing.service";
+import { PublicBillingController } from "./public-billing.controller";
 @Module({
   imports: [
     AuthModule,
@@ -60,7 +61,7 @@ import { BillingService } from "./billing.service";
       { name: User.name, schema: UserSchema },
     ]),
   ],
-  controllers: [BillingController],
+  controllers: [BillingController, PublicBillingController],
   providers: [BillingService, OrderMetricsService],
 })
 export class BillingModule {}

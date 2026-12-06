@@ -11,11 +11,11 @@ const defaultPlan = {
   tiers: [{ minRevenueCents: 0, maxRevenueCents: null, amountCents: 4990 }],
 };
 
-function harness(plan) {
+function harness(plan, mode) {
   const restaurantId = new Types.ObjectId();
   const filters = [];
   const assignedPlans = [];
-  const restaurant = { _id: restaurantId, name: 'Teste', timezone: 'America/Sao_Paulo', billingPlanId: plan };
+  const restaurant = { _id: restaurantId, name: 'Teste', timezone: 'America/Sao_Paulo', billingPlanId: plan, billingPlanMode: mode };
   const plans = {
     async findOne(filter) {
       assert.deepEqual(filter, { isDefault: true, active: true, 'tiers.minRevenueCents': { $exists: true } });
@@ -50,7 +50,7 @@ test('conta a venda concluída e aplica o plano padrão quando o estabelecimento
   assert.equal(value.revenueCents, 1000);
   assert.deepEqual(value.plan, { id: defaultPlan._id, name: defaultPlan.name });
   assert.equal(value.amountCents, 4990);
-  assert.deepEqual(assignedPlans, [defaultPlan._id]);
+  assert.deepEqual(assignedPlans, []);
   const [filter] = filters;
   assert.ok(filter.restaurantId instanceof Types.ObjectId && filter.restaurantId.equals(restaurantId));
   assert.equal(filter.status, 'COMPLETED');
@@ -67,7 +67,7 @@ test('seleciona a faixa do plano atribuído pelo valor dos produtos menos descon
       { minRevenueCents: 1001, maxRevenueCents: null, amountCents: 9900 },
     ],
   };
-  const { service, restaurantId, assignedPlans } = harness(plan);
+  const { service, restaurantId, assignedPlans } = harness(plan, "CUSTOM");
   const value = await service.estimateRestaurant(restaurantId.toHexString(), '2026-09');
   assert.equal(value.completedOrderCount, 1);
   assert.equal(value.revenueCents, 1000);
@@ -75,4 +75,13 @@ test('seleciona a faixa do plano atribuído pelo valor dos produtos menos descon
   assert.deepEqual(value.tier, plan.tiers[0]);
   assert.equal(value.amountCents, 4900);
   assert.deepEqual(assignedPlans, []);
+});
+
+test('vínculo legado não congela a mensalidade em um modelo anterior', async () => {
+  const old = {...defaultPlan, _id:new Types.ObjectId(),name:'Antigo',tiers:[{minRevenueCents:0,maxRevenueCents:null,amountCents:9900}]};
+  const {service,restaurantId,assignedPlans} = harness(old);
+  const estimate = await service.estimateRestaurant(restaurantId.toHexString(),'2026-09');
+  assert.equal(estimate.amountCents,4990);
+  assert.deepEqual(estimate.availableTiers,defaultPlan.tiers);
+  assert.deepEqual(assignedPlans,[]);
 });

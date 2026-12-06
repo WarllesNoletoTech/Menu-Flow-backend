@@ -43,6 +43,7 @@ import {
 } from "./billing-rules";
 import { renderBillingInvoicePdf, renderBillingReportPdf, renderMerchantSalesReportPdf } from "./billing-pdf";
 import { zonedDateRange } from "../common/date-range";
+import { effectiveRevenuePlan } from "./billing-plan-selection";
 
 export function sumOrderServiceFees(
   orders: Array<{ customerServiceFeeCents?: number }>,
@@ -617,11 +618,11 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       const min = Number(tier.minRevenueCents);
       const max = tier.maxRevenueCents === null ? null : Number(tier.maxRevenueCents);
       if (
-        !Number.isInteger(min) ||
+        !Number.isSafeInteger(min) ||
         min < 0 ||
-        !Number.isInteger(tier.amountCents) ||
+        !Number.isSafeInteger(tier.amountCents) ||
         tier.amountCents < 0 ||
-        (max !== null && (!Number.isInteger(max) || max < min))
+        (max !== null && (!Number.isSafeInteger(max) || max < min))
       )
         throw new BadRequestException("Faixa de faturamento inválida.");
       if (index) {
@@ -651,7 +652,6 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       if (!plan.dueDay) { plan.dueDay = 5; await plan.save(); }
       return plan;
     }
-    await this.plans.updateMany({}, { $set: { isDefault: false } });
     plan = await this.plans.create({
       name: "Menu Flow por faturamento",
       active: true,
@@ -663,6 +663,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         { minRevenueCents: 350001, maxRevenueCents: null, amountCents: 12990 },
       ],
     });
+    await this.plans.updateMany({ _id: { $ne: plan._id } }, { $set: { isDefault: false } });
     return plan;
   }
 
@@ -698,34 +699,41 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
   async createPlan(input: Partial<BillingPlan>) {
     const tiers = this.validateTiers(input.tiers ?? []);
-    if (input.isDefault)
-      await this.plans.updateMany({}, { $set: { isDefault: false } });
-    return this.plans.create({
+    if (input.isDefault && input.active === false)
+      throw new BadRequestException("O modelo padrão precisa estar ativo.");
+    const plan = await this.plans.create({
       name: input.name,
       active: input.active ?? true,
       isDefault: input.isDefault ?? false,
       dueDay: input.dueDay,
       tiers,
     });
+    // Save successfully before removing the previous default.
+    if (plan.isDefault)
+      await this.plans.updateMany({ _id: { $ne: plan._id } }, { $set: { isDefault: false } });
+    return plan;
   }
   async updatePlan(id: string, input: Partial<BillingPlan>) {
     if (!Types.ObjectId.isValid(id))
       throw new NotFoundException("Plano não encontrado.");
+    const current = await this.plans.findById(id);
+    if (!current) throw new NotFoundException("Plano não encontrado.");
     const changes = {
       ...input,
       ...(input.tiers ? { tiers: this.validateTiers(input.tiers) } : {}),
     };
-    if (input.isDefault)
-      await this.plans.updateMany(
-        { _id: { $ne: id } },
-        { $set: { isDefault: false } },
-      );
+    if (current.isDefault && (input.isDefault === false || input.active === false))
+      throw new BadRequestException("Defina outro modelo padrão antes de desativar o atual.");
+    if ((input.isDefault ?? current.isDefault) && !(input.active ?? current.active))
+      throw new BadRequestException("O modelo padrão precisa estar ativo.");
     const plan = await this.plans.findByIdAndUpdate(
       id,
       { $set: changes },
       { new: true, runValidators: true },
     );
     if (!plan) throw new NotFoundException("Plano não encontrado.");
+    if (plan.isDefault)
+      await this.plans.updateMany({ _id: { $ne: id } }, { $set: { isDefault: false } });
     return plan;
   }
   async assignRestaurant(
@@ -739,7 +747,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     if (
       input.billingPlanId &&
       (!Types.ObjectId.isValid(input.billingPlanId) ||
-        !(await this.plans.exists({ _id: input.billingPlanId })))
+        !(await this.plans.exists({ _id: input.billingPlanId, active: true, "tiers.minRevenueCents": { $exists: true } })))
     )
       throw new NotFoundException("Plano não encontrado.");
     const set: Record<string, unknown> = {};
@@ -750,10 +758,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       "billingDueDay",
     ] as const) {
       const value = input[key];
-      if (value === undefined || value === "") unset[key] = 1;
+      if (value === undefined) continue;
+      if (value === "") unset[key] = 1;
       else
         set[key] = key === "billingStartAt" ? new Date(value as string) : value;
     }
+    // Only an explicit assignment pins a store to a particular model.
+    if (input.billingPlanId !== undefined) set.billingPlanMode = input.billingPlanId ? "CUSTOM" : "DEFAULT";
     const restaurant = await this.restaurants.findByIdAndUpdate(
       id,
       {
@@ -768,13 +779,6 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   }
   periodRange(period: string, timezone = "America/Sao_Paulo") {
     return zonedPeriodRange(period, timezone);
-  }
-
-  private isRevenuePlan(plan?: Partial<BillingPlan> | null) {
-    return Boolean(
-      plan?.tiers?.length &&
-        plan.tiers.every((tier) => Number.isInteger(Number(tier.minRevenueCents))),
-    );
   }
 
   tierForRevenue(plan: BillingPlan, revenueCents: number) {
@@ -845,16 +849,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async revenuePlanForRestaurant(restaurant: any) {
-    const populated = restaurant.billingPlanId as
-      | (BillingPlan & { _id: Types.ObjectId })
-      | undefined;
-    if (populated && this.isRevenuePlan(populated)) return populated;
     const defaultPlan = await this.ensureDefaultRevenuePlan();
-    await this.restaurants.updateOne(
-      { _id: restaurant._id },
-      { $set: { billingPlanId: defaultPlan._id } },
-    );
-    return defaultPlan as BillingPlan & { _id: Types.ObjectId };
+    return effectiveRevenuePlan<BillingPlan & { _id: Types.ObjectId }>(restaurant, defaultPlan);
   }
 
   async estimateRestaurant(restaurantId: string, period: string) {
@@ -871,7 +867,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       rid,
       start,
       end,
-      restaurant.billingStartAt,
+      restaurant.billingStartAt ?? ((restaurant as any).createdAt ? new Date((restaurant as any).createdAt) : undefined),
     );
     const tier = this.tierForRevenue(plan, basis.revenueCents);
     return {
@@ -918,26 +914,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         });
         continue;
       }
-      const plan = this.isRevenuePlan(restaurant.billingPlanId as any)
-        ? (restaurant.billingPlanId as unknown as BillingPlan & { _id: Types.ObjectId })
-        : (defaultPlan as BillingPlan & { _id: Types.ObjectId });
+      const plan = effectiveRevenuePlan<BillingPlan & { _id: Types.ObjectId }>(restaurant as any, defaultPlan);
       const createdAt = (restaurant as any).createdAt ? new Date((restaurant as any).createdAt) : start;
       const effectiveStart = restaurant.billingStartAt
         ? new Date(restaurant.billingStartAt)
         : createdAt > start
           ? createdAt
           : start;
-      if (!restaurant.billingPlanId || !this.isRevenuePlan(restaurant.billingPlanId as any)) {
-        await this.restaurants.updateOne(
-          { _id: (restaurant as any)._id },
-          {
-            $set: {
-              billingPlanId: plan._id,
-              ...(restaurant.billingStartAt ? {} : { billingStartAt: effectiveStart }),
-            },
-          },
-        );
-      }
       if (effectiveStart > end) {
         results.push({ restaurantId: (restaurant as any)._id, skipped: true });
         continue;
@@ -1063,7 +1046,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           city: restaurant.city,
           state: restaurant.state,
         },
-        planName: value.billingPlanId?.name ?? value.pricingSnapshot?.planName ?? "Menu Flow por faturamento",
+        planName: value.pricingSnapshot?.planName ?? value.billingPlanId?.name ?? "Menu Flow por faturamento",
         paymentSnapshot: { pixReceiverName: payment?.pixReceiverName, pixKey: payment?.pixKey },
         timezone: restaurant.timezone || DEFAULT_BILLING_TIMEZONE,
       },

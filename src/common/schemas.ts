@@ -71,6 +71,7 @@ export class Restaurant {
   @Prop({ default: "America/Sao_Paulo", trim: true }) timezone!: string;
   @Prop({ type: Types.ObjectId, ref: "BillingPlan" })
   billingPlanId?: Types.ObjectId;
+  @Prop({ type: String, enum: ["DEFAULT", "CUSTOM"] }) billingPlanMode?: "DEFAULT" | "CUSTOM";
   @Prop() billingStartAt?: Date;
   @Prop({ min: 1, max: 28 }) billingDueDay?: number;
 }

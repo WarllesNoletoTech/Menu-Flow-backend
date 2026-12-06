@@ -27,6 +27,7 @@ import {
   ValidateNested,
 } from "class-validator";
 import { Type } from "class-transformer";
+import { PartialType } from "@nestjs/swagger";
 import { JwtGuard } from "../auth/jwt.guard";
 import { Role } from "../common/roles";
 import { Roles, RolesGuard } from "../common/roles.guard";
@@ -47,6 +48,7 @@ class PlanDto {
   @Type(() => TierDto)
   tiers!: TierDto[];
 }
+class UpdatePlanDto extends PartialType(PlanDto) {}
 class GenerateDto {
   @Matches(/^\d{4}-(0[1-9]|1[0-2])$/) period!: string;
 }
@@ -82,9 +84,9 @@ export class BillingController {
   }
   @Patch("plans/:id") @Roles(Role.SUPER_ADMIN) update(
     @Param("id") id: string,
-    @Body() b: Partial<PlanDto>,
+    @Body() b: UpdatePlanDto,
   ) {
-    return this.billing.updatePlan(id, b as any);
+    return this.billing.updatePlan(id, b);
   }
   @Patch("restaurants/:id") @Roles(Role.SUPER_ADMIN) assign(
     @Param("id") id: string,

@@ -10,14 +10,29 @@ import { canAcceptOrdersNow, DEFAULT_TIMEZONE, openingStatus, validateBusinessHo
 import { normalizeBrazilianWhatsApp } from '../orders/order-whatsapp';
 import { normalizeReportWhatsapp } from '../users/report-whatsapp';
 import { MENU_FLOW_ORDER_SERVICE_FEE_CENTS } from '../billing/billing-rules';
+import { DevelopmentFeeService } from '../development-fee/development-fee.service';
+import { DevelopmentFeeMode, RestaurantDevelopmentSettings } from './restaurant-development-settings.schema';
 const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
 
 type RestaurantInput = Omit<Partial<Restaurant>, 'establishmentTypeId'> & { establishmentTypeId?: string | Types.ObjectId };
+type DevelopmentSettings = Pick<RestaurantDevelopmentSettings, 'developmentFeeEnabled' | 'developmentFeeMode' | 'aiEnabled'>;
 
 @Injectable()
 export class RestaurantsService {
   private readonly logger = new Logger(RestaurantsService.name);
-  constructor(@InjectModel(Restaurant.name) private readonly restaurants: Model<RestaurantDocument>, @InjectModel(RestaurantSettings.name) private readonly settings: Model<RestaurantSettings>, @InjectModel(User.name) private readonly users: Model<UserDocument>, @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>, @InjectModel(DeliveryZone.name) private readonly deliveryZones: Model<DeliveryZone>, @InjectModel(Payment.name) private readonly payments: Model<Payment>, private readonly auth: AuthService, private readonly locations: LocationsService, @InjectModel(EstablishmentTypeDefinition.name) private readonly establishmentTypes: Model<EstablishmentTypeDefinition>) {}
+  constructor(
+    @InjectModel(Restaurant.name) private readonly restaurants: Model<RestaurantDocument>,
+    @InjectModel(RestaurantSettings.name) private readonly settings: Model<RestaurantSettings>,
+    @InjectModel(User.name) private readonly users: Model<UserDocument>,
+    @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
+    @InjectModel(DeliveryZone.name) private readonly deliveryZones: Model<DeliveryZone>,
+    @InjectModel(Payment.name) private readonly payments: Model<Payment>,
+    private readonly auth: AuthService,
+    private readonly locations: LocationsService,
+    @InjectModel(EstablishmentTypeDefinition.name) private readonly establishmentTypes: Model<EstablishmentTypeDefinition>,
+    private readonly developmentFee: DevelopmentFeeService,
+    @InjectModel(RestaurantDevelopmentSettings.name) private readonly restaurantDevelopmentSettings: Model<RestaurantDevelopmentSettings>,
+  ) {}
 
   async create(input: Pick<Restaurant, 'name' | 'slug'> & RestaurantInput) {
     try {
@@ -70,25 +85,27 @@ export class RestaurantsService {
   async adminDetail(restaurantId: string) {
     await this.ensureRestaurant(restaurantId);
     const rid = new Types.ObjectId(restaurantId);
-    const [establishment, users, settings, deliveryZones, paymentMethods] = await Promise.all([
+    const [establishment, users, settings, deliveryZones, paymentMethods, developmentSettings] = await Promise.all([
       this.restaurants.findById(rid).select('-__v').lean(),
       this.users.find({ restaurantId: rid, role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions').sort({ createdAt: 1 }).lean(),
       this.settings.findOne({ restaurantId: rid }).select('-__v').lean(),
       this.deliveryZones.find({ restaurantId: rid }).sort({ name: 1 }).lean(),
       this.payments.find({ restaurantId: rid }).sort({ method: 1 }).lean(),
+      this.getDevelopmentSettings(rid),
     ]);
     const summaries = users.map(storeUserSummary);
     const [resolvedEstablishment] = await this.resolveTypes([establishment!]);
-    return { establishment: withResolvedType(resolvedEstablishment), owner: summaries.find((user) => user.role === Role.RESTAURANT_ADMIN) ?? null, users: summaries, settings, deliveryZones, paymentMethods };
+    return { establishment: withResolvedType(resolvedEstablishment), owner: summaries.find((user) => user.role === Role.RESTAURANT_ADMIN) ?? null, users: summaries, settings, deliveryZones, paymentMethods, developmentSettings };
   }
 
   async ownerDetail(restaurantId: string): Promise<Record<string, unknown>> {
     await this.ensureRestaurant(restaurantId);
-    const [establishment, settings, deliveryZones, paymentMethods] = await Promise.all([
+    const [establishment, settings, deliveryZones, paymentMethods, developmentSettings] = await Promise.all([
       this.restaurants.findById(restaurantId).select('-__v').lean(),
       this.settings.findOne({ restaurantId }).select('-__v').lean(),
       this.deliveryZones.find({ restaurantId }).sort({ name: 1 }).lean(),
       this.payments.find({ restaurantId }).sort({ method: 1 }).lean(),
+      this.getDevelopmentSettings(new Types.ObjectId(restaurantId)),
     ]);
     const availability = canAcceptOrdersNow({
       blocked: establishment!.blocked,
@@ -98,7 +115,7 @@ export class RestaurantsService {
     });
     const [resolvedEstablishment] = await this.resolveTypes([establishment!]);
     const ownerSettings = settings ? withoutAdminIntegrationSettings(settings) : settings;
-    return { establishment: { ...withResolvedType(resolvedEstablishment), ...availability }, settings: ownerSettings, deliveryZones, paymentMethods };
+    return { establishment: { ...withResolvedType(resolvedEstablishment), ...availability }, settings: ownerSettings, deliveryZones, paymentMethods, developmentSettings };
   }
 
   async rappidexIntegrations(): Promise<Array<Record<string, unknown>>> {
@@ -345,6 +362,31 @@ export class RestaurantsService {
     }
     return this.settings.create({ restaurantId, ...normalized });
   }
+
+  async updateDevelopmentSettings(id: string, { developmentFeeEnabled, developmentFeeMode, aiEnabled }: DevelopmentSettings) {
+    await this.ensureRestaurant(id);
+    const values = { developmentFeeEnabled, developmentFeeMode, aiEnabled };
+    await this.restaurantDevelopmentSettings.updateOne(
+      { _id: new Types.ObjectId(id) },
+      { $set: values },
+      { runValidators: true, upsert: true },
+    );
+    return { ...values, developmentFeeCents: await this.developmentFee.getAmountCents() };
+  }
+
+  private async getDevelopmentSettings(restaurantId: Types.ObjectId) {
+    const [settings, developmentFeeCents] = await Promise.all([
+      this.restaurantDevelopmentSettings.findById(restaurantId).lean(),
+      this.developmentFee.getAmountCents(),
+    ]);
+    return {
+      developmentFeeEnabled: settings?.developmentFeeEnabled ?? false,
+      developmentFeeMode: settings?.developmentFeeMode ?? DevelopmentFeeMode.ALL_DIGITAL,
+      aiEnabled: settings?.aiEnabled ?? false,
+      developmentFeeCents,
+    };
+  }
+
   async businessHours(id: string): Promise<Record<string, unknown>> {
     await this.ensureRestaurant(id);
     const restaurantId = new Types.ObjectId(id);

@@ -1,0 +1,24 @@
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { SchemaTypes, Types } from 'mongoose';
+
+export enum DevelopmentFeeMode {
+  ALL_DIGITAL = 'ALL_DIGITAL',
+  AI_ONLY = 'AI_ONLY',
+}
+
+@Schema({ collection: 'restaurant_development_settings', timestamps: true })
+export class RestaurantDevelopmentSettings {
+  @Prop({ type: SchemaTypes.ObjectId, ref: 'Restaurant', required: true })
+  _id!: Types.ObjectId;
+
+  @Prop({ default: false })
+  developmentFeeEnabled!: boolean;
+
+  @Prop({ type: String, enum: DevelopmentFeeMode, default: DevelopmentFeeMode.ALL_DIGITAL })
+  developmentFeeMode!: DevelopmentFeeMode;
+
+  @Prop({ default: false })
+  aiEnabled!: boolean;
+}
+
+export const RestaurantDevelopmentSettingsSchema = SchemaFactory.createForClass(RestaurantDevelopmentSettings);

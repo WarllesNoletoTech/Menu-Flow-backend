@@ -6,6 +6,7 @@ import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
 import { DeliveryCoverageType } from '../common/schemas';
 import { TenantGuard } from '../common/tenant.guard';
+import { DevelopmentFeeMode } from './restaurant-development-settings.schema';
 import { RestaurantsService } from './restaurants.service';
 
 const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
@@ -45,6 +46,11 @@ class UpdateRestaurantDto extends CreateRestaurantDto {
 
 class UpdateSettingsDto { @IsOptional() @IsNumber() @Min(0) minimumOrder?: number; @IsOptional() @IsBoolean() pickupEnabled?: boolean; @IsOptional() @IsBoolean() deliveryEnabled?: boolean; @IsOptional() @IsNumber() @Min(0) preparationMinutes?: number; @IsOptional() @IsNumber() @Min(0) @Max(100) serviceFeePercent?: number; @IsOptional() @IsBoolean() qrOrderingEnabled?: boolean; @IsOptional() @IsBoolean() qrRequireWaiterApproval?: boolean; }
 class UpdateAdminSettingsDto extends UpdateSettingsDto { @IsOptional() @IsBoolean() rappidexEnabled?: boolean; @IsOptional() @IsBoolean() tableServiceEnabled?: boolean; @IsOptional() @IsBoolean() waiterAppEnabled?: boolean; }
+class UpdateDevelopmentSettingsDto {
+  @IsBoolean() developmentFeeEnabled!: boolean;
+  @IsEnum(DevelopmentFeeMode) developmentFeeMode!: DevelopmentFeeMode;
+  @IsBoolean() aiEnabled!: boolean;
+}
 class RappidexIntegrationDto { @IsBoolean() enabled!: boolean; }
 class DeliveryZoneDto { @IsOptional() @IsMongoId() id?: string; @IsEnum(DeliveryCoverageType) coverageType!: DeliveryCoverageType; @IsOptional() @IsString() @MinLength(1) name?: string; @IsNumber() @Min(0) fee!: number; @IsOptional() @IsBoolean() active?: boolean; }
 class PaymentMethodDto { @IsIn(['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD']) method!: string; @IsString() @MinLength(1) name!: string; @IsBoolean() active!: boolean; }
@@ -73,7 +79,7 @@ export class RestaurantsController {
   @Get() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) list() { return this.restaurants.list(); }
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
   @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
-  @Get('me') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Get('me') @Header('Cache-Control', 'no-store, private') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   mine(@Req() request: { user: { restaurantId: string } }): Promise<Record<string, unknown>> { return this.restaurants.ownerDetail(request.user.restaurantId); }
   @Get('my-context') @Roles(Role.RESTAURANT_ADMIN, Role.EMPLOYEE) @UseGuards(JwtGuard, RolesGuard)
   myContext(@Req() request: { user: { restaurantId: string } }) { return this.restaurants.memberContext(request.user.restaurantId); }
@@ -101,7 +107,7 @@ export class RestaurantsController {
   deleteMyEmployee(@Req() request: { user: { restaurantId: string } }, @Param('userId') userId: string) { return this.restaurants.deleteEmployee(request.user.restaurantId, userId); }
   @Post() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) create(@Body() body: CreateRestaurantDto) { return this.restaurants.create(body); }
   @Post('with-admin') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) createWithOwner(@Body() body: EstablishmentWithOwnerDto) { return this.restaurants.createWithOwner(body.establishment as Required<Pick<CreateRestaurantDto, 'name' | 'slug' | 'city' | 'state' | 'establishmentTypeId'>> & CreateRestaurantDto, body.owner); }
-  @Get(':restaurantId/admin-detail') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) adminDetail(@Param('restaurantId') id: string) { return this.restaurants.adminDetail(id); }
+  @Get(':restaurantId/admin-detail') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) adminDetail(@Param('restaurantId') id: string) { return this.restaurants.adminDetail(id); }
   @Get(':restaurantId/business-hours') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) businessHours(@Param('restaurantId') id: string) { return this.restaurants.businessHours(id); }
   @Patch(':restaurantId/business-hours') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateBusinessHours(@Param('restaurantId') id: string, @Req() request: { user: { sub: string } }, @Body() body: BusinessHoursDto) { return this.restaurants.updateBusinessHours(id, body.days, request.user.sub, true); }
   @Post(':restaurantId/delivery-zones') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
@@ -117,5 +123,9 @@ export class RestaurantsController {
   @Patch(':restaurantId') @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, TenantGuard, RolesGuard) update(@Param('restaurantId') id: string, @Body() body: UpdateRestaurantDto, @Req() request: { user: { role: Role } }) { return this.restaurants.update(id, body, request.user.role); }
   @Patch(':restaurantId/integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateRappidexIntegration(@Param('restaurantId') id: string, @Body() body: RappidexIntegrationDto) { return this.restaurants.updateRappidexIntegration(id, body.enabled); }
   @Patch(':restaurantId/settings') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateSettings(@Param('restaurantId') id: string, @Body() body: UpdateAdminSettingsDto) { return this.restaurants.updateSettings(id, body); }
+  @Patch(':restaurantId/development-settings') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  updateDevelopmentSettings(@Param('restaurantId') id: string, @Body() body: UpdateDevelopmentSettingsDto) {
+    return this.restaurants.updateDevelopmentSettings(id, body);
+  }
   @Get(':slug') @Header('Cache-Control', 'no-store') find(@Param('slug') slug: string): Promise<Record<string, unknown>> { return this.restaurants.bySlug(slug); }
 }

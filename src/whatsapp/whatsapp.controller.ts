@@ -16,12 +16,6 @@ class ConnectionDto {
   @IsString() @Matches(/^\d{5,30}$/) phoneNumberId!: string;
   @IsString() @MinLength(20) @MaxLength(4096) accessToken!: string;
 }
-class SignupDto {
-  @IsString() @MinLength(10) @MaxLength(4096) code!: string;
-  @IsString() @Matches(/^\d{5,30}$/) wabaId!: string;
-  @IsString() @Matches(/^\d{5,30}$/) phoneNumberId!: string;
-  @IsOptional() @IsString() @Matches(/^\d{6}$/) pin?: string;
-}
 class ReplyDto {
   @IsString() @MinLength(1) @MaxLength(4000) text!: string;
   @IsUUID('4') requestId!: string;
@@ -34,8 +28,6 @@ type ActorRequest = { user: { restaurantId: string } };
 export class WhatsappController {
   constructor(private readonly service: WhatsappService) {}
   @Get('settings') @Header('Cache-Control', 'no-store, private') settings(@Req() r: ActorRequest) { return this.service.getSettings(r.user.restaurantId); }
-  @Post('embedded-signup') @Header('Cache-Control', 'no-store, private') signup(@Req() r: ActorRequest, @Body() dto: SignupDto) { return this.service.embeddedSignup(r.user.restaurantId, dto); }
-  @Delete('embedded-signup') disconnectOwn(@Req() r: ActorRequest) { return this.service.disconnect(r.user.restaurantId, true); }
   @Patch('settings') update(@Req() r: ActorRequest, @Body() dto: SettingsDto) { return this.service.updateSettings(r.user.restaurantId, dto); }
   @Get('conversations') @Header('Cache-Control', 'no-store, private') inbox(@Req() r: ActorRequest) { return this.service.inbox(r.user.restaurantId); }
   @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string) { return this.service.history(r.user.restaurantId, id); }

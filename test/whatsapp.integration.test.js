@@ -92,33 +92,25 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
     assert.equal(await messages.countDocuments({conversationId:productionConversation._id,direction:'OUT',status:'failed'}),1);
    } finally {mode='ok';if(previous===undefined)delete process.env.WHATSAPP_TEST_BR_RECIPIENTS;else process.env.WHATSAPP_TEST_BR_RECIPIENTS=previous;if(previousSenders===undefined)delete process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS;else process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS=previousSenders;}
   });
-  await t.test('embedded signup authorizes and isolates two stores, subscribes and skips registration for coexistence',async()=>{
-   const previousFetch=global.fetch; const keys=['WHATSAPP_APP_ID','WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID']; const old=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+  await t.test('connection management is admin-only even with legacy signup env vars',async()=>{
+   const keys=['WHATSAPP_APP_ID','WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID'];const previous=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
    Object.assign(process.env,{WHATSAPP_APP_ID:'999999',WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID:'888888'});
-   const calls=[];const token='embedded-private-token-123456';
-   global.fetch=async(url,options)=>{
-    if(!String(url).startsWith('https://graph.facebook.com/'))return previousFetch(url,options);
-    const u=new URL(url);const path=u.pathname.replace(/^\/v\d+\.0\//,'');calls.push({path,body:options.body?JSON.parse(options.body):null});
-    const data=path==='oauth/access_token'?{access_token:token}:path==='debug_token'?{data:{app_id:'999999',is_valid:true,scopes:['whatsapp_business_management','whatsapp_business_messaging']}}:path==='555555/phone_numbers'?{data:[{id:'333333'}]}:path==='666666/phone_numbers'?{data:[{id:'444444'}]}:path==='333333'?{id:'333333',display_phone_number:'+55 11 90000-0001',is_on_biz_app:true,platform_type:'CLOUD_API'}:path==='444444'?{id:'444444',display_phone_number:'+55 11 90000-0002',is_on_biz_app:false,platform_type:'CLOUD_API'}:{success:true};
-    return new Response(JSON.stringify(data));
-   };
    try {
-    const c=await restaurants.create({name:'Loja C',slug:'loja-c'}),d=await restaurants.create({name:'Loja D',slug:'loja-d'});
-    const userC=await mkUser('RESTAURANT_ADMIN',c._id),userD=await mkUser('RESTAURANT_ADMIN',d._id);
-    const signup={code:'code-test-123456789',wabaId:'555555',phoneNumberId:'333333'};
-    assert.equal((await call('/whatsapp/embedded-signup',admin,'POST',signup)).status,403);
-    assert.equal((await call('/whatsapp/embedded-signup',userC,'POST',{...signup,restaurantId:d.id})).status,400);
-    const r=await call('/whatsapp/embedded-signup',userC,'POST',signup);assert.equal(r.status,201);assert.equal(r.body.connected,true);assert.equal(r.body.coexistence,true);assert.ok(!JSON.stringify(r.body).includes(token));assert.ok(!calls.some(c=>c.path==='333333/register'));
-    assert.equal((await call('/whatsapp/embedded-signup',userD,'POST',signup)).status,409);
-    const r2=await call('/whatsapp/embedded-signup',userD,'POST',{...signup,wabaId:'666666',phoneNumberId:'444444',pin:'123456'});assert.equal(r2.status,201);assert.equal(r2.body.coexistence,false);assert.ok(calls.some(c=>c.path==='444444/register'));
-    assert.ok(calls.some(c=>c.path==='555555/subscribed_apps'));assert.ok(calls.some(c=>c.path==='666666/subscribed_apps'));
+    const c=await restaurants.create({name:'Loja C',slug:'loja-c'}),userC=await mkUser('RESTAURANT_ADMIN',c._id);
+    const path=`/whatsapp/admin/stores/${c.id}/connection`,input={phoneNumberId:'333333',accessToken:'private-test-token-123456789'};
+    assert.equal((await call('/whatsapp/embedded-signup',userC,'POST',{code:'code-test-123456789',wabaId:'555555',phoneNumberId:'333333'})).status,404);
+    assert.equal((await call('/whatsapp/embedded-signup',userC,'DELETE')).status,404);
+    assert.equal((await call(path,userC,'POST',input)).status,403);
+    assert.equal((await call(path,userC,'DELETE')).status,403);
+    const r=await call(path,admin,'POST',input);assert.equal(r.status,201);assert.equal(r.body.connected,true);assert.equal(r.body.connectionSource,'manual');assert.ok(!JSON.stringify(r.body).includes(input.accessToken));
+    const settingsResult=await call('/whatsapp/settings',userC);assert.equal(settingsResult.status,200);assert.equal(settingsResult.body.connected,true);assert.ok(!('signup' in settingsResult.body));
     await service.updateSettings(c.id,{enabled:true});
     const echo={object:'whatsapp_business_account',entry:[{id:'555555',changes:[{field:'smb_message_echoes',value:{metadata:{phone_number_id:'333333'},message_echoes:[{to:'5511999999999',id:'echo-1',type:'text',text:{body:'Oi do celular'},timestamp:String(Math.floor(Date.now()/1000))}]}}]}]};
-    assert.equal((await webhook(echo)).status,200);assert.equal((await webhook(echo)).status,200);
-    const conversation=await conversations.findOne({restaurantId:c._id,customerPhone:'5511999999999'});assert.equal(conversation.human,true);assert.equal(await messages.countDocuments({conversationId:conversation._id,direction:'OUT'}),1);assert.equal(await messages.countDocuments({restaurantId:d._id}),0);
-    assert.equal((await call('/whatsapp/embedded-signup',userC,'DELETE')).status,200);assert.equal((await service.getSettings(c.id)).connected,false);assert.equal((await service.getSettings(d.id)).connected,true);
-    assert.equal((await call('/whatsapp/embedded-signup',owner,'DELETE')).status,409);
-   }finally{global.fetch=previousFetch;for(const k of keys){if(old[k]===undefined)delete process.env[k];else process.env[k]=old[k];}}
+    const before=sent.length;assert.equal((await webhook(echo)).status,200);assert.equal((await webhook(echo)).status,200);await drain();assert.equal(sent.length,before);
+    const conversation=await conversations.findOne({restaurantId:c._id,customerPhone:'5511999999999'});assert.equal(conversation.human,true);assert.equal(await messages.countDocuments({conversationId:conversation._id,direction:'OUT'}),1);
+    await webhook(incoming('333333','after-echo','Oi'));await drain();assert.equal(sent.length,before);
+    assert.equal((await call(path,admin,'DELETE')).status,200);assert.equal((await service.getSettings(c.id)).connected,false);assert.equal((await service.getSettings(b.id)).connected,true);
+   }finally{for(const k of keys){if(previous[k]===undefined)delete process.env[k];else process.env[k]=previous[k];}}
   });
   await t.test('paused bot still records inbound; disconnected number cannot send',async()=>{
    await service.updateSettings(a.id,{enabled:false});const before=sent.length;await webhook(incoming('111111','paused'));await drain();assert.equal(sent.length,before);

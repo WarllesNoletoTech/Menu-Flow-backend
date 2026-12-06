@@ -31,6 +31,7 @@ export class WhatsappConversation {
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;
   @Prop({ default: '' }) lastText!: string;
+  @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
 WhatsappConversationSchema.index({ restaurantId: 1, phoneNumberId: 1, customerPhone: 1 }, { unique: true });

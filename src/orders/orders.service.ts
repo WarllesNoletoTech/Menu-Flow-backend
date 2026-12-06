@@ -516,6 +516,7 @@ export class OrdersService {
             deliveryFeeCents,
             customerServiceFeeCents,
             developmentFeeCents,
+            checkoutSource: source,
             discount: discountCents / 100,
             discountCents,
             total: totalCents / 100,

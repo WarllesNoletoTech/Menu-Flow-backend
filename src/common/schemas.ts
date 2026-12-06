@@ -309,6 +309,9 @@ export class Order {
   @Prop({ default: 0, min: 0 }) customerServiceFeeCents!: number;
   @Prop({ default: 0, min: 0, validate: Number.isSafeInteger, immutable: true })
   developmentFeeCents!: number;
+  @Prop() developmentFeeReceivedAt?: Date;
+  @Prop() developmentFeeRefundedAt?: Date;
+  @Prop({ enum: ["WEB", "AI"] }) checkoutSource?: string;
   @Prop({ default: 0 }) discount!: number;
   @Prop({ default: 0, min: 0 }) discountCents!: number;
   @Prop({ required: true }) total!: number;

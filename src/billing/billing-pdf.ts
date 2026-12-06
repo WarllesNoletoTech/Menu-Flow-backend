@@ -2,6 +2,9 @@ import { deflateSync, inflateSync } from "node:zlib";
 
 type Report = {
   reportNumber: string;
+  developmentFee?: boolean;
+  dueDate?: Date;
+  settlementStatus?: string;
   periodStart: Date | string;
   periodEnd: Date | string;
   generatedAt: Date | string;
@@ -307,7 +310,7 @@ export function renderBillingReportPdf(
     } else {
       t(MARGIN_LEFT, 775, "Menu Flow", 16, true);
     }
-    tRight(CONTENT_RIGHT, 778, "RELATÓRIO DE SERVIÇOS", 14, true);
+    tRight(CONTENT_RIGHT, 778, report.developmentFee ? "TAXA DE DESENVOLVIMENTO" : "RELATÓRIO DE SERVIÇOS", report.developmentFee ? 12 : 14, true);
     raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, 761, report.reportNumber, 8, true);
     line(710, true);
@@ -351,16 +354,16 @@ export function renderBillingReportPdf(
       line(y);
       y -= 22;
 
-      t(MARGIN_LEFT, y, "TAXAS DE SERVIÇO MENU FLOW", 11, true);
+      t(MARGIN_LEFT, y, report.developmentFee ? "REPASSE SEMANAL" : "TAXAS DE SERVIÇO MENU FLOW", 11, true);
       y -= 18;
       t(
         MARGIN_LEFT,
         y,
-        "Valores das taxas de serviço cobradas dos clientes nos pedidos concluídos",
+        report.developmentFee ? "Taxas recebidas e ajustes registrados no período." : "Valores das taxas de serviço cobradas dos clientes nos pedidos concluídos",
         9,
       );
       y -= 14;
-      t(MARGIN_LEFT, y, "e repassadas ao Menu Flow no período informado.", 9);
+      t(MARGIN_LEFT, y, report.developmentFee && report.dueDate ? `Vencimento: ${date(report.dueDate, report.timezone)} | ${report.settlementStatus === "PAID" ? "Pago/compensado" : report.settlementStatus === "OPEN" ? "Em aberto" : report.settlementStatus === "OVERDUE" ? "Vencido" : "Aguardando pagamento"}` : "e repassadas ao Menu Flow no período informado.", 9);
       y -= 20;
       t(MARGIN_LEFT, y, `Pedidos concluídos: ${report.orderCount}`, 9);
       tRight(
@@ -383,7 +386,7 @@ export function renderBillingReportPdf(
     t(MARGIN_LEFT + 82, y, "DATA", 7.5, true);
     t(MARGIN_LEFT + 145, y, "HORA", 7.5, true);
     t(MARGIN_LEFT + 190, y, "MODALIDADE", 7.5, true);
-    t(MARGIN_LEFT + 276, y, "VALOR PAGO", 7.5, true);
+    t(MARGIN_LEFT + 276, y, report.developmentFee ? "TOTAL PEDIDO" : "VALOR PAGO", 7.5, true);
     t(MARGIN_LEFT + 380, y, "TAXA", 7.5, true);
     y -= 8;
     line(y);
@@ -410,7 +413,7 @@ export function renderBillingReportPdf(
       y -= 23;
       t(MARGIN_LEFT, y, "RESUMO FINANCEIRO", 11, true);
       y -= 21;
-      t(MARGIN_LEFT + 155, y, "Taxas de serviço Menu Flow", 9);
+      t(MARGIN_LEFT + 155, y, report.developmentFee ? "Taxas e ajustes" : "Taxas de serviço Menu Flow", 9);
       tRight(CONTENT_RIGHT, y, money(report.serviceFeeTotalCents), 10, true);
       y -= 18;
       t(MARGIN_LEFT + 155, y, "Mensalidade Menu Flow", 9);
@@ -423,7 +426,7 @@ export function renderBillingReportPdf(
       );
       y -= 27;
       raw(`${EMERALD} rg`);
-      t(MARGIN_LEFT + 155, y, "TOTAL A PAGAR", 13, true);
+      t(MARGIN_LEFT + 155, y, report.developmentFee && report.totalCents < 0 ? "CRÉDITO" : "TOTAL A PAGAR", 13, true);
       tRight(CONTENT_RIGHT, y, money(report.totalCents), 13, true);
       raw(`${GRAPHITE} rg`);
       y -= 31;

@@ -33,6 +33,7 @@ export class WhatsappController {
   @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string) { return this.service.history(r.user.restaurantId, id); }
   @Patch('conversations/:id') mode(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ModeDto) { return this.service.mode(r.user.restaurantId, id, dto.human); }
   @Post('conversations/:id/messages') reply(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ReplyDto) { return this.service.reply(r.user.restaurantId, id, dto.text, dto.requestId); }
+  @Get('admin/ai-usage') @Roles(Role.SUPER_ADMIN) aiUsage() { return this.service.aiStats(); }
   @Get('admin/stores') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) stores() { return this.service.adminStores(); }
   @Post('admin/stores/:id/connection') @Roles(Role.SUPER_ADMIN) connect(@Param('id') id: string, @Body() dto: ConnectionDto) { return this.service.connect(id, dto); }
   @Delete('admin/stores/:id/connection') @Roles(Role.SUPER_ADMIN) disconnect(@Param('id') id: string) { return this.service.disconnect(id); }

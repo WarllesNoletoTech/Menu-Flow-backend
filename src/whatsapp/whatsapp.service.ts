@@ -1,3 +1,4 @@
+import { WhatsappAiService } from './whatsapp-ai.service';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -19,6 +20,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     @InjectModel(WhatsappMessage.name) private readonly messages: Model<WhatsappMessage>,
     @InjectModel(Restaurant.name) private readonly restaurants: Model<Restaurant>,
     @InjectModel(RestaurantSettings.name) private readonly settings: Model<RestaurantSettings>,
+    private readonly ai: WhatsappAiService,
   ) {}
   async onModuleInit() {
     // Unique indexes are a correctness requirement for tenant isolation and deduplication.
@@ -45,7 +47,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   async getSettings(id: string) {
     const rid = this.oid(id); const [c, store] = await Promise.all([this.connections.findOne({ restaurantId: rid }).lean(), this.restaurants.findById(rid).lean()]);
     if (!store) throw new NotFoundException('Loja não encontrada.');
-    return { ...this.publicConnection(c), serverReady: this.readiness().ready, menuUrl: this.menuUrl(store.slug) };
+    return { ...this.publicConnection(c), serverReady: this.readiness().ready, aiEnabled: await this.ai.enabled(rid), aiReady: this.ai.ready(), aiOrderPilot: this.ai.orderPilot(), menuUrl: this.menuUrl(store.slug) };
   }
   private menuUrl(slug: string) { const base = process.env.WHATSAPP_PUBLIC_MENU_URL?.replace(/\/+$/, ''); return base ? `${base}/${encodeURIComponent(slug)}` : ''; }
   async updateSettings(id: string, input: { enabled?: boolean; greeting?: string; deliveryText?: string; handoffText?: string }) {
@@ -54,6 +56,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if (input.enabled) { this.ensureReady(); if (!c.verifiedAt || !c.phoneNumberId) throw new BadRequestException('Conecte um número primeiro.'); }
     await this.connections.updateOne({ restaurantId: rid }, { $set: input }); return this.getSettings(id);
   }
+  async aiStats() { return { model: process.env.WHATSAPP_AI_MODEL || null, ready: this.ai.ready(), orderPilot: this.ai.orderPilot(), rows: await this.ai.stats() }; }
   async adminStores() {
     const [stores, connections] = await Promise.all([this.restaurants.find().select('name slug blocked').sort({ name: 1 }).lean(), this.connections.find().lean()]);
     const map = new Map(connections.map(c => [c.restaurantId.toString(), c]));
@@ -225,14 +228,22 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'sent', metaId: data.messages[0].id, sentAt: new Date() } });
       await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: '' } }); return;
     }
-    const command = normalize(message.text);
+    if (await this.messages.exists({key:`bot:${message.key}`,restaurantId:connection.restaurantId})) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
+    const command = normalize(message.text).replace(/[!?.,]+$/g,'').trim();
     const resume = ['menu','inicio'].includes(command);
     const stop = ['sair','parar','stop'].includes(command);
     const eligible = connection.enabled && (resume || stop || (!c.human && !c.optedOut));
     if (resume) await this.conversations.updateOne({ _id: c._id }, { $set: { human: false, optedOut: false } });
     if (eligible) {
       const setting = await this.settings.findOne({ restaurantId: connection.restaurantId }).lean();
-      const reply = botReply(message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text, { name: store.name, menuUrl: this.menuUrl(store.slug), greeting: connection.greeting, deliveryText: connection.deliveryText, handoffText: connection.handoffText, address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false });
+      const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), greeting: connection.greeting, deliveryText: connection.deliveryText, handoffText: connection.handoffText, address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
+      const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
+      const fixed = botReply(effectiveText, botData);
+      const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
+      const reply = track ? { text: await this.ai.track(c), human: false, optedOut: false } : (resume || stop || fixed.human || message.text.startsWith('[Mensagem não textual')) ? fixed : (await this.ai.respond(c,message,store,botData).catch(()=>null)) || fixed;
+      // Recheck after AI calls: a human takeover must suppress bot replies.
+      const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();
+      if (!live || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
       // Deterministic key prevents duplicate replies after a worker restart.
       await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
       if (reply.human || message.text.startsWith('[Mensagem não textual')) await this.conversations.updateOne({ _id: c._id }, { $set: { human: true } });

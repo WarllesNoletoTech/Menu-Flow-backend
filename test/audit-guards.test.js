@@ -33,3 +33,19 @@ test('retorno tardio de falha não reabre trabalho já impresso',async()=>{
  const service=new PrinterService({findOne:async()=>({claimedBy:'printer-1',status:'PRINTED',attempts:1}),findOneAndUpdate:()=>assert.fail('não deve atualizar')}, {findOne:()=>({lean:async()=>({restaurantId:rid})})}, {exists:async()=>true}, {}, {}, {}, {});
  assert.deepEqual(await service.acknowledge('mfpr_test',String(uid),{deviceId:'printer-1',success:false}),{ok:true,status:'PRINTED'});
 });
+
+test('falha temporária de banco não invalida a sessão como credenciais inválidas',async()=>{
+ const payload={sub:String(uid),role:Role.RESTAURANT_ADMIN,restaurantId:String(rid)};
+ const guard=new JwtGuard({verifyAsync:async()=>payload},{findOne:()=>({select:()=>({lean:async()=>{throw Error('database unavailable')}})})},{exists:async()=>true});
+ await assert.rejects(guard.canActivate(request().ctx),{status:503});
+ const optional=new OptionalJwtGuard({verifyAsync:async()=>({sub:String(uid),role:Role.CUSTOMER})},{exists:async()=>{throw Error('database unavailable')}});
+ await assert.rejects(optional.canActivate(request().ctx),{status:503});
+});
+test('guard consulta usuário e estabelecimento em paralelo sem cache de autorização',async()=>{
+ const payload={sub:String(uid),role:Role.RESTAURANT_ADMIN,restaurantId:String(rid)};
+ let release;let allowed=true;let reads=0;
+ const wait=new Promise(resolve=>{release=resolve});
+ const guard=new JwtGuard({verifyAsync:async()=>payload},{findOne:()=>({select:()=>({lean:async()=>{await wait;return {restaurantId:rid}}})})},{exists:async()=>{reads++;release();return allowed}});
+ assert.equal(await guard.canActivate(request().ctx),true);
+ allowed=false;await assert.rejects(guard.canActivate(request().ctx),{status:401});assert.equal(reads,2);
+});

@@ -1,3 +1,4 @@
+import { AuthModule } from '../auth/auth.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { CashMovement, CashMovementSchema, CashRegisterShift, CashRegisterShiftSchema, Restaurant, RestaurantSchema, User, UserSchema } from '../common/schemas';
@@ -7,6 +8,7 @@ import { CashRegisterService } from './cash-register.service';
 
 @Module({
   imports: [
+    AuthModule,
     PrinterModule,
     MongooseModule.forFeature([
       { name: CashRegisterShift.name, schema: CashRegisterShiftSchema },

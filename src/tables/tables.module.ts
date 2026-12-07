@@ -1,3 +1,4 @@
+import { AuthModule } from '../auth/auth.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Order, OrderSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableEvent, TableEventSchema, TableSession, TableSessionSchema, User, UserSchema } from '../common/schemas';
@@ -10,6 +11,7 @@ import { TablesService } from './tables.service';
 
 @Module({
   imports: [
+    AuthModule,
     OrdersModule,
     PrinterModule,
     NotificationsModule,

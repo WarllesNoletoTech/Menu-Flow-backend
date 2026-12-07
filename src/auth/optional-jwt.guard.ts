@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -12,14 +12,14 @@ export class OptionalJwtGuard implements CanActivate {
     const req = context.switchToHttp().getRequest<{ headers: { authorization?: string }; user?: { sub: string; role: Role } }>();
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
     if (!token) return true;
-    try {
-      const payload = await this.jwt.verifyAsync<{ sub: string; role: Role }>(token);
-      if (payload.role !== Role.CUSTOMER || !(await this.users.exists({ _id: payload.sub, role: Role.CUSTOMER, active: true, deletedAt: null }))) throw new UnauthorizedException();
-      req.user = payload;
-    } catch (error) {
-      if (error instanceof UnauthorizedException) throw error;
-      throw new UnauthorizedException('Invalid authentication token');
-    }
+    let payload: { sub: string; role: Role };
+    try { payload = await this.jwt.verifyAsync<{ sub: string; role: Role }>(token); }
+    catch { throw new UnauthorizedException('Invalid authentication token'); }
+    if (payload.role !== Role.CUSTOMER || !/^[a-f0-9]{24}$/i.test(payload.sub || '')) throw new UnauthorizedException();
+    const user = await this.users.exists({ _id: payload.sub, role: Role.CUSTOMER, active: true, deletedAt: null })
+      .catch(() => { throw new ServiceUnavailableException('Não foi possível validar a sessão agora. Tente novamente.'); });
+    if (!user) throw new UnauthorizedException();
+    req.user = payload;
     return true;
   }
 }

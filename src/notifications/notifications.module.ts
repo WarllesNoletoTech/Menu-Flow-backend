@@ -1,3 +1,4 @@
+import { AuthModule } from '../auth/auth.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
@@ -11,7 +12,7 @@ import { NotificationsPushController } from './notifications-push.controller';
 import { NotificationsService } from './notifications.service';
 
 @Module({
-  imports:[MongooseModule.forFeature([
+  imports: [AuthModule, MongooseModule.forFeature([
     {name:NotificationPreference.name,schema:NotificationPreferenceSchema},
     {name:OneSignalSubscriptionRecord.name,schema:OneSignalSubscriptionRecordSchema},
     {name:Restaurant.name,schema:RestaurantSchema},

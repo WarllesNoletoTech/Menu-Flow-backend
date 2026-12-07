@@ -313,6 +313,7 @@ export class Order {
   @Prop() developmentFeeReceivedAt?: Date;
   @Prop() developmentFeeRefundedAt?: Date;
   @Prop({ enum: ["WEB", "AI"] }) checkoutSource?: string;
+  @Prop() aiSuggestedProductId?: string;
   @Prop({ default: 0 }) discount!: number;
   @Prop({ default: 0, min: 0 }) discountCents!: number;
   @Prop({ required: true }) total!: number;

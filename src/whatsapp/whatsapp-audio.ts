@@ -2,7 +2,11 @@
 export const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 export const MAX_AUDIO_SECONDS = 120;
 export const AUDIO_MODEL = 'gpt-transcribe';
-export class VoiceError extends Error { constructor(public readonly code:string){super(code);} }
+const safeCode=(v:unknown):string|undefined=>typeof v==='string'&&/^[a-zA-Z0-9_.-]{1,80}$/.test(v)&&!/^sk[-_]/i.test(v)?v:undefined;
+export class VoiceError extends Error { constructor(public readonly code:string,public readonly providerCode?:string,public readonly param?:string,public readonly requestId?:string){super(code);} }
+export function safeVoiceError(e:unknown){return e instanceof VoiceError?{code:e.code,providerCode:e.providerCode,param:e.param,requestId:e.requestId}:{code:e instanceof Error&&['TimeoutError','AbortError'].includes(e.name)?'audio_timeout':'transcription_unavailable'};}
+async function providerError(res:Response,code:string){const data:any=await res.json().catch(()=>null);return new VoiceError(code,safeCode(data?.error?.code===undefined?undefined:String(data.error.code)),safeCode(data?.error?.param),safeCode(res.headers.get('x-request-id')||res.headers.get('x-fb-trace-id')));}
+
 export function opusDuration(bytes:Buffer):number {
  let offset=0,serial:number|undefined,preSkip:number|undefined,last=-1n,eos=false;
  while(offset<bytes.length){
@@ -23,24 +27,39 @@ export function trustedMediaUrl(value:unknown):string {
  let u:URL;try{u=new URL(String(value));}catch{throw new VoiceError('invalid_media_url');}
  if(u.protocol!=='https:'||u.username||u.password||u.port||!['lookaside.fbsbx.com','lookaside.facebook.com'].includes(u.hostname))throw new VoiceError('invalid_media_url');return u.href;
 }
-export async function downloadVoice(mediaId:string,phoneNumberId:string,version:string,token:string,fetcher:typeof fetch=fetch){
+async function downloadVoiceOnce(mediaId:string,phoneNumberId:string,version:string,token:string,fetcher:typeof fetch,deadline:AbortSignal){
  if(!/^\d{1,40}$/.test(mediaId)||!/^\d{1,40}$/.test(phoneNumberId)||!/^v\d+\.0$/.test(version))throw new VoiceError('invalid_media_id');
  const headers={Authorization:`Bearer ${token}`};
- const meta=await fetcher(`https://graph.facebook.com/${version}/${mediaId}?phone_number_id=${phoneNumberId}`,{headers,redirect:'error',signal:AbortSignal.timeout(8000)});
- if(!meta.ok)throw new VoiceError(`meta_media_${meta.status}`);
- const data:any=await meta.json();if(String(data.id)!==mediaId||!/^audio\/ogg(?:;|$)/i.test(String(data.mime_type||'')))throw new VoiceError('unsupported_audio');
+ const meta=await fetcher(`https://graph.facebook.com/${version}/${mediaId}?phone_number_id=${phoneNumberId}`,{headers,redirect:'error',signal:AbortSignal.any([deadline,AbortSignal.timeout(8000)])});
+ if(!meta.ok)throw await providerError(meta,`meta_media_${meta.status}`);
+ const data:any=await meta.json();if(String(data.id)!==mediaId||!/^audio\/(?:ogg|opus)(?:\s*;|$)/i.test(String(data.mime_type||'')))throw new VoiceError('unsupported_audio');
  if(Number(data.file_size)>MAX_AUDIO_BYTES)throw new VoiceError('audio_too_large');
- const response=await fetcher(trustedMediaUrl(data.url),{headers,redirect:'error',signal:AbortSignal.timeout(8000)});
- if(!response.ok||!response.body)throw new VoiceError(`meta_download_${response.status}`);
+ let url=trustedMediaUrl(data.url);let response:Response;
+ // Allow redirects only to the same explicitly trusted Meta media hosts, never forward credentials elsewhere.
+ for(let hop=0;;hop++){
+  response=await fetcher(url,{headers,redirect:'manual',signal:AbortSignal.any([deadline,AbortSignal.timeout(10000)])});
+  if(![301,302,303,307,308].includes(response.status))break;
+  if(hop>=1||!response.headers.get('location'))throw new VoiceError('invalid_media_redirect');
+  url=trustedMediaUrl(new URL(response.headers.get('location')!,url).href);await response.body?.cancel();
+ }
+ if(!response.ok||!response.body)throw await providerError(response,`meta_download_${response.status}`);
  if(Number(response.headers.get('content-length'))>MAX_AUDIO_BYTES){await response.body.cancel();throw new VoiceError('audio_too_large');}
  const chunks:Buffer[]=[];let length=0;const reader=response.body.getReader();
  try{while(true){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>MAX_AUDIO_BYTES){await reader.cancel();throw new VoiceError('audio_too_large');}chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}
  const bytes=Buffer.concat(chunks);return {bytes,seconds:opusDuration(bytes)};
 }
+export async function downloadVoice(mediaId:string,phoneNumberId:string,version:string,token:string,fetcher:typeof fetch=fetch){
+ const deadline=AbortSignal.timeout(40000);
+ try{return await downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);}
+ catch(e){const code=safeVoiceError(e).code;const retryable=/^meta_(?:media|download)_(?:429|5\d\d)$/.test(code)||code==='meta_download_404'||code==='audio_timeout'||e instanceof TypeError;
+  if(!retryable||deadline.aborted)throw e;
+  return downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);
+ }
+}
 export async function transcribeVoice(bytes:Buffer,key:string,fetcher:typeof fetch=fetch){
- const form=new FormData();form.set('model',AUDIO_MODEL);form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');form.set('response_format','json');form.set('prompt','Português brasileiro. Transcreva fielmente nomes de produtos, tamanhos, quantidades, valores e endereços. Não invente palavras.');
+ const form=new FormData();form.set('model',AUDIO_MODEL);form.set('language','pt');form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');form.set('prompt','Português brasileiro. Transcreva fielmente nomes de produtos, tamanhos, quantidades, valores e endereços. Não invente palavras.');
  const res=await fetcher('https://api.openai.com/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${key}`},body:form,redirect:'error',signal:AbortSignal.timeout(18000)});
- if(!res.ok)throw new VoiceError(`openai_audio_${res.status}`);const data:any=await res.json();const text=typeof data.text==='string'?data.text.trim():'';
+ if(!res.ok)throw await providerError(res,`openai_audio_${res.status}`);const data:any=await res.json();const text=typeof data.text==='string'?data.text.trim():'';
  if(!text||text.length>4000)throw new VoiceError('invalid_transcript');return text;
 }
 export function voiceCost(seconds:number,usdBrl:number):number|null{return Number.isFinite(usdBrl)&&usdBrl>0?seconds/60*0.0045*usdBrl:null;}

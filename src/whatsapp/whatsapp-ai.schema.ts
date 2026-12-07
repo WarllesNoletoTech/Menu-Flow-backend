@@ -18,3 +18,5 @@ export class WhatsappAiUsage {
 export const WhatsappAiUsageSchema=SchemaFactory.createForClass(WhatsappAiUsage);
 WhatsappAiUsageSchema.index({restaurantId:1,day:1});WhatsappAiUsageSchema.index({restaurantId:1,month:1});
 WhatsappAiUsageSchema.index({restaurantId:1,conversationId:1,day:1});
+
+WhatsappAiUsageSchema.index({restaurantId:1,conversationId:1,createdAt:1});

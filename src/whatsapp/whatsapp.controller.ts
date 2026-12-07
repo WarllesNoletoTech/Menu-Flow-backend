@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
-import { IsBoolean, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsObject, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
 import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
@@ -20,6 +20,8 @@ class ReplyDto {
   @IsString() @MinLength(1) @MaxLength(4000) text!: string;
   @IsUUID('4') requestId!: string;
 }
+class AiPreviewDto { @IsString() @MaxLength(300) text!:string; @IsObject() config!:Record<string,unknown>; }
+class AiConfigDto { @IsObject() config!: Record<string, unknown>; }
 class ModeDto { @IsBoolean() human!: boolean; }
 type ActorRequest = { user: { restaurantId: string } };
 @Controller('whatsapp')
@@ -27,6 +29,14 @@ type ActorRequest = { user: { restaurantId: string } };
 @Roles(Role.RESTAURANT_ADMIN)
 export class WhatsappController {
   constructor(private readonly service: WhatsappService) {}
+  @Post('ai-preview') @HttpCode(200) @Throttle({default:{limit:20,ttl:60000}}) aiPreview(@Req() r:ActorRequest,@Body() dto:AiPreviewDto){return this.service.aiPreview(r.user.restaurantId,dto.text,dto.config);}
+  @Get('ai-sales-stats') @Header('Cache-Control','no-store, private') salesStats(@Req() r:ActorRequest){return this.service.salesStats(r.user.restaurantId);}
+  @Get('admin/stores/:id/ai-sales-stats') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','no-store, private') adminSalesStats(@Param('id') id:string){return this.service.salesStats(id);}
+  @Get('ai-products') aiProducts(@Req() r:ActorRequest){return this.service.aiProducts(r.user.restaurantId);}
+  @Get('ai-preferences') @Header('Cache-Control','no-store, private') aiPreferences(@Req() r:ActorRequest){return this.service.aiPreferences(r.user.restaurantId);}
+  @Patch('ai-preferences') aiPreferencesUpdate(@Req() r:ActorRequest,@Body() dto:AiConfigDto){return this.service.aiPreferencesUpdate(r.user.restaurantId,dto.config);}
+  @Get('admin/stores/:id/ai-features') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','no-store, private') aiFeatures(@Param('id') id:string){return this.service.aiPreferences(id);}
+  @Patch('admin/stores/:id/ai-features') @Roles(Role.SUPER_ADMIN) aiFeaturesUpdate(@Param('id') id:string,@Body() dto:AiConfigDto){return this.service.aiFeaturesUpdate(id,dto.config);}
   @Get('settings') @Header('Cache-Control', 'no-store, private') settings(@Req() r: ActorRequest) { return this.service.getSettings(r.user.restaurantId); }
   @Patch('settings') update(@Req() r: ActorRequest, @Body() dto: SettingsDto) { return this.service.updateSettings(r.user.restaurantId, dto); }
   @Get('conversations') @Header('Cache-Control', 'no-store, private') inbox(@Req() r: ActorRequest) { return this.service.inbox(r.user.restaurantId); }
@@ -35,6 +45,7 @@ export class WhatsappController {
   @Patch('conversations/:id') mode(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ModeDto) { return this.service.mode(r.user.restaurantId, id, dto.human); }
   @Post('conversations/:id/messages') reply(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ReplyDto) { return this.service.reply(r.user.restaurantId, id, dto.text, dto.requestId); }
   @Post('admin/ai-diagnose') @HttpCode(200) @Roles(Role.SUPER_ADMIN) @Throttle({ default: { limit: 3, ttl: 60_000 } }) @Header('Cache-Control', 'no-store, private') aiDiagnose() { return this.service.aiDiagnose(); }
+  @Post('admin/ai-audio-diagnose') @HttpCode(200) @Roles(Role.SUPER_ADMIN) @Throttle({ default: { limit: 3, ttl: 60_000 } }) @Header('Cache-Control', 'no-store, private') aiAudioDiagnose() { return this.service.aiAudioDiagnose(); }
   @Get('admin/ai-usage') @Roles(Role.SUPER_ADMIN) aiUsage() { return this.service.aiStats(); }
   @Get('admin/stores') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) stores() { return this.service.adminStores(); }
   @Post('admin/stores/:id/connection') @Roles(Role.SUPER_ADMIN) connect(@Param('id') id: string, @Body() dto: ConnectionDto) { return this.service.connect(id, dto); }

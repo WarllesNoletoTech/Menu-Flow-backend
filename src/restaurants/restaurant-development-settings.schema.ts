@@ -19,6 +19,12 @@ export class RestaurantDevelopmentSettings {
 
   @Prop({ default: false })
   aiEnabled!: boolean;
+
+  @Prop({ type: Object, default: undefined })
+  aiFeatures?: Record<string, unknown>;
+
+  @Prop({ type: Object, default: undefined })
+  aiPersonalization?: Record<string, unknown>;
 }
 
 export const RestaurantDevelopmentSettingsSchema = SchemaFactory.createForClass(RestaurantDevelopmentSettings);

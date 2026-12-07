@@ -33,11 +33,14 @@ export class WhatsappConversation {
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;
   @Prop() lastProcessedIncomingAt?: Date;
+  @Prop() sessionStartedAt?: Date;
   @Prop() sessionClosedAt?: Date;
   @Prop({ enum: ['INACTIVITY','ORDER_COMPLETED','ORDER_ENDED'] }) sessionClosedReason?: string;
   @Prop({ type: [String], default: undefined }) activeOrderKeys?: string[];
   @Prop() sessionCheckedAt?: Date;
   @Prop({ default: '' }) lastText!: string;
+  @Prop({ select: false }) memoryAllowedAt?: Date;
+  @Prop({ select: false }) memoryForgotAt?: Date;
   @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
@@ -57,6 +60,8 @@ export class WhatsappMessage {
   @Prop({ enum: ['audio'] }) mediaKind?: string;
   @Prop({ select: false }) mediaId?: string;
   @Prop() audioSeconds?: number;
+  @Prop({ enum: ['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE'], select:false }) aiSaleEvent?: string;
+  @Prop({ select:false }) aiSaleProductId?: string;
   @Prop({ enum: ['TRANSCRIBED','UNAVAILABLE'] }) transcriptionStatus?: string;
   @Prop({ default: 'pending' }) status!: string;
   @Prop({ default: '' }) controlReply!: string;

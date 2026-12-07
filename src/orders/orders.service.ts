@@ -55,6 +55,7 @@ export type CheckoutInput = CheckoutPricingInput & {
   paymentMethod: string;
   needsChange?: boolean;
   changeForCents?: number;
+  aiSuggestedProductId?: string; // Internal attribution only; never used to compute price.
   confirmedPricing?: { developmentFeeCents: number; totalCents: number };
 };
 export type TableOrderInput = {
@@ -519,6 +520,7 @@ export class OrdersService {
             customerServiceFeeCents,
             developmentFeeCents,
             checkoutSource: source,
+            ...(source==='AI'&&input.aiSuggestedProductId&&items.some(item=>String(item.productId)===input.aiSuggestedProductId)?{aiSuggestedProductId:input.aiSuggestedProductId}:{}),
             discount: discountCents / 100,
             discountCents,
             total: totalCents / 100,

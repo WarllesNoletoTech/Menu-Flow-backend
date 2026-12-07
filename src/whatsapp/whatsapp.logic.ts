@@ -48,8 +48,8 @@ export function publicMenuUrl(slug:string){return `${publicMenuBase()}/${encodeU
 export function menuHint(url:string){return url?`\nCardápio digital: ${url}`:'';}
 export function wantsHuman(text: string) {
   const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
-  return ['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte','falar com uma pessoa','falar com alguem'].includes(value)
-    || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa|loja|responsavel|alguem)|(?:me )?cham(?:a|ar|e) (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
+  return ['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte','falar com uma pessoa','falar com alguem','falar com a equipe','falar com o suporte','chama atendente','chama um humano','atendimento com pessoa','pessoa real','falar com pessoa real','quero um atendente de verdade'].includes(value)
+    || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa(?: real)?|loja|equipe|suporte|responsavel|alguem(?: da equipe)?)|(?:me )?cham(?:a|ar|e) (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
 }
 export function isMenuRequest(text:string){const v=normalize(text).replace(/[!?.,]+$/g,'');return ['1','cardapio','cardapo','menu digital','cardapio digital','ver cardapio','pedido','pedir','fazer pedido','quero fazer um pedido'].includes(v)||/^(?:(?:eu )?(?:quero|gostaria de|posso|pode|poderia) )?(?:ver|receber|mandar|enviar|me mandar|me enviar|mostrar|me mostrar) (?:o |seu |meu )?(?:cardapio|menu)(?: digital)?(?: por favor)?$/.test(v);}
 export function isGreeting(text:string){return /^(?:oi|ola|opa|oie|bom dia|boa tarde|boa noite|oi tudo bem|ola tudo bem|menu|inicio)[!?., ]*$/.test(normalize(text));}

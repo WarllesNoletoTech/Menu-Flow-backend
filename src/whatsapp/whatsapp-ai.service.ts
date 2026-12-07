@@ -32,7 +32,8 @@ export class WhatsappAiService implements OnModuleInit {
  async linkedOrders(c:any){
   // Older deployments already used a tenant-scoped idempotency key with the conversation ID.
   const prefix=`wa-ai:${String(c._id)}:`;
-  const keys=(Array.isArray(c.activeOrderKeys)?c.activeOrderKeys:[]).filter((k:unknown):k is string=>typeof k==='string'&&k.startsWith(prefix));
+  const rawKeys: unknown[] = Array.isArray(c.activeOrderKeys) ? c.activeOrderKeys : [];
+  const keys: string[] = rawKeys.filter((k): k is string => typeof k === 'string' && k.startsWith(prefix));
   if(keys.length){const orders=await this.orders.find({restaurantId:c.restaurantId,checkoutSource:'AI',idempotencyKey:{$in:keys}}).select('idempotencyKey status').lean();return keys.map(k=>orders.find(o=>o.idempotencyKey===k)?.status||'UNKNOWN');}
   if(c.sessionClosedAt||c.sessionCheckedAt)return [];
   // One-time discovery of in-flight legacy AI orders (not old completed purchases).

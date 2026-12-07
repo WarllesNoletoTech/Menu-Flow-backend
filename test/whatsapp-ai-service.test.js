@@ -71,3 +71,9 @@ test('non-food size variants and drink volume constrain model candidates',async(
  await run(f,async()=>{process.env.WHATSAPP_AI_ORDER_PILOT='true';const ask=text=>svc.respond({_id:'d'.repeat(24),restaurantId:rid},{key:'m'+calls.length,text},{},botData);await ask(query);selected=true;const r=await ask(selection);assert.deepEqual(calls.at(-1).products.map(p=>p.id),[docs[1]._id]);assert.equal(draft.items[0].productId,docs[1]._id);assert.match(r.text,/entrega ou retirada/);});};
  await runScenario('Camisetas',['Camiseta M','Camiseta G'],'quero uma camiseta','g');await runScenario('Refrigerantes',['Coca-Cola 350ml','Coca-Cola 2L'],'quero uma coca','2 litros');
 });
+
+test('linked orders accepts only string keys scoped to the current conversation and preserves missing status',async()=>{
+ const f=fixture(), cid='d'.repeat(24), prefix=`wa-ai:${cid}:`, key=prefix+'first', missing=prefix+'missing';
+ f.svc.orders={find(filter){assert.deepEqual(filter,{restaurantId:rid,checkoutSource:'AI',idempotencyKey:{$in:[key,missing]}});return chain([{idempotencyKey:key,status:'READY'}]);}};
+ assert.deepEqual(await f.svc.linkedOrders({_id:cid,restaurantId:rid,activeOrderKeys:[key,17,null,'wa-ai:other:first',missing]}),['READY','UNKNOWN']);
+});

@@ -55,9 +55,10 @@ export class WeeklyFeeService implements OnModuleInit, OnModuleDestroy {
   }
   private oid(id: string) { if (!/^[a-f0-9]{24}$/i.test(id || '')) throw new BadRequestException('Identificador inválido.'); return new Types.ObjectId(id); }
   private scope(rid?: string) { return rid ? { restaurantId: this.oid(rid) } : {}; }
-  private present<T extends { end: Date; due: Date; paidAt?: Date }>(row: T) { return { ...row, status: weeklyStatus(row.end, row.due, row.paidAt) }; }
+  private present<T extends { end: Date; due: Date; paidAt?: Date }>(row: T, now = new Date()) { return { ...row, status: weeklyStatus(row.end, row.due, row.paidAt, now) }; }
   async list(rid?: string, page = 1, week?: string, status?: string) {
     const now = new Date();
+    const currentWeek = feeWeek(now);
     const period = { ...this.scope(rid), ...(week ? { week } : {}) };
     const statusFilters: Record<string, object> = { OPEN: { paidAt: null, end: { $gt: now } }, PENDING: { paidAt: null, end: { $lte: now }, due: { $gte: now } }, OVERDUE: { paidAt: null, due: { $lt: now } }, PAID: { paidAt: { $ne: null } } };
     if (status && !Object.prototype.hasOwnProperty.call(statusFilters, status)) throw new BadRequestException('Situação inválida.');
@@ -66,12 +67,12 @@ export class WeeklyFeeService implements OnModuleInit, OnModuleDestroy {
     const [rows, count, settings, amountCents, pending, current, summary, preview] = await Promise.all([
       this.weeks.find(filter).select('-entries').sort({ week: -1, _id: -1 }).skip((page - 1) * 25).limit(25).populate('restaurantId', 'name tradeName city state whatsapp orderWhatsapp').lean(),
       this.weeks.countDocuments(filter), this.payment.findOne({ key: 'global' }).select('pixReceiverName pixKey').lean(), this.fees.getAmountCents(),
-      this.orders.countDocuments({ ...this.scope(rid), ...this.unaccounted(feeWeek(now).start) }),
-      this.weeks.aggregate([{ $match: { ...this.scope(rid), week: feeWeek().week } }, { $group: { _id: null, amountCents: { $sum: '$amountCents' }, orderCount: { $sum: '$orderCount' } } }]),
-      this.weeks.aggregate([{ $match: period }, { $group: { _id: { $cond: [{ $ifNull: ['$paidAt', false] }, 'paid', { $cond: [{ $lt: ['$due', new Date()] }, 'overdue', { $cond: [{ $lte: ['$end', new Date()] }, 'pending', 'open'] }] }] }, amountCents: { $sum: '$amountCents' } } }]),
-      this.orders.aggregate([{ $match: { ...this.scope(rid), ...this.unaccounted(feeWeek(now).end), completedAt: { $gte: feeWeek(now).start, $lt: feeWeek(now).end } } }, { $group: { _id: null, amountCents: { $sum: '$developmentFeeCents' }, orderCount: { $sum: 1 } } }]),
+      this.orders.countDocuments({ ...this.scope(rid), ...this.unaccounted(currentWeek.start) }),
+      this.weeks.aggregate([{ $match: { ...this.scope(rid), week: currentWeek.week } }, { $group: { _id: null, amountCents: { $sum: '$amountCents' }, orderCount: { $sum: '$orderCount' } } }]),
+      this.weeks.aggregate([{ $match: period }, { $group: { _id: { $cond: [{ $ifNull: ['$paidAt', false] }, 'paid', { $cond: [{ $lt: ['$due', now] }, 'overdue', { $cond: [{ $lte: ['$end', now] }, 'pending', 'open'] }] }] }, amountCents: { $sum: '$amountCents' } } }]),
+      this.orders.aggregate([{ $match: { ...this.scope(rid), ...this.unaccounted(currentWeek.end), completedAt: { $gte: currentWeek.start, $lt: currentWeek.end } } }, { $group: { _id: null, amountCents: { $sum: '$developmentFeeCents' }, orderCount: { $sum: 1 } } }]),
     ]);
-    return { rows: rows.map(x => this.present(x)), count, page, current: { amountCents: (current[0]?.amountCents || 0) + (preview[0]?.amountCents || 0), orderCount: (current[0]?.orderCount || 0) + (preview[0]?.orderCount || 0) }, pendingCount: pending, amountCents, payment: settings, summary };
+    return { rows: rows.map(x => this.present(x, now)), count, page, current: { amountCents: (current[0]?.amountCents || 0) + (preview[0]?.amountCents || 0), orderCount: (current[0]?.orderCount || 0) + (preview[0]?.orderCount || 0) }, pendingCount: pending, amountCents, payment: settings, summary };
   }
   async detail(id: string, rid?: string) {
     const row = await this.weeks.findOne({ _id: this.oid(id), ...this.scope(rid) }).populate('restaurantId', 'name tradeName city state cnpj whatsapp orderWhatsapp').lean();

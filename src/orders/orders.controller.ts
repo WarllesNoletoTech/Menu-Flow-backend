@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { JwtGuard } from '../auth/jwt.guard'; import { OptionalJwtGuard } from '../auth/optional-jwt.guard'; import { Role } from '../common/roles'; import { Roles, RolesGuard } from '../common/roles.guard'; import { TenantGuard } from '../common/tenant.guard'; import { OrdersService } from './orders.service';
@@ -34,6 +34,7 @@ class CreateOrderDto extends CheckoutPricingDto {
   confirmedPricing?: ConfirmedPricingDto;
 }
 class UpdateOrderStatusDto { @IsIn(['ACCEPTED','PREPARING','READY','DELIVERED_TO_TABLE','OUT_FOR_DELIVERY','COMPLETED','REJECTED','CANCELLED']) status!: string; @IsOptional() @IsString() @MaxLength(500) reason?: string; }
+class CancelOrderDto { @IsOptional() @IsString() @MaxLength(500) reason?: string; }
 class OrderListQueryDto { @IsOptional() @IsIn(['pending','in_progress','completed','cancelled']) group?: string; @IsOptional() @Type(()=>Number) @IsInt() @Min(1) page?: number; @IsOptional() @Type(()=>Number) @IsInt() @Min(1) limit?: number; @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) start?: string; @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) end?: string; }
 class AdminOrderListQueryDto extends OrderListQueryDto { @IsOptional() @IsString() city?: string; @IsOptional() @Matches(/^[A-Za-z]{2}$/) state?: string; }
 @Controller('restaurants/:restaurantId/orders')
@@ -50,13 +51,15 @@ export class OrdersController {
   @Post()
   @UseGuards(OptionalJwtGuard)
   create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user?: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
-    return this.orders.create(id, body, req.user?.sub, key?.slice(0, 128));
+    if (key !== undefined && (!key.trim() || key.length > 128 || /^wa-ai:/i.test(key)))
+      throw new BadRequestException("Chave de confirmação inválida.");
+    return this.orders.create(id, body, req.user?.sub, key);
   }
 
   @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}
   @Patch(':orderId/status') @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN,Role.SUPER_ADMIN) update(@Param('restaurantId') rid:string,@Param('orderId') oid:string,@Body() body:UpdateOrderStatusDto,@Req() req:{user:{sub:string}}){return this.orders.updateStatus(rid,oid,body.status,req.user.sub,body.reason)}
 }
 @Controller('admin/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.SUPER_ADMIN) export class AdminOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Query() query:AdminOrderListQueryDto){return this.orders.listAdminGrouped(query.group??'pending',query.page,query.limit,query.start,query.end,query.city,query.state)} }
-@Controller('customer/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.CUSTOMER) export class CustomerOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{sub:string}}){return this.orders.forCustomer(req.user.sub)} @Patch(':orderId/cancel') cancel(@Req() req:{user:{sub:string}},@Param('orderId') id:string,@Body() body:{reason?:string}){return this.orders.cancelByCustomer(req.user.sub,id,body.reason)} }
+@Controller('customer/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.CUSTOMER) export class CustomerOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{sub:string}}){return this.orders.forCustomer(req.user.sub)} @Patch(':orderId/cancel') cancel(@Req() req:{user:{sub:string}},@Param('orderId') id:string,@Body() body:CancelOrderDto){return this.orders.cancelByCustomer(req.user.sub,id,body.reason)} }
 @Controller('track/orders') export class PublicOrderController { constructor(private readonly orders:OrdersService){} @Get(':orderNumber/:token') get(@Param('orderNumber') number:string,@Param('token') token:string){return this.orders.publicOrder(number,token)} }
 @Controller('employee/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.EMPLOYEE) export class EmployeeOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{restaurantId:string}}){return this.orders.list(req.user.restaurantId)} @Patch(':orderId/status') update(@Req() req:{user:{sub:string;restaurantId:string}},@Param('orderId') id:string,@Body() body:UpdateOrderStatusDto){return this.orders.updateStatusAsEmployee(req.user.restaurantId,id,body.status,req.user.sub,body.reason)} }

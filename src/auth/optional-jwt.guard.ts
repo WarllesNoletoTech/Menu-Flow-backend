@@ -14,7 +14,7 @@ export class OptionalJwtGuard implements CanActivate {
     if (!token) return true;
     try {
       const payload = await this.jwt.verifyAsync<{ sub: string; role: Role }>(token);
-      if (payload.role !== Role.CUSTOMER || !(await this.users.exists({ _id: payload.sub, role: Role.CUSTOMER, active: true }))) throw new UnauthorizedException();
+      if (payload.role !== Role.CUSTOMER || !(await this.users.exists({ _id: payload.sub, role: Role.CUSTOMER, active: true, deletedAt: null }))) throw new UnauthorizedException();
       req.user = payload;
     } catch (error) {
       if (error instanceof UnauthorizedException) throw error;

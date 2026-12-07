@@ -193,6 +193,14 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (order.fulfillment !== 'DELIVERY') {
       throw new ConflictException('Pedido de retirada não possui entrega Rappidex.');
     }
+    if (!event.deliveryId?.trim() || !Object.hasOwn(RAPPIDEX_STATUS_LABELS, event.status)) {
+      throw new ConflictException('Evento de entrega inválido.');
+    }
+    // The integration only creates deliveries after merchant acceptance. An
+    // unsolicited event cannot accept or complete a pending Menu Flow order.
+    if (order.status === 'PENDING' && !order.rappidexDeliveryId) {
+      throw new ConflictException('Pedido ainda não aceito para integração Rappidex.');
+    }
     if (order.rappidexDeliveryId && order.rappidexDeliveryId !== event.deliveryId) {
       throw new ConflictException('A entrega Rappidex informada não corresponde a este pedido.');
     }

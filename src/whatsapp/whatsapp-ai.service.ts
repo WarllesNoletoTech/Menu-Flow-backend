@@ -8,7 +8,7 @@ import { OrdersService, CheckoutInput, CheckoutItem } from '../orders/orders.ser
 import { WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { WhatsappAiUsage } from './whatsapp-ai.schema';
 import { aiMoney, aiWords, escapeAIRegex, parseAiItems, redactAI, estimatedAiCost, aiLimit, AiProduct } from './whatsapp-ai.logic';
-import { botReply, normalize } from './whatsapp.logic';
+import { botReply, isFixedBotCommand, normalize } from './whatsapp.logic';
 
 type Draft={items:CheckoutItem[];fulfillment?:'DELIVERY'|'PICKUP';address?:Record<string,string>;paymentMethod?:string;needsChange?:boolean;changeForCents?:number;quote?:{code:string;pricing:{developmentFeeCents:number;totalCents:number};fingerprint:string;expires:number};pendingKey?:string;orderNumber?:string};
 const dateKey=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Belem',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
@@ -97,6 +97,9 @@ export class WhatsappAiService implements OnModuleInit {
    else if(command==='resumo')return {text:await this.prepare(c,d,store)};
    if(changed){d.quote=undefined;await this.save(c,d);return {text:await this.prepare(c,d,store)};}
   }
+  if(pilot&&command==='resumo')return {text:await this.prepare(c,d,store)};
+  if(pilot&&/^(endereco |pagamento |troco |sem troco$)/.test(command))return {text:'Adicione produtos ao carrinho antes de informar endereço ou pagamento.'};
+  if(isFixedBotCommand(text))return botReply(text,botData);
   if(!this.ready())return null;
   const products=await this.catalog(c.restaurantId,text,d.items);const result=await this.infer(c,message,products,d.items);if(!result)return null;
   switch(result.intent){case 'HOURS':return botReply('2',botData);case 'DELIVERY':{const r=botReply('3',botData);const zones=await this.zones.find({restaurantId:c.restaurantId,active:true}).select('name fee feeCents').limit(20).lean();return {text:r.text+(zones.length?'\n\nRegiões cadastradas:\n'+zones.map(z=>`${z.name}: ${aiMoney(z.feeCents??Math.round(z.fee*100))}`).join('\n'):'')};}case 'TRACK':return {text:await this.track(c)};case 'HUMAN':return botReply('4',botData);case 'MENU':return botReply('MENU',botData);case 'CART':{if(!pilot)return {text:`Posso ajudar com o cardápio. Para concluir o pedido, use ${botData.menuUrl}`};const items=parseAiItems(result.items,products);if(items){d={...d,items,quote:undefined};await this.save(c,d);return {text:await this.prepare(c,d,store)};}break;}}

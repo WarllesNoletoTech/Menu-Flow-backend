@@ -113,3 +113,12 @@ test('TenantGuard returns 403 when URL and authenticated tenant differ', () => {
   const guard = new TenantGuard(); const context = { switchToHttp: () => ({ getRequest: () => ({ user: { role: Role.RESTAURANT_ADMIN, restaurantId: new Types.ObjectId().toHexString() }, params: { restaurantId: new Types.ObjectId().toHexString() } }) }) };
   assert.throws(() => guard.canActivate(context), error => error instanceof ForbiddenException && error.getStatus() === 403);
 });
+test('cliente não cancela pedido aceito entre a verificação de propriedade e a atualização', async () => {
+ const h=harness();
+ const model=h.service.orders;
+ const original=model.findOne.bind(model);
+ let reads=0;
+ model.findOne=async filter=>{const order=await original(filter);if(++reads===2)order.status='ACCEPTED';return order;};
+ await assert.rejects(h.service.cancelByCustomer(String(h.order.customerId),String(h.orderId)),{status:409});
+ assert.equal(h.order.status,'ACCEPTED');assert.equal(h.published.length,0);
+});

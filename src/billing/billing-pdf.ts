@@ -432,6 +432,9 @@ export function renderBillingReportPdf(
       y -= 31;
       line(y);
       y -= 22;
+      if (report.developmentFee && (report.totalCents <= 0 || report.settlementStatus === "PAID" || report.settlementStatus === "OPEN")) {
+        t(MARGIN_LEFT, y, report.totalCents < 0 ? "CRÉDITO — consulte a administração para compensação." : report.settlementStatus === "PAID" ? "Repasse já confirmado." : report.settlementStatus === "OPEN" ? "Período em aberto; aguarde o fechamento." : "Não há valor a pagar.", 9, true);
+      } else {
       t(MARGIN_LEFT, y, "DADOS PARA PAGAMENTO", 11, true);
       y -= 19;
       t(MARGIN_LEFT, y, "Pagamento via PIX", 9, true);
@@ -449,6 +452,7 @@ export function renderBillingReportPdf(
         `Chave PIX: ${report.paymentSnapshot?.pixKey || "Não informada"}`,
         9,
       );
+      }
     }
 
     // Rodapé discreto dentro da margem inferior.

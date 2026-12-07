@@ -460,8 +460,10 @@ export class OrdersService {
     if (retryFilter) {
       const existing = await this.orders.findOne(retryFilter).lean();
       if (existing) {
+        this.assertCheckoutRetry(existing, input, source);
         const restaurant = await this.restaurants.findById(rid).lean();
-        return this.checkoutResponse(existing, restaurant!);
+        if (!restaurant) throw new NotFoundException("Estabelecimento não encontrado.");
+        return this.checkoutResponse(existing, restaurant);
       }
     }
     if (!input.customerName?.trim() || !input.phone?.trim())
@@ -582,7 +584,10 @@ export class OrdersService {
       const mongoError = error as { code?: number; keyPattern?: Record<string, number> };
       if (mongoError.code === 11000 && retryFilter) {
         const existing = await this.orders.findOne(retryFilter).lean();
-        if (existing) return this.checkoutResponse(existing, restaurant);
+        if (existing) {
+          this.assertCheckoutRetry(existing, input, source);
+          return this.checkoutResponse(existing, restaurant);
+        }
         if (mongoError.keyPattern?.idempotencyKey === 1)
           throw new ConflictException("Esta chave de confirmação já está em uso.");
       }
@@ -798,6 +803,7 @@ export class OrdersService {
     status: string,
     actorId: string,
     reason?: string,
+    expectedStatus?: string,
   ) {
     const rid = this.objectId(restaurantId, "Pedido não encontrado.", true);
     const oid = this.objectId(id, "Pedido não encontrado.", true);
@@ -807,6 +813,8 @@ export class OrdersService {
     );
     const order = await this.orders.findOne({ _id: oid, restaurantId: rid });
     if (!order) throw new NotFoundException("Pedido não encontrado.");
+    if (expectedStatus && order.status !== expectedStatus)
+      throw new ConflictException("O pedido já foi atualizado. Entre em contato com o estabelecimento.");
     if (!transitions[order.status]?.includes(status))
       throw new ConflictException("Transição de status inválida.");
     if (status === "REJECTED" && !reason?.trim())
@@ -925,6 +933,7 @@ export class OrdersService {
       "CANCELLED",
       customerId,
       reason,
+      "PENDING",
     );
   }
 
@@ -975,6 +984,10 @@ export class OrdersService {
       const unitPriceCents = cents(product.promotionalPriceCents, product.promotionalPrice ?? product.price);
       return { productId: product._id, productName: product.name, unitPrice: unitPriceCents / 100, unitPriceCents, quantity: item.quantity, addons: pricedAddons, observation: item.observation?.trim(), productionSector: sectorByCategory.get(product.categoryId.toString()) ?? 'KITCHEN' };
     });
+  }
+  private assertCheckoutRetry(order: { checkoutSource?: string; phone?: string }, input: CheckoutInput, source: CheckoutSource) {
+    if ((order.checkoutSource ?? "WEB") !== source || order.phone?.trim() !== input.phone?.trim())
+      throw new ConflictException("Esta chave de confirmação já está em uso.");
   }
   private checkoutResponse(order: any, restaurant: Restaurant) {
     const trackingUrl = `/acompanhar/${encodeURIComponent(order.orderNumber)}?token=${encodeURIComponent(order.publicToken)}`;

@@ -22,7 +22,7 @@ export class WeeklyFeeService implements OnModuleInit {
     const [rows, count, settings, amountCents, pending, current, summary] = await Promise.all([
       this.weeks.find(filter).select('-entries').sort({ week: -1, _id: -1 }).skip((page - 1) * 25).limit(25).populate('restaurantId', 'name tradeName city state whatsapp orderWhatsapp').lean(),
       this.weeks.countDocuments(filter), this.payment.findOne({ key: 'global' }).select('pixReceiverName pixKey').lean(), this.fees.getAmountCents(),
-      this.orders.find({ ...this.scope(rid), status: 'COMPLETED', developmentFeeCents: { $gt: 0 }, developmentFeeReceivedAt: { $exists: false } }).select('restaurantId orderNumber completedAt developmentFeeCents totalCents').sort({ completedAt: 1 }).limit(100).populate('restaurantId', 'name tradeName').lean(),
+      this.orders.find({ ...this.scope(rid), status: 'COMPLETED', developmentFeeCents: { $gt: 0 }, developmentFeeReceivedAt: null }).select('restaurantId orderNumber completedAt developmentFeeCents totalCents').sort({ completedAt: 1 }).limit(100).populate('restaurantId', 'name tradeName').lean(),
       this.weeks.aggregate([{ $match: { ...this.scope(rid), week: feeWeek().week } }, { $group: { _id: null, amountCents: { $sum: '$amountCents' }, orderCount: { $sum: '$orderCount' } } }]),
       this.weeks.aggregate([{ $match: this.scope(rid) }, { $group: { _id: { $cond: [{ $ifNull: ['$paidAt', false] }, 'paid', { $cond: [{ $lt: ['$due', new Date()] }, 'overdue', { $cond: [{ $lte: ['$end', new Date()] }, 'pending', 'open'] }] }] }, amountCents: { $sum: '$amountCents' } } }]),
     ]);
@@ -47,15 +47,17 @@ export class WeeklyFeeService implements OnModuleInit {
         const now = new Date(); const w = feeWeek(now); const amount = order.developmentFeeCents * (refund ? -1 : 1);
         const entry = { orderId: id, orderNumber: order.orderNumber || id.toString(), kind: refund ? 'REFUND' : 'RECEIPT', amountCents: amount, orderTotalCents: order.totalCents, fulfillment: order.fulfillment, recordedAt: now, actorId: actor, note: note.trim().slice(0, 500) };
         const field = refund ? 'developmentFeeRefundedAt' : 'developmentFeeReceivedAt';
-        const claimed = await this.orders.updateOne({ _id: id, restaurantId: order.restaurantId, [field]: { $exists: false } }, { $set: { [field]: now } }, { session });
+        const claimed = await this.orders.updateOne({ _id: id, restaurantId: order.restaurantId, [field]: null }, { $set: { [field]: now } }, { session });
         if (!claimed.modifiedCount) throw new ConflictException('O pedido já foi processado. Atualize a página.');
-        await this.weeks.updateOne({ restaurantId: order.restaurantId, week: w.week, paidAt: { $exists: false } }, { $setOnInsert: { restaurantId: order.restaurantId, week: w.week, start: w.start, end: w.end, due: w.due }, $inc: { amountCents: amount, orderCount: refund ? 0 : 1 }, $push: { entries: entry } }, { upsert: true, session, setDefaultsOnInsert: false });
+        await this.weeks.updateOne({ restaurantId: order.restaurantId, week: w.week, paidAt: null }, { $setOnInsert: { restaurantId: order.restaurantId, week: w.week, start: w.start, end: w.end, due: w.due }, $inc: { amountCents: amount, orderCount: refund ? 0 : 1 }, $push: { entries: entry } }, { upsert: true, session, setDefaultsOnInsert: false });
       });
       return { ok: true };
     } finally { await session.endSession(); }
   }
   async settle(id: string, actor: string, note: string, expectedAmount: number) {
-    const row = await this.weeks.findOneAndUpdate({ _id: this.oid(id), end: { $lte: new Date() }, paidAt: { $exists: false }, amountCents: expectedAmount }, { $set: { paidAt: new Date(), paidBy: this.oid(actor), paymentNote: note.trim().slice(0, 500) } }, { new: true }).lean();
+    if (!Number.isSafeInteger(expectedAmount)) throw new BadRequestException("Valor de repasse inválido.");
+    if (expectedAmount < 0 && !note.trim()) throw new BadRequestException("Informe a referência da compensação do crédito.");
+    const row = await this.weeks.findOneAndUpdate({ _id: this.oid(id), end: { $lte: new Date() }, paidAt: null, amountCents: expectedAmount }, { $set: { paidAt: new Date(), paidBy: this.oid(actor), paymentNote: note.trim().slice(0, 500) } }, { new: true }).lean();
     if (!row) throw new ConflictException('Repasse ainda aberto, já confirmado ou valor alterado. Atualize a tela.');
     return this.present(row);
   }

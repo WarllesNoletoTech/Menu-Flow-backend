@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { createHash, randomBytes } from 'crypto';
 import { Model, Types } from 'mongoose';
@@ -242,23 +242,19 @@ export class PrinterService {
     const jid = this.oid(jobId, 'Trabalho de impressão inválido.');
     const job = await this.jobs.findOne({ _id: jid, restaurantId: setting.restaurantId });
     if (!job) throw new NotFoundException('Trabalho de impressão não encontrado.');
-    if (job.claimedBy && job.claimedBy !== input.deviceId) throw new ForbiddenException('Este trabalho foi reservado por outro Menu Flow Printer.');
+    if (job.claimedBy !== input.deviceId) throw new ForbiddenException('Este trabalho não foi reservado por este Menu Flow Printer.');
+    // A delayed/repeated acknowledgement cannot reopen a finished print job.
+    if (job.status === 'PRINTED' || job.status === 'FAILED') return { ok: true, status: job.status };
+    if (job.status !== 'CLAIMED') throw new ConflictException('O trabalho não está reservado para impressão.');
     const now = new Date();
-    if (input.success) {
-      job.status = 'PRINTED';
-      job.printedAt = now;
-      job.error = undefined;
-    } else if (job.attempts >= 5) {
-      job.status = 'FAILED';
-      job.failedAt = now;
-      job.error = input.error?.slice(0, 1000) || 'Falha de impressão sem detalhes.';
-    } else {
-      job.status = 'PENDING';
-      job.error = input.error?.slice(0, 1000) || 'Falha temporária de impressão.';
-    }
-    job.leaseUntil = undefined;
-    await job.save();
-    return { ok: true, status: job.status };
+    const status = input.success ? 'PRINTED' : job.attempts >= 5 ? 'FAILED' : 'PENDING';
+    const updated = await this.jobs.findOneAndUpdate(
+      { _id: jid, restaurantId: setting.restaurantId, status: 'CLAIMED', claimedBy: input.deviceId, attempts: job.attempts },
+      { $set: { status, ...(input.success ? { printedAt: now } : { error: input.error?.slice(0,1000) || (status === 'FAILED' ? 'Falha de impressão sem detalhes.' : 'Falha temporária de impressão.') }), ...(status === 'FAILED' ? { failedAt: now } : {}) }, $unset: { leaseUntil: 1, ...(input.success ? { error: 1 } : {}) } },
+      { new: true },
+    ).lean();
+    if (!updated) throw new ConflictException('O trabalho de impressão já foi atualizado.');
+    return { ok: true, status: updated.status };
   }
 
   private async createJob(input: { restaurantId: Types.ObjectId; printerRole: PrinterRole; type: string; content: string; payload: Record<string, unknown>; sourceKey?: string }) {
@@ -394,6 +390,7 @@ export class PrinterService {
     const hash = this.hashToken(token);
     const setting = await this.settings.findOne({ printerTokenHash: hash, printerEnabled: true }).lean();
     if (!setting) throw new UnauthorizedException('Menu Flow Printer não autorizado. Gere uma nova chave no painel.');
+    if (!await this.restaurants.exists({ _id: setting.restaurantId, blocked: false })) throw new UnauthorizedException('Estabelecimento indisponível.');
     return setting;
   }
 

@@ -22,6 +22,10 @@ export function withinWindow(date: Date | undefined, now = Date.now()) {
   return Boolean(date && date.getTime() <= now + 300000 && now - date.getTime() < 24 * 60 * 60 * 1000);
 }
 export function normalize(text: string) { return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase(); }
+export function isFixedBotCommand(text: string) {
+  const value = normalize(text).replace(/[!?.,]+$/g, "").trim();
+  return ["1", "2", "3", "4", "5", "oi", "ola", "opa", "oie", "bom dia", "boa tarde", "boa noite", "menu", "inicio", "oi tudo bem", "ola tudo bem", "cardapio", "cardapo", "menu digital", "cardapio digital", "ver cardapio", "pedido", "pedir", "fazer pedido", "quero fazer um pedido", "horario", "horarios", "endereco", "que horas abre", "esta aberto", "estao abertos", "localizacao", "entrega", "retirada", "taxa", "taxa de entrega", "delivery", "faz entrega", "sair", "parar", "stop", "atendente", "humano", "falar com a loja", "falar com atendente", "falar com um atendente", "atendimento humano", "suporte"].includes(value);
+}
 export function botReply(text: string, data: {
   name: string; menuUrl: string; customerName?: string; greeting?: string; handoffText?: string; deliveryText?: string;
   address?: string; mapUrl?: string; openingHours: BusinessDay[]; timezone?: string;

@@ -10,3 +10,8 @@ test('acordo específico explícito permanece',()=>assert.equal(effectiveRevenue
 test('modelo específico desativado usa padrão ativo',()=>assert.equal(effectiveRevenuePlan({billingPlanMode:'CUSTOM',billingPlanId:plan('Inativo',1,false)},current),current));
 test('modelo específico ausente ou legado usa padrão',()=>{assert.equal(effectiveRevenuePlan({billingPlanMode:'CUSTOM'},current),current);assert.equal(effectiveRevenuePlan({billingPlanMode:'CUSTOM',billingPlanId:{tiers:[{minOrders:0,amountCents:5}]}},current),current)});
 test('mensalidade gratuita é válida e valores inválidos são rejeitados',()=>{assert.equal(isRevenuePlan(plan('Grátis',0)),true);assert.equal(isRevenuePlan(plan('Inválido',-1)),false);assert.equal(isRevenuePlan({tiers:[{minRevenueCents:0,amountCents:5}]}),false)});
+test('rejeita faixas antigas com lacuna, sobreposição ou limite final finito',()=>{
+ const tier=(min,max)=>({minRevenueCents:min,maxRevenueCents:max,amountCents:100});
+ for(const tiers of [[tier(1,null)],[tier(0,100),tier(102,null)],[tier(0,100),tier(100,null)],[tier(0,100)],[tier(0,null),tier(101,null)]]) assert.equal(isRevenuePlan({tiers}),false);
+ assert.equal(isRevenuePlan({tiers:[tier(101,null),tier(0,100)]}),true);
+});

@@ -36,3 +36,8 @@ test('webhook challenge fails closed when verification token is missing or wrong
  const old=process.env.WHATSAPP_VERIFY_TOKEN;const controller=new WhatsappWebhookController({});
  try {delete process.env.WHATSAPP_VERIFY_TOKEN;assert.throws(()=>controller.verify('subscribe','','123'));process.env.WHATSAPP_VERIFY_TOKEN='test';assert.throws(()=>controller.verify('subscribe','wrong','123'));assert.equal(controller.verify('subscribe','test','123'),'123');}finally{if(old===undefined)delete process.env.WHATSAPP_VERIFY_TOKEN;else process.env.WHATSAPP_VERIFY_TOKEN=old;}
 });
+test('comandos convencionais não exigem classificação de IA',()=>{
+ const {isFixedBotCommand}=require('../dist/whatsapp/whatsapp.logic');
+ for(const text of ['Oi!','Cardápio','1','2','3','Falar com a loja','Boa noite.'])assert.equal(isFixedBotCommand(text),true);
+ for(const text of ['Quero pizza grande','CONFIRMAR ABC123','ENDERECO 66000-000 | rua | 1 | Centro'])assert.equal(isFixedBotCommand(text),false);
+});

@@ -211,3 +211,10 @@ test('a table order keeps its base pricing and never reads the development fee',
   assert.equal(order.totalCents, 4600);
   assert.deepEqual(fixture.feeSources, []);
 });
+test('idempotência não divulga pedido de outro telefone ou origem', async () => {
+ const fixture=setup(0),input=orderInput({fulfillment:'PICKUP',items:fixture.items});
+ await fixture.service.create(fixture.restaurantId,input,undefined,'retry-isolation','AI');
+ await assert.rejects(fixture.service.create(fixture.restaurantId,input,undefined,'retry-isolation','WEB'),{status:409});
+ await assert.rejects(fixture.service.create(fixture.restaurantId,{...input,phone:'5511988888888'},undefined,'retry-isolation','AI'),{status:409});
+ assert.equal(fixture.orders.length,1);
+});

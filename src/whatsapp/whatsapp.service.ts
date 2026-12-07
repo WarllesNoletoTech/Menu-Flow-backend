@@ -137,7 +137,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       }
       for (const status of Array.isArray(value.statuses) ? value.statuses : []) {
         if (typeof status.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
-        const previous = status.status === 'read' ? ['sending','sent','delivered'] : status.status === 'delivered' ? ['sending','sent'] : ['sending','sent'];
+        const previous = status.status === 'read' ? ['sending','sent','delivered','unknown'] : status.status === 'delivered' ? ['sending','sent','unknown'] : status.status === 'sent' ? ['sending','unknown'] : ['sending','sent','unknown'];
         await this.messages.updateOne({ restaurantId: connection.restaurantId, metaId: status.id, status: { $in: previous } }, { $set: { status: status.status, ...(status.status === 'failed' ? { error: `Falha de entrega Meta (${Number(status.errors?.[0]?.code) || 'sem código'}).` } : {}) } });
       }
       for (const message of Array.isArray(value.messages) ? value.messages : []) {
@@ -152,7 +152,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
         if (!c) throw new ServiceUnavailableException();
         try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending' }); }
-        catch (error: any) { if (error.code === 11000) continue; throw error; }
+        catch (error: any) { if (error.code !== 11000) throw error; await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at } }); continue; }
         const name = value.contacts?.find((item: any) => item.wa_id === message.from)?.profile?.name;
         await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at }, $set: { lastText: text.slice(0,300), ...(typeof name === 'string' ? { customerName: name.slice(0,100) } : {}) } });
         await this.connections.updateOne({ _id: connection._id }, { $set: { lastReceivedAt: new Date() } });
@@ -243,7 +243,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const reply = track ? { text: await this.ai.track(c), human: false, optedOut: false } : (resume || stop || fixed.human || message.text.startsWith('[Mensagem não textual')) ? fixed : (await this.ai.respond(c,message,store,botData).catch(()=>null)) || fixed;
       // Recheck after AI calls: a human takeover must suppress bot replies.
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();
-      if (!live || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
+      if (!live || (live.optedOut && !stop) || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
       // Deterministic key prevents duplicate replies after a worker restart.
       await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
       if (reply.human || message.text.startsWith('[Mensagem não textual')) await this.conversations.updateOne({ _id: c._id }, { $set: { human: true } });

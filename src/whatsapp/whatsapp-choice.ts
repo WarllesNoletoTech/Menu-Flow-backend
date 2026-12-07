@@ -48,7 +48,7 @@ export function quantityHint(text:string):number {
  return Math.min(20,Math.max(1,words[m[1]]||Number(m[1])||1));
 }
 export function exactAddonChoices(text:string,group:AiProduct['groups'][number]){
- const clean=(v:string)=>v.replace(/^(?:quero|prefiro|pode ser|vai ser)\s+/,'').replace(/^(?:metade|meia|1\/2)\s+(?:de\s+)?/,'').replace(/\s+por favor$/,'').trim();
+ const clean=(v:string)=>v.replace(/^(?:(?:eu )?(?:vou querer|gostaria de|queria|quero|prefiro|escolho|pode ser|vai ser|me ve|me manda|manda))\s+/,'').replace(/^(?:(?:a |uma )?(?:outra )?(?:metade|meia)|1\/2|(?:a )?outra)\s+(?:de\s+)?/,'').replace(/\s+por favor$/,'').trim();
  const v=clean(expandCatalogAliases(checkoutCommand(text)));if(!v||v.length>600)return null;
  const labels=group.addons.map(a=>({a,label:expandCatalogAliases(a.name).trim()})).filter(x=>x.label);
  const exact=labels.filter(x=>x.label===v);if(exact.length===1)return [exact[0].a];if(exact.length>1)return null;
@@ -58,7 +58,7 @@ export function exactAddonChoices(text:string,group:AiProduct['groups'][number])
   if(!rest)return [[]];const cached=memo.get(rest);if(cached)return cached;
   const options:typeof group.addons[]=[];
   for(const {a,label} of labels){if(!rest.startsWith(label))continue;const tail=rest.slice(label.length);
-   const delimiter=tail.match(/^(?:\s+(?:e|com|mais)\s+|\s*[,;]\s*|\s*\/(?!\d)\s*|\s+(?=(?:metade|meia|1\/2)\s))/);
+   const delimiter=tail.match(/^(?:\s+(?:e|com|mais)\s+|\s*[,;+]\s*|\s*\/(?!\d)\s*|\s+(?=(?:metade|meia|1\/2)\s))/);
    if(tail&&!delimiter)continue;const next=tail?clean(tail.slice(delimiter![0].length)):'';if(tail&&!next)continue;
    for(const suffix of search(next)){if(suffix.some(x=>x.id===a.id))continue;const path=[a,...suffix];if(!options.some(x=>x.map(y=>y.id).sort().join('|')===path.map(y=>y.id).sort().join('|')))options.push(path);if(options.length>=2){memo.set(rest,options);return options;}}
   }memo.set(rest,options);return options;
@@ -76,4 +76,59 @@ export function spokenDigits(text:string):string|null{
 export function splitOrderRequest(text:string):string[]{
  // Distinct item clauses, not "calabresa e frango" within a single pizza or add-on list.
  return commerceLanguage(text).split(/\s+(?:e|mais|tambem|junto com)\s+(?=(?:(?:um|uma|dois|duas|tres|quatro|cinco|\d{1,2})\s+\p{L}|(?:coca|guarana|refri|refrigerante|suco|agua|batata frita|pizza|hamburguer|marmita|acai|sobremesa)\b))|\s+com\s+(?=(?:um|uma|dois|duas|\d{1,2})\s+(?:coca|guarana|refri|refrigerante|suco|agua|sobremesa)\b)/u).filter(Boolean);
+}
+
+// Keep the visible number mapping identical to the options offered. Names can select any live add-on.
+export function compactGroup(group:AiProduct['groups'][number],expanded=false):AiProduct['groups'][number]{
+ return {...group,addons:group.addons.slice(0,expanded?20:6)};
+}
+export function addonListRequest(text:string):boolean{
+ const v=commerceLanguage(text).replace(/[?!.,]+$/g,'').trim();
+ return /^(?:(?:quais|qual) (?:sao )?(?:os |as )?(?:sabores|opcoes|adicionais|bordas)(?: (?:tem|disponiveis))?|(?:tem )?(?:mais|outros|outras) (?:sabores|opcoes|adicionais|bordas)|(?:ver|mostrar|mostra|me mostra|quero ver) (?:todos os |todas as |os |as )?(?:sabores|opcoes|adicionais|bordas)|(?:todos os sabores|todas as opcoes))$/.test(v);
+}
+export function flavorQuestion(text:string):boolean{
+ return addonListRequest(text)&&/\bsabores\b/.test(commerceLanguage(text));
+}
+export function orderOpening(text:string):boolean{
+ return /^(?:(?:oi+e*|ola|opa|boa noite|bom dia|boa tarde)[, !.]+)*(?:(?:eu )?(?:gostaria de|queria|quero|vou|preciso) (?:fazer|realizar|montar|pedir) (?:um |o |meu )?pedido|(?:gostaria de|queria|quero|vou) pedir|(?:bora|vamos) pedir)(?: por favor)?[.! ]*$/.test(commerceLanguage(text));
+}
+const sliceWords:Record<string,number>={quatro:4,seis:6,oito:8,dez:10,doze:12,catorze:14,quatorze:14,dezesseis:16};
+export function sliceCount(text:string):number|undefined{
+ const v=commerceLanguage(text);const matches=[...v.matchAll(/\b(\d{1,2}|quatro|seis|oito|dez|doze|catorze|quatorze|dezesseis)\s*(?:fatias?|pedacos?)\b/g)];
+ const counts=[...new Set(matches.map(m=>sliceWords[m[1]]||Number(m[1])).filter(n=>n>0))];return counts.length===1?counts[0]:undefined;
+}
+export function pizzaSliceReply(text:string):number|undefined{
+ if(/\?/.test(text))return undefined;
+ const v=commerceLanguage(text).replace(/[.!]+$/g,'').trim();
+ return /^(?:(?:eu )?(?:vou querer|quero|queria|prefiro|pode ser|vai ser|escolho) )?(?:(?:a|uma|o|um) )?(?:pizza )?(?:de |com )?(?:\d{1,2}|quatro|seis|oito|dez|doze|catorze|quatorze|dezesseis)\s*(?:fatias?|pedacos?)(?: por favor)?$/.test(v)?sliceCount(v):undefined;
+}
+export function isPizza(p:AiProduct){return /\bpizzas?\b/i.test(p.name+' '+(p.category||''));}
+export function productSlices(p:AiProduct){return isPizza(p)?sliceCount(p.name)||sliceCount(p.description):undefined;}
+export function compactAddonText(group:AiProduct['groups'][number],expanded=false){
+ const visible=compactGroup(group,expanded);const label=group.name.toLowerCase();
+ const more=group.addons.length>visible.addons.length?(expanded?'\nHá outras opções no cardápio; pode escrever o nome.':`\nHá mais ${/sabor/.test(label)?'sabores':'opções'}. Pode pedir ou dizer o nome.`):'';
+ const lines=renderAddonChoices(visible).split('\n');
+ return (expanded?lines.reduce<string[]>((rows,line,i)=>{if(i%2===0)rows.push(line);else rows[rows.length-1]+=' | '+line;return rows;},[]).join('\n'):lines.join('\n'))+more;
+}
+// Only compact products with the explicit catalog naming convention; keep the original ordering and numbers.
+export function compactProductChoices(products:AiProduct[]){
+ const shown=displayedProducts(products);
+ const rows=shown.map((p,i)=>({p,i,match:p.name.match(/^Monte sua Pizza( Doce)?\s*[-–]\s*(.+)$/i)}));
+ if(shown.length<4||rows.some(r=>!r.match)||!rows.some(r=>r.match?.[1]))return renderProductChoices(products);
+ if(new Set(rows.map(r=>`${r.match![2]}|${!!r.match![1]}`)).size!==rows.length)return renderProductChoices(products);
+ const buckets=new Map<string,string[]>();
+ for(const row of rows){const match=row.match!;const label=match[2];const options=buckets.get(label)||[];options.push(`${row.i+1}. ${match[1]?'Doce':'Tradicional'} ${aiMoney(row.p.priceCents)}`);buckets.set(label,options);}
+ return [...buckets].map(([label,options])=>`${label}: ${options.join(' | ')}`).join('\n');
+}
+
+// A type answer only applies to an already narrowed pizza choice, never to a different category.
+export function pizzaTypeReply(text:string):'traditional'|'sweet'|undefined{
+ if(text.includes('?'))return undefined;
+ const v=commerceLanguage(text).replace(/[.!]+$/g,'').trim();
+ const m=/^(?:(?:eu )?(?:vou querer|quero|queria|prefiro|pode ser|vai ser|escolho) )?(?:(?:a|uma) )?(?:pizza )?(tradicional|salgada|doce)(?: por favor)?$/.exec(v);
+ return m?(m[1]==='doce'?'sweet':'traditional'):undefined;
+}
+export function productPizzaType(p:AiProduct):'traditional'|'sweet'|undefined{
+ const m=/^Monte sua Pizza( Doce)?\s*[-–]\s*.+$/i.exec(p.name);
+ return m?(m[1]?'sweet':'traditional'):undefined;
 }

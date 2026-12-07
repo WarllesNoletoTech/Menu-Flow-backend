@@ -7,11 +7,11 @@ import { RestaurantDevelopmentSettings } from '../restaurants/restaurant-develop
 import { OrdersService, CheckoutInput, CheckoutItem } from '../orders/orders.service';
 import { WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { WhatsappAiUsage } from './whatsapp-ai.schema';
-import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redactAI, estimatedAiCost, aiLimit, AiProduct, checkoutCommand, parseCheckoutAddress, aiOid, affirmative, naturalName, categoryMatch, splitCategoryCorrection, nextAddressField, addressAnswer } from './whatsapp-ai.logic';
+import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redactAI, estimatedAiCost, aiLimit, AiProduct, checkoutCommand, parseCheckoutAddress, aiOid, affirmative, naturalName, categoryMatch, splitCategoryCorrection, nextAddressField, addressAnswer, variantKey, shortVariantReply, productVariant, variantOptions, hasVariantChoices, variantSearchTerm, isProductQuestion, expandCatalogAliases, catalogRelevance } from './whatsapp-ai.logic';
 import { requestIntent, AiRequestError, safeAiFailure } from './whatsapp-ai.provider';
 import { botReply, isFixedBotCommand, isGreeting, isMenuRequest, greetingReply, menuHint, publicMenuBase } from './whatsapp.logic';
 
-type Draft={items:CheckoutItem[];candidateIds?:string[];pendingRequest?:string;pendingQuestion?:string;stage?:'name'|'address'|'payment'|'change'|'fulfillment'|'confirm'|'choice';addressPartial?:Record<string,string>;customerName?:string;updatedAt?:number;fulfillment?:'DELIVERY'|'PICKUP';address?:Record<string,string>;paymentMethod?:string;needsChange?:boolean;changeForCents?:number;quote?:{code:string;pricing:{developmentFeeCents:number;totalCents:number};fingerprint:string;expires:number};pendingKey?:string;orderNumber?:string};
+type Draft={items:CheckoutItem[];candidateIds?:string[];pendingRequest?:string;pendingQuestion?:string;pendingVariant?:string;stage?:'name'|'address'|'payment'|'change'|'fulfillment'|'confirm'|'choice';addressPartial?:Record<string,string>;customerName?:string;updatedAt?:number;fulfillment?:'DELIVERY'|'PICKUP';address?:Record<string,string>;paymentMethod?:string;needsChange?:boolean;changeForCents?:number;quote?:{code:string;pricing:{developmentFeeCents:number;totalCents:number};fingerprint:string;expires:number};pendingKey?:string;orderNumber?:string};
 const dateKey=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Belem',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 // Match the current OrdersService checkout pricing rule exactly.
 const price=(p:any)=>p.promotionalPriceCents??Math.round((p.promotionalPrice??p.price??0)*100);
@@ -29,7 +29,7 @@ export class WhatsappAiService implements OnModuleInit {
  private async save(c:any,draft:Draft|null,confirmedKey?:string){const filter={_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true}};if(draft)await this.conversations.updateOne({...filter,'aiDraft.pendingKey':{$exists:false}},{$set:{aiDraft:{...draft,updatedAt:Date.now()}}});else await this.conversations.updateOne({...filter,'aiDraft.pendingKey':confirmedKey||{$exists:false}},{$unset:{aiDraft:1}});}
  async track(c:any){const row=await this.orders.findOne({restaurantId:c.restaurantId,phone:c.customerPhone}).sort({_id:-1}).select('orderNumber status').lean();return row?`Encontrei seu pedido! 😊 #${row.orderNumber} — ${statusLabel[row.status]||'Consulte a loja'}.`:'Não encontrei um pedido associado a este número nesta loja. Confira o link de acompanhamento do pedido ou peça um atendente.';}
  private async catalog(rid:Types.ObjectId,text:string,old:CheckoutItem[]=[],candidateIds:string[]=[]):Promise<AiProduct[]>{
-  const cats=await this.categories.find({restaurantId:rid,active:true,archivedAt:{$exists:false}}).select('_id name').lean();const ids=[...new Set(old.map(i=>i.productId))];const correction=splitCategoryCorrection(text);const matching=catalogPattern(aiWords(correction.positive));const scoped=cats.filter(x=>categoryMatch(correction.positive,x.name)&&!categoryMatch(correction.negative,x.name));
+  const cats=await this.categories.find({restaurantId:rid,active:true,archivedAt:{$exists:false}}).select('_id name').lean();const ids=[...new Set(old.map(i=>i.productId))];const correction=splitCategoryCorrection(text);const matching=catalogPattern([...new Set([...aiWords(correction.positive),...aiWords(expandCatalogAliases(correction.positive))])].slice(0,20));const scoped=cats.filter(x=>categoryMatch(correction.positive,x.name)&&!categoryMatch(correction.negative,x.name));
   const filter:any={restaurantId:rid,available:true,archivedAt:{$exists:false},categoryId:{$in:cats.map(x=>x._id)}};
   const fields='categoryId name description price priceCents promotionalPrice promotionalPriceCents addonGroups';
   const browse=isCatalogBrowse(text);
@@ -39,18 +39,18 @@ export class WhatsappAiService implements OnModuleInit {
   const remaining=Math.max(0,20-existing.length);
   const found=remaining&&(browse||matches.length||scoped.length)?await this.products.find({...filter,_id:{$nin:ids},...(scoped.length?{categoryId:{$in:scoped.map(x=>x._id)}}:browse?{}:{$or:matches})}).select(fields).sort({featured:-1,order:1,_id:1}).limit(remaining).lean():[];
   const used=[...ids,...found.map(p=>String(p._id))];
-  const candidates=candidateIds.filter(aiOid).filter(id=>!used.includes(id)).slice(0,6);
+  const candidates=candidateIds.filter(aiOid).filter(id=>!used.includes(id)).slice(0,20);
   const context=!scoped.length&&remaining>found.length&&candidates.length?await this.products.find({...filter,_id:{$in:candidates}}).select(fields).sort({_id:1}).limit(remaining-found.length).lean():[];
   const docs=[...existing,...found,...context];
   return docs.map(p=>({id:String(p._id),name:p.name.slice(0,100),category:cats.find(x=>String(x._id)===String(p.categoryId))?.name||'',description:(p.description||'').slice(0,160),priceCents:price(p),groups:(p.addonGroups||[]).slice(0,10).map(g=>({id:String(g._id),name:g.name.slice(0,80),min:g.required?Math.max(1,g.min||0):g.min||0,max:g.max??1,mode:g.pricingMode,addons:g.addons.slice(0,30).map(a=>({id:String(a._id),name:a.name.slice(0,80),priceCents:a.priceCents??Math.round(a.price*100)}))}))}));
  }
- private async infer(c:any,message:any,products:AiProduct[],old:CheckoutItem[],draft:Draft):Promise<any|null>{
+ private async infer(c:any,message:any,products:AiProduct[],old:CheckoutItem[],draft:Draft,selectedVariant?:string):Promise<any|null>{
   const model=process.env.WHATSAPP_AI_MODEL?.trim();if(!this.ready()||!model){this.logger.warn('IA: configuração ausente');return null;}const day=dateKey(),month=day.slice(0,7);const rid=c.restaurantId;
   const [daily,monthly,perChat]=await Promise.all([this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.countDocuments({restaurantId:rid,conversationId:c._id,day})]);
   if(daily>=aiLimit(process.env.WHATSAPP_AI_DAILY_CALLS,200,10000)||monthly>=aiLimit(process.env.WHATSAPP_AI_MONTHLY_CALLS,3000,200000)||perChat>=aiLimit(process.env.WHATSAPP_AI_CONVERSATION_CALLS,20,100)){this.logger.warn(`IA: limite de chamadas atingido loja=${rid}`);return null;}
   try{await this.usage.create({restaurantId:rid,conversationId:c._id,key:message.key,day,month,model});}catch(e:any){if(e.code===11000){this.logger.warn(`IA: reserva duplicada loja=${rid}`);return null;}throw e;}
   try{
-   const data={request:redactAI(message.text),recent:draft.pendingRequest?[draft.pendingRequest]:[],lastQuestion:draft.pendingQuestion||'',candidateIds:draft.candidateIds||[],products:[...products],currentCart:old.map(x=>({productId:x.productId,quantity:x.quantity,addons:x.addons||[],observation:x.observation||''}))};
+   const data={request:redactAI(message.text),selectedVariant:selectedVariant?variantSearchTerm(selectedVariant):undefined,recent:draft.pendingRequest?[draft.pendingRequest]:[],lastQuestion:draft.pendingQuestion||'',candidateIds:draft.candidateIds||[],products:[...products],currentCart:old.map(x=>({productId:x.productId,quantity:x.quantity,addons:x.addons||[],observation:x.observation||''}))};
    // Bound the context without dropping any cart product. Never truncate an add-on list mid-item.
    const cartIds=new Set(old.map(x=>x.productId));
    let encoded=JSON.stringify(data);
@@ -117,7 +117,8 @@ export class WhatsappAiService implements OnModuleInit {
     const live=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true},'aiDraft.pendingKey':key}).lean();if(!live)return {text:'A loja assumiu seu atendimento.',human:true};
     const order=await this.checkout.create(String(c.restaurantId),this.checkoutInput(c,d),undefined,key,'AI');
     // Keep an acknowledgement keyed to the quote; repeated CONFIRMAR never creates another order.
-    const response=`Prontinho! 😊 Pedido #${order.orderNumber} enviado à loja. Total: ${aiMoney(order.totalCents??d.quote!.pricing.totalCents)}. Aguarde o aceite da equipe. Acompanhe: ${publicMenuBase()}${order.trackingUrl}${menuHint(botData.menuUrl)}`;
+    const response=`Prontinho! 😊 Pedido #${order.orderNumber} enviado à loja. Total: ${aiMoney(order.totalCents??d.quote!.pricing.totalCents)}. Aguarde o aceite da equipe.
+Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
     await this.messages.updateOne({key:`bot:${message.key}`},{$setOnInsert:{restaurantId:c.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:response,status:'pending',source:'RULE'}},{upsert:true});
     await this.save(c,null,key);return {text:response};
    }catch{ return {text:'Não consegui confirmar o resultado do pedido com segurança. A equipe poderá verificar antes de um novo pedido. Aguarde o atendimento.',human:true}; }
@@ -149,7 +150,7 @@ export class WhatsappAiService implements OnModuleInit {
    }
    else if(command==='resumo')return {text:await this.prepare(c,d,store)};
    if(d.stage==='name'&&!changed&&!isFixedBotCommand(text)&&!/\b(trocar|adicionar|remover|quero|pizza|esfiha|hamburguer)\b/.test(command))return {text:'Qual nome coloco no pedido? 😊'};
-   if(changed){d.quote=undefined;d.pendingRequest=undefined;d.pendingQuestion=undefined;await this.save(c,d);return {text:await this.prepare(c,d,store)};}
+   if(changed){d.quote=undefined;d.pendingRequest=undefined;d.pendingQuestion=undefined;d.pendingVariant=undefined;await this.save(c,d);return {text:await this.prepare(c,d,store)};}
   }
   if(pilot&&['resumo','meu carrinho','ver carrinho','ver pedido','finalizar pedido','finalizar'].includes(command))return {text:await this.prepare(c,d,store)};
   if(pilot&&/^(endereco |pagamento |troco |sem troco$)/.test(command))return {text:'Adicione produtos ao carrinho antes de informar endereço ou pagamento.'};
@@ -160,41 +161,58 @@ export class WhatsappAiService implements OnModuleInit {
    return botReply(text,botData);
   }
   if(!this.ready())return {text:'Não consegui consultar o cardápio agora. Você pode pedir um resumo ou falar com a equipe.',source:'FALLBACK'};
-  if(affirmative(text)&&!d.items.length)return {text:'Quer fazer um novo pedido? Me diga o que gostaria de comer.'};
+  if(affirmative(text)&&!d.items.length&&d.stage!=='choice')return {text:'Quer fazer um novo pedido? Me diga o que gostaria de pedir.'};
   const correction=splitCategoryCorrection(text);
-  const queryText=d.stage==='choice'&&d.pendingRequest&&!correction.negative?`${d.pendingRequest} ${text}`:text;
+  const inChoice=d.stage==='choice'&&!!d.pendingRequest&&!correction.negative;
+  const shortVariant=inChoice?shortVariantReply(text):undefined;
+  const queryText=inChoice?`${d.pendingRequest} ${shortVariant?variantSearchTerm(shortVariant):text}`:text;
   let products=await this.catalog(c.restaurantId,queryText,d.items,d.candidateIds||[]);
   // Explicit correction (pizza, not esfiha): remove only the rejected category, never unrelated items.
-  if(pilot&&correction.negative&&correction.positive){const rejected=new Set(products.filter(p=>p.category&&categoryMatch(correction.negative,p.category)&&!categoryMatch(correction.positive,p.category)).map(p=>p.id));if(d.items.some(i=>rejected.has(i.productId))){d.items=d.items.filter(i=>!rejected.has(i.productId));d.quote=undefined;d.stage=undefined;d.pendingRequest=undefined;d.pendingQuestion=undefined;d.candidateIds=[];await this.save(c,d);products=products.filter(p=>!rejected.has(p.id));}}
+  if(pilot&&correction.negative&&correction.positive){const rejected=new Set(products.filter(p=>p.category&&categoryMatch(correction.negative,p.category)&&!categoryMatch(correction.positive,p.category)).map(p=>p.id));if(d.items.some(i=>rejected.has(i.productId))){d.items=d.items.filter(i=>!rejected.has(i.productId));d.quote=undefined;d.stage=undefined;d.pendingRequest=undefined;d.pendingQuestion=undefined;d.pendingVariant=undefined;d.candidateIds=[];await this.save(c,d);products=products.filter(p=>!rejected.has(p.id));}}
   const currentScope=products.filter(p=>p.category&&categoryMatch(correction.positive,p.category));
   const priorScope=d.stage==='choice'&&d.pendingRequest?products.filter(p=>p.category&&categoryMatch(d.pendingRequest!,p.category)):[];
   const scoped=currentScope.length?currentScope:priorScope;
   const explicitFamily=/\b(pizzas?|esfihas?|hamburguer(?:es)?)\b/.exec(correction.positive)?.[1];
   const family=explicitFamily?.startsWith('pizza')?'pizza':explicitFamily?.startsWith('esfiha')?'esfiha':explicitFamily?'hamburguer':'';
   const baseChoices=scoped.length?scoped:family?products.filter(p=>categoryMatch(family,p.category||'')||categoryMatch(family,p.name)):products;
-  const requestedSize=/(?:^|\s)(pequen[ao]|medi[ao]|grande|gigante|familia)(?:\s|$)/.exec(checkoutCommand(text))?.[1];
-  const sizeChoices=requestedSize?baseChoices.filter(p=>checkoutCommand(p.name).includes(requestedSize.slice(0,4))):[];
-  const choicesForRequest=sizeChoices.length?sizeChoices:baseChoices;
+  // Exact variant selection is based on current catalog context, never on a guessed ID.
+  const candidateScope=baseChoices.filter(p=>d.candidateIds?.includes(p.id));
+  const explicitSize=shortVariant||((currentScope.length||family||inChoice||baseChoices.length===1)?variantKey(text):undefined);
+  const newCategory=currentScope.length>0&&priorScope.length>0&&!currentScope.some(p=>priorScope.some(q=>q.id===p.id));
+  const requestedSize=explicitSize||(!newCategory&&inChoice?d.pendingVariant:undefined);
+  // Allow changing an already selected size; narrow to prior category, not a stale one-item candidate list.
+  const variantScope=inChoice&&shortVariant&&candidateScope.some(p=>productVariant(p)===requestedSize)?candidateScope:baseChoices;
+  const sizeChoices=requestedSize?variantScope.filter(p=>productVariant(p)===requestedSize):[];
+  const hasNamedVariants=variantScope.some(p=>!!productVariant(p));
+  const missingVariant=!!requestedSize&&hasNamedVariants&&!sizeChoices.length&&(!inChoice||!variantScope.some(p=>p.groups.some(g=>g.addons.some(a=>variantKey(a.name)===requestedSize))));
+  if(missingVariant){return {text:this.catalogReply(variantScope,botData.menuUrl,'Não encontrei esse tamanho ou variante. Temos estas opções:',false),source:'RULE'};}
+  const choicesForRequest=variantOptions([...(sizeChoices.length?sizeChoices:baseChoices)].sort((a,b)=>catalogRelevance(b,queryText)-catalogRelevance(a,queryText)));
+  const groupVariant=!!requestedSize&&choicesForRequest.some(p=>p.groups.some(g=>g.addons.some(a=>variantKey(a.name)===requestedSize)));
+  const requiresVariant=!requestedSize&&hasVariantChoices(choicesForRequest)&&!isProductQuestion(text)&&(!inChoice||shortVariantReply(text)===undefined);
+
   if(family&&!choicesForRequest.length)return {text:`Não encontrei essa opção no cardápio. Quer escolher outra?${menuHint(botData.menuUrl)}`,source:'RULE'};
   // Keep the already accepted cart available to the model, but don't offer unrelated items as choices.
-  const result=await this.infer(c,message,products,d.items,d);
+  // Remove unrelated variants from the model context, preserving already accepted items for edits.
+  const allowedContextIds=new Set([...choicesForRequest.map(p=>p.id),...d.items.map(i=>i.productId)]);
+  const modelProducts=products.filter(p=>allowedContextIds.has(p.id));
+  const result=await this.infer(c,message,modelProducts,d.items,d,sizeChoices.length||groupVariant?requestedSize:undefined);
   if(!result){
-   if(isCatalogBrowse(text)||choicesForRequest.length){d.candidateIds=choicesForRequest.slice(0,6).map(p=>p.id);await this.save(c,d);return {text:this.catalogReply(choicesForRequest,botData.menuUrl,'Posso mostrar algumas opções.'),source:'FALLBACK'};}
+   if(isCatalogBrowse(text)||choicesForRequest.length){const answer=this.catalogReply(choicesForRequest,botData.menuUrl,'Posso mostrar algumas opções.',!!sizeChoices.length,queryText);d.candidateIds=choicesForRequest.slice(0,20).map(p=>p.id);d.pendingVariant=sizeChoices.length||groupVariant?requestedSize:undefined;d.pendingRequest=redactAI(queryText);d.pendingQuestion=answer.slice(0,500);d.stage='choice';await this.save(c,d);return {text:answer,source:'FALLBACK'};}
    return {text:`Não consegui interpretar sua mensagem agora. Consulte o cardápio: ${botData.menuUrl} ou peça um atendente.`,source:'FALLBACK'};
   }
-  switch(result.intent){case 'HOURS':return {...botReply('2',botData),source:'AI'};case 'DELIVERY':{const r=botReply('3',botData);const zones=await this.zones.find({restaurantId:c.restaurantId,active:true}).select('name fee feeCents').limit(5).lean();const matching=zones.filter(z=>categoryMatch(text,z.name));return {text:r.text+(matching.length?'\n'+matching.map(z=>`${z.name}: ${aiMoney(z.feeCents??Math.round(z.fee*100))}`).join('\n'):''),source:'AI'};}case 'TRACK':return {text:await this.track(c),source:'AI'};case 'HUMAN':return {...botReply('4',botData),source:'AI'};case 'MENU':return isCatalogBrowse(text)?{text:this.catalogReply(choicesForRequest,botData.menuUrl),source:'AI'}:{...botReply('1',botData),source:'AI'};case 'CART':{if(!pilot)return {text:this.catalogReply(choicesForRequest,botData.menuUrl,'Posso ajudar a escolher!'),source:'AI'};const items=parseAiItems(result.items,products);const allowedNewIds=new Set([...choicesForRequest.map(p=>p.id),...d.items.map(i=>i.productId)]);if(items&&items.every(i=>allowedNewIds.has(i.productId))){d={...d,items,quote:undefined,pendingRequest:undefined,pendingQuestion:undefined,candidateIds:items.map(i=>i.productId)};await this.save(c,d);return {text:await this.prepare(c,d,store),source:'AI'};}break;}}
+  switch(result.intent){case 'HOURS':return {...botReply('2',botData),source:'AI'};case 'DELIVERY':{const r=botReply('3',botData);const zones=await this.zones.find({restaurantId:c.restaurantId,active:true}).select('name fee feeCents').limit(5).lean();const matching=zones.filter(z=>categoryMatch(text,z.name));return {text:r.text+(matching.length?'\n'+matching.map(z=>`${z.name}: ${aiMoney(z.feeCents??Math.round(z.fee*100))}`).join('\n'):''),source:'AI'};}case 'TRACK':return {text:await this.track(c),source:'AI'};case 'HUMAN':return {...botReply('4',botData),source:'AI'};case 'MENU':if(requestedSize||requiresVariant)break;return isCatalogBrowse(text)?{text:this.catalogReply(choicesForRequest,botData.menuUrl),source:'AI'}:{...botReply('1',botData),source:'AI'};case 'CART':{if(requiresVariant||isProductQuestion(text))break;if(!pilot)return {text:this.catalogReply(choicesForRequest,botData.menuUrl,'Posso ajudar a escolher!'),source:'AI'};const items=parseAiItems(result.items,products);const allowedNewIds=new Set([...choicesForRequest.map(p=>p.id),...d.items.map(i=>i.productId)]);if(items&&items.every(i=>allowedNewIds.has(i.productId))&&(!groupVariant||!requestedSize||items.some(i=>choicesForRequest.some(p=>p.id===i.productId&&p.groups.some(g=>g.addons.some(a=>variantKey(a.name)===requestedSize&&i.addons?.some(x=>x.groupId===g.id&&x.addonId===a.id))))))){d={...d,items,quote:undefined,pendingRequest:undefined,pendingQuestion:undefined,pendingVariant:undefined,candidateIds:items.map(i=>i.productId)};await this.save(c,d);return {text:await this.prepare(c,d,store),source:'AI'};}break;}}
   const selected=Array.isArray(result.productIds)?choicesForRequest.filter(p=>result.productIds.includes(p.id)):[];
-  const choices=selected.length?selected:choicesForRequest;
-  const clarify=result.intent==='ASK'||result.intent==='CART';
+  const choices=requiresVariant||sizeChoices.length||hasVariantChoices(choicesForRequest)?choicesForRequest:selected.length?selected:choicesForRequest;
+  const clarify=result.intent==='ASK'||result.intent==='CART'||!!sizeChoices.length;
   const answer=this.catalogReply(choices,botData.menuUrl,clarify?'Claro! 😊':'Temos estas opções! 😊',clarify,queryText);
-  d.candidateIds=choices.slice(0,6).map(p=>p.id);d.pendingRequest=redactAI([d.pendingRequest,text].filter(Boolean).join(' / ')).slice(-600);d.pendingQuestion=answer.slice(0,500);d.stage='choice';await this.save(c,d);
+  d.candidateIds=choices.slice(0,20).map(p=>p.id);d.pendingVariant=sizeChoices.length||groupVariant?requestedSize:undefined;d.pendingRequest=redactAI([inChoice&&!newCategory?d.pendingRequest:undefined,text].filter(Boolean).join(' / ')).slice(-600);d.pendingQuestion=answer.slice(0,500);d.stage='choice';await this.save(c,d);
   return {text:answer,source:'AI'};
  }
  private catalogReply(products:AiProduct[],url:string,intro='Temos estas opções! 😊',details=false,context=''){
-  const display=products.slice(0,4);if(!display.length)return `Não encontrei essa opção. O que você gostaria de pedir?${menuHint(url)}`;
+  const display=variantOptions(products).slice(0,4);if(!display.length)return `Não encontrei essa opção. O que você gostaria de pedir?${menuHint(url)}`;
   if(details&&display.length===1){const p=display[0];const group=p.groups.find(g=>g.min>0&&!g.addons.some(a=>categoryMatch(context,a.name)))||p.groups.find(g=>g.min>0);if(group){const options=group.addons.slice(0,5).map(a=>`${a.name}${a.priceCents?` (+${aiMoney(a.priceCents)})`:''}`).join(', ');const label=group.name.toLowerCase();const question=/sabores?|sabor/.test(label)?'Qual sabor você prefere?':/borda/.test(label)?'Qual borda você prefere?':`Qual opção de ${label} você prefere?`;return `${p.name} — ${aiMoney(p.priceCents)}\n${question} ${group.max>1?`Pode escolher até ${group.max}. `:''}Temos ${options}${group.addons.length>5?' e outras opções':''}.${menuHint(url)}`;}return `${p.name} — ${aiMoney(p.priceCents)}\nQuer incluir no pedido?${menuHint(url)}`;}
-  const pizza=display.every(p=>/pizza/i.test(p.name)||/pizza/i.test(p.category||''));
-  return `${intro}\n${display.map(p=>`• ${p.name} — ${aiMoney(p.priceCents)}`).join('\n')}\n${pizza?'Qual tamanho você prefere?':'Qual você prefere?'}${menuHint(url)}`;
+  const variants=hasVariantChoices(display);const measure=variants&&display.every(p=>productVariant(p)?.includes(':'));const pizza=display.every(p=>/pizza/i.test(p.name)||/pizza/i.test(p.category||''));
+  return `${intro}\n${display.map(p=>`• ${p.name} — ${aiMoney(p.priceCents)}`).join('\n')}\n${measure?'Qual volume ou peso você prefere?':variants||pizza?'Qual tamanho você prefere?':'Qual você prefere?'}${menuHint(url)}`;
  }
  async stats(rid?:string){
   const month=dateKey().slice(0,7),start=new Date(`${month}-01T03:00:00.000Z`);const match:any={month};if(rid)match.restaurantId=new Types.ObjectId(rid);

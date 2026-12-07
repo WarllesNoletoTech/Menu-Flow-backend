@@ -44,3 +44,30 @@ test('pizza request never selects esfiha with same flavor, and size clarificatio
  intent={intent:'CART',productIds:[medium],items:[{productId:medium,quantity:1,addons:[{groupId:gid,addonId:aid}],observation:''}]};const cart=await ask('calabresa');assert.match(cart.text,/entrega ou retirada/);assert.equal(draft.items[0].productId,medium);assert.equal(draft.items[0].addons[0].addonId,aid);
  });
 });
+
+// Same service and safety checks used for any merchant category, with a deliberately wrong model response.
+test('all pizza sizes are shown, G selects only Grande, and follow-up flavor cannot switch to Gigante',async()=>{
+ const pizzaCat='1'.repeat(24),groupId='6'.repeat(24),addonId='7'.repeat(24);
+ const docs=['Média','Pequena','Gigante','Grande'].map((name,i)=>({_id:String(i+2).repeat(24),categoryId:pizzaCat,name:'Monte sua Pizza - '+name,description:'',price:45+i*10,addonGroups:[{_id:groupId,name:'Sabores',required:true,min:1,max:2,pricingMode:'MAX',addons:[{_id:addonId,name:'Calabresa',price:0}]}]}));
+ const large=docs[3]._id, giant=docs[2]._id;let draft;const calls=[];let intent={intent:'ASK',productIds:docs.slice(0,3).map(x=>x._id),items:[]};
+ const products={find(filter){let rows=docs.filter(p=>filter.categoryId.$in.includes(p.categoryId));if(filter._id?.$in)rows=rows.filter(p=>filter._id.$in.includes(p._id));if(filter._id?.$nin)rows=rows.filter(p=>!filter._id.$nin.includes(p._id));return chain(rows);}};
+ const conversations={findOne:()=>chain({aiDraft:draft}),updateOne:async(_,u)=>{if(u.$set?.aiDraft)draft=structuredClone(u.$set.aiDraft);return {modifiedCount:1}}};
+ const svc=new WhatsappAiService({findById:()=>chain({aiEnabled:true})},products,{find:()=>chain([{_id:pizzaCat,name:'Pizzas'}])},{},{},{},conversations,{}, {countDocuments:async()=>0,create:async()=>{},updateOne:async()=>{}},{});
+ const f={fetcher:async(url,opts)=>{calls.push(JSON.parse(JSON.parse(opts.body).input));return new Response(JSON.stringify({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(intent)}]}],usage:{input_tokens:10,output_tokens:5}}));}};
+ await run(f,async()=>{process.env.WHATSAPP_AI_ORDER_PILOT='true';const ask=text=>svc.respond({_id:'d'.repeat(24),restaurantId:rid},{key:'m'+calls.length,text},{},botData);
+ let r=await ask('quero uma pizza');assert.match(r.text,/Grande/);assert.match(r.text,/Gigante/);assert.equal(draft.candidateIds.length,4);
+ intent={intent:'CART',productIds:[giant],items:[{productId:giant,quantity:1,addons:[{groupId,addonId}],observation:''}]};
+ r=await ask('g');assert.match(r.text,/Grande/);assert.doesNotMatch(r.text,/Gigante/);assert.deepEqual(calls.at(-1).products.map(x=>x.id),[large]);assert.equal(draft.items.length,0);assert.equal(draft.pendingVariant,'g');
+ r=await ask('calabresa');assert.deepEqual(calls.at(-1).products.map(x=>x.id),[large]);assert.equal(draft.items.length,0);
+ intent={intent:'CART',productIds:[large],items:[{productId:large,quantity:1,addons:[{groupId,addonId}],observation:''}]};r=await ask('calabresa');assert.match(r.text,/entrega ou retirada/);assert.equal(draft.items[0].productId,large);
+ });
+});
+test('non-food size variants and drink volume constrain model candidates',async()=>{
+ const runScenario=async(category,names,query,selection)=>{const cat='1'.repeat(24);const docs=names.map((name,i)=>({_id:String(i+2).repeat(24),categoryId:cat,name,description:'',price:20+i,addonGroups:[]}));let draft;const calls=[];let selected=false;
+ const products={find(filter){let rows=docs.filter(p=>filter.categoryId.$in.includes(p.categoryId));if(filter._id?.$in)rows=rows.filter(p=>filter._id.$in.includes(p._id));if(filter._id?.$nin)rows=rows.filter(p=>!filter._id.$nin.includes(p._id));return chain(rows);}};
+ const conversations={findOne:()=>chain({aiDraft:draft}),updateOne:async(_,u)=>{if(u.$set?.aiDraft)draft=structuredClone(u.$set.aiDraft);return {modifiedCount:1}}};
+ const svc=new WhatsappAiService({findById:()=>chain({aiEnabled:true})},products,{find:()=>chain([{_id:cat,name:category}])},{},{},{},conversations,{}, {countDocuments:async()=>0,create:async()=>{},updateOne:async()=>{}},{});
+ const f={fetcher:async(url,opts)=>{calls.push(JSON.parse(JSON.parse(opts.body).input));return new Response(JSON.stringify({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(selected?{intent:'CART',productIds:[docs[1]._id],items:[{productId:docs[1]._id,quantity:1,addons:[],observation:''}]}:{intent:'ASK',productIds:docs.map(p=>p._id),items:[]})}]}]}));}};
+ await run(f,async()=>{process.env.WHATSAPP_AI_ORDER_PILOT='true';const ask=text=>svc.respond({_id:'d'.repeat(24),restaurantId:rid},{key:'m'+calls.length,text},{},botData);await ask(query);selected=true;const r=await ask(selection);assert.deepEqual(calls.at(-1).products.map(p=>p.id),[docs[1]._id]);assert.equal(draft.items[0].productId,docs[1]._id);assert.match(r.text,/entrega ou retirada/);});};
+ await runScenario('Camisetas',['Camiseta M','Camiseta G'],'quero uma camiseta','g');await runScenario('Refrigerantes',['Coca-Cola 350ml','Coca-Cola 2L'],'quero uma coca','2 litros');
+});

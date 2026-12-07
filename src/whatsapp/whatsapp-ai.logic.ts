@@ -57,8 +57,30 @@ export function naturalName(text:string){
  if(name.length>100||!/^\p{L}[\p{L}\p{M}'’ -]{1,99}$/u.test(name)||name.split(/\s+/).length>6||affirmative(name)||/\b(nao|quero|pizza|esfiha|hamburguer|lanche|cardapio|retirada|entrega|pix|dinheiro|cartao|pedido|atendente|trocar|adicionar|cancelar|obrigado|obrigada|tchau|menu|oi|ola|bom dia|boa noite|boa tarde)\b/.test(v))return null;
  return name;
 }
-export function categoryWords(name:string){return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=4).map(w=>w.endsWith('s')?w.slice(0,-1):w);}
-export function categoryMatch(text:string,name:string){const words=new Set(categoryWords(text));return categoryWords(name).some(w=>words.has(w));}
+export function categoryWords(name:string){return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=4).map(w=>w.endsWith('ueres')?w.slice(0,-2):w.endsWith('s')?w.slice(0,-1):w);}
+export function categoryMatch(text:string,name:string){const words=new Set(categoryWords(expandCatalogAliases(text)));return categoryWords(expandCatalogAliases(name)).some(w=>words.has(w));}
 export function splitCategoryCorrection(text:string){const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();const m=v.match(/^(.*?)\s+(?:e\s+)?(?:nao|em vez de|ao inves de)\s+(.*)$/);return m?{positive:m[1],negative:m[2]}:{positive:v,negative:''};}
 export function nextAddressField(address:Record<string,string>={}){return (['street','number','neighborhood','zipCode'] as const).find(k=>!address[k]);}
 export function addressAnswer(field:string,text:string){const v=text.trim();if(!v||v.length>100)return null;if(field==='zipCode')return /^\d{5}-?\d{3}$/.test(v.replace(/^cep\s*:?\s*/i,''))?v.replace(/^cep\s*:?\s*/i,''):null;if(field==='number')return /^(?:n[º°o.]?\s*)?(?:\d+[a-zA-Z]?(?:[ /-]\d+)?|s\/?n|sem n[uú]mero)$/i.test(v)?v.replace(/^n[º°o.]?\s*/i,''):null;if(!/\p{L}/u.test(v)||affirmative(v)||/^(?:nao|quero|cancelar|trocar|adicionar|pix|dinheiro|menu|oi|ola)\b/.test(checkoutCommand(v)))return null;return v.replace(field==='neighborhood'?/^bairro\s*:?\s*/i:/^endere[çc]o\s*:?\s*/i,'').trim()||null;}
+
+// Variant aliases are grounded in the catalog and only resolved when a product context exists.
+const sizeAliases:Record<string,string>={pp:'pp',p:'p',pequena:'p',pequeno:'p',m:'m',media:'m',medio:'m',g:'g',grande:'g',gg:'gg',gigante:'gg','extra grande':'gg',xg:'gg',xgg:'xgg',eg:'gg',familia:'familia',individual:'individual',broto:'broto'};
+export function variantKey(text:string):string|undefined {
+ const v=checkoutCommand(text).replace(/\b(?:extra grande)\b/g,'gg');
+ // Unit-qualified variants: 2 litros / 2L, 500 gramas / 500g, etc.
+ const units=v.match(/\b(\d+(?:[.,]\d+)?)\s*(mililitros?|ml|litros?|l|quilogramas?|quilos?|kg|gramas?|g)\b/g);
+ if(units?.length===1){const m=units[0].match(/(\d+(?:[.,]\d+)?)\s*(.+)/)!;const n=Number(m[1].replace(',','.'));const u=m[2];const volume=/^(ml|mililitro|l|litro)/.test(u);return (volume?'ml:':'g:')+String(n*((/^(l|litro|kg|quilo)/.test(u))?1000:1));}
+ const tokens=v.split(/[^a-z0-9]+/).filter(Boolean);
+ const sizes=[...new Set(tokens.filter(t=>Object.hasOwn(sizeAliases,t)).map(t=>sizeAliases[t]))];
+ return sizes.length===1?sizes[0]:undefined;
+}
+export function shortVariantReply(text:string){const v=checkoutCommand(text).replace(/^(?:a|o|uma|um|tamanho|tam|prefiro|quero|pode ser|vai ser)\s+/,'').replace(/^(?:a|o|uma|um)\s+/,'');return /^(?:pp|p|m|g|gg|xg|xgg|eg|pequen[ao]|medi[ao]|grande|gigante|extra grande|familia|individual|broto|\d+(?:[.,]\d+)?\s*(?:ml|l|litros?|mililitros?|g|gramas?|kg|quilos?))$/.test(v)?variantKey(v):undefined;}
+export function productVariant(p:AiProduct){return variantKey(p.name);}
+export function variantOptions(products:AiProduct[]){const order=['pp','broto','individual','p','m','g','gg','xgg','familia'];return [...products].sort((a,b)=>{const ka=productVariant(a)||'',kb=productVariant(b)||'';const ia=order.indexOf(ka),ib=order.indexOf(kb);if(ia>=0&&ib>=0)return ia-ib;if(ka.split(':')[0]===kb.split(':')[0]&&ka.includes(':'))return Number(ka.split(':')[1])-Number(kb.split(':')[1]);return 0;});}
+export function hasVariantChoices(products:AiProduct[]){return products.length>1&&products.every(p=>!!productVariant(p))&&new Set(products.map(productVariant)).size>1;}
+export function variantSearchTerm(key:string){const labels:Record<string,string>={pp:'PP',p:'Pequena P',m:'Média M',g:'Grande G',gg:'Gigante GG extra grande',xgg:'XGG',familia:'Família',individual:'Individual',broto:'Broto'};return labels[key]||(key.startsWith('ml:')?`${key.slice(3)} ml`:key.startsWith('g:')?`${key.slice(2)} g`:key);}
+export function isProductQuestion(text:string){const v=checkoutCommand(text);return /^(?:(?:oi|ola|boa noite|bom dia|boa tarde)[, ]+)?(?:quanto|qual (?:o )?(?:preco|valor)|quais|tem\b|voces tem\b|vende\b|voces vendem\b|me mostra\b|me mostre\b)/.test(v);}
+
+// Expand only common product aliases; the catalog still decides what exists.
+export function expandCatalogAliases(text:string){const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();return v.replace(/\b(?:refris?|refrigerantes?)\b/g,'refrigerante').replace(/\b(?:hamburgueres|hamburguer|hamburger|hamburgers|x[- ]?burguer|x[- ]?burger)\b/g,'hamburguer').replace(/\b(?:camisetas?)\b/g,'camiseta').replace(/\b(?:acais?)\b/g,'acai').replace(/\b(?:coca[- ]?cola|coca)\b/g,'coca cola');}
+export function catalogRelevance(p:AiProduct,text:string){const words=aiWords(expandCatalogAliases(text));const name=expandCatalogAliases(p.name),category=expandCatalogAliases(p.category||''),description=expandCatalogAliases(p.description||'');return words.reduce((score,w)=>score+(name.includes(w)?6:category.includes(w)?3:description.includes(w)?1:0),0);}

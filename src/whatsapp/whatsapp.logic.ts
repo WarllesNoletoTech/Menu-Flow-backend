@@ -22,41 +22,65 @@ export function withinWindow(date: Date | undefined, now = Date.now()) {
   return Boolean(date && date.getTime() <= now + 300000 && now - date.getTime() < 24 * 60 * 60 * 1000);
 }
 export function normalize(text: string) { return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase(); }
+export const MESSAGE_STYLE_VERSION = 2;
+export const DEFAULT_MESSAGES = {
+  greeting: 'Oi! 👋 Que bom ter você por aqui!',
+  deliveryText: 'Você pode consultar a taxa para seu endereço no cardápio digital.',
+  handoffText: 'Claro! 😊 Já avisei a equipe. Assim que alguém estiver disponível, vai continuar por aqui.',
+};
+// Legacy text may contain a stale URL or a long menu. Preserve it in storage until the merchant saves new text.
+export function shortMessage(value: unknown, fallback = '', limit = 160) {
+  const text = typeof value === 'string' ? value.replace(/https?:\/\/[^\s]+/gi, '').replace(/\s+/g, ' ').trim() : '';
+  return text && text.length <= limit ? text : fallback;
+}
+export function messageTemplates(c: {messageStyleVersion?: number; greeting?:string; deliveryText?:string; handoffText?:string} | null | undefined) {
+  if(c?.messageStyleVersion !== MESSAGE_STYLE_VERSION) return {...DEFAULT_MESSAGES};
+  return { greeting:shortMessage(c.greeting, DEFAULT_MESSAGES.greeting), deliveryText:shortMessage(c.deliveryText,DEFAULT_MESSAGES.deliveryText), handoffText:shortMessage(c.handoffText, DEFAULT_MESSAGES.handoffText) };
+}
+export function publicMenuBase(value=process.env.WHATSAPP_PUBLIC_MENU_URL) {
+  try {const url=new URL(value||'https://www.menuflowapps.com');
+    if(!['https:', ...(process.env.NODE_ENV==='production'?[]:['http:'])].includes(url.protocol)||url.username||url.password)throw Error();
+    if(['menuflowapps.com','www.menuflowapps.com','menuflowexpress.vercel.app'].includes(url.hostname))return 'https://www.menuflowapps.com';
+    return url.origin;
+  }catch{return 'https://www.menuflowapps.com';}
+}
+export function publicMenuUrl(slug:string){return `${publicMenuBase()}/${encodeURIComponent(slug)}`;}
+export function menuHint(url:string){return url?`\nCardápio digital: ${url}`:'';}
 export function wantsHuman(text: string) {
   const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
-  return ['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte'].includes(value)
-    || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa|loja|responsavel)|(?:me )?chama(?:r)? (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
+  return ['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte','falar com uma pessoa','falar com alguem'].includes(value)
+    || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa|loja|responsavel|alguem)|(?:me )?cham(?:a|ar|e) (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
 }
+export function isMenuRequest(text:string){const v=normalize(text).replace(/[!?.,]+$/g,'');return ['1','cardapio','cardapo','menu digital','cardapio digital','ver cardapio','pedido','pedir','fazer pedido','quero fazer um pedido'].includes(v)||/^(?:(?:eu )?(?:quero|gostaria de|posso|pode|poderia) )?(?:ver|receber|mandar|enviar|me mandar|me enviar|mostrar|me mostrar) (?:o |seu |meu )?(?:cardapio|menu)(?: digital)?(?: por favor)?$/.test(v);}
+export function isGreeting(text:string){return /^(?:oi|ola|opa|oie|bom dia|boa tarde|boa noite|oi tudo bem|ola tudo bem|menu|inicio)[!?., ]*$/.test(normalize(text));}
 export function isFixedBotCommand(text: string) {
-  const value = normalize(text).replace(/[!?.,]+$/g, "").trim();
-  return wantsHuman(text) || ["1", "2", "3", "4", "5", "oi", "ola", "opa", "oie", "bom dia", "boa tarde", "boa noite", "menu", "inicio", "oi tudo bem", "ola tudo bem", "cardapio", "cardapo", "menu digital", "cardapio digital", "ver cardapio", "pedido", "pedir", "fazer pedido", "quero fazer um pedido", "horario", "horarios", "endereco", "que horas abre", "esta aberto", "estao abertos", "localizacao", "entrega", "retirada", "taxa", "taxa de entrega", "delivery", "faz entrega", "sair", "parar", "stop", "atendente", "humano", "falar com a loja", "falar com atendente", "falar com um atendente", "atendimento humano", "suporte"].includes(value);
+  const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
+  return wantsHuman(text)||isMenuRequest(text)||isGreeting(text)||['2','3','5','horario','horarios','endereco','que horas abre','esta aberto','estao abertos','localizacao','entrega','retirada','taxa','taxa de entrega','delivery','faz entrega','sair','parar','stop'].includes(value);
 }
-export function botReply(text: string, data: {
+export type BotData = {
   name: string; menuUrl: string; customerName?: string; greeting?: string; handoffText?: string; deliveryText?: string;
   address?: string; mapUrl?: string; openingHours: BusinessDay[]; timezone?: string;
   open: boolean; deliveryEnabled: boolean; pickupEnabled: boolean;
-}) {
+};
+export function greetingReply(data:BotData, ai=false, pilot=false){
+  const name=data.customerName?.trim().split(/\s+/)[0]?.slice(0,30); const custom=shortMessage(data.greeting);
+  const intro=custom && custom!==DEFAULT_MESSAGES.greeting?custom:`Oi${name&&/\p{L}{2}/u.test(name)?`, ${name}`:''}! 👋 Que bom ter você por aqui!`;
+  const state=openingStatus(data.openingHours,data.timezone||'America/Belem');
+  const closed=!data.open||state.isOpen===false?'\nEstamos sem receber pedidos no momento.':'';
+  return `${intro} Sou ${ai?'a IA de atendimento':'o assistente virtual'} da ${data.name}. ${pilot?'O que você gostaria de pedir?':'Como posso ajudar?'}${closed}${menuHint(data.menuUrl)}\nSe preferir, é só pedir um atendente.`;
+}
+export function botReply(text: string, data: BotData) {
   const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
-  if (['sair', 'parar', 'stop'].includes(value)) return { text: 'Tudo bem! Atendimento automático pausado. Se quiser voltar, envie MENU.', optedOut: true };
-  if (wantsHuman(text)) return { text: data.handoffText?.trim() || 'Claro! Vou chamar alguém da nossa equipe. 😊 Assim que estiver disponível, a pessoa continua o atendimento por aqui.', human: true };
+  if (['sair', 'parar', 'stop'].includes(value)) return { text: 'Tudo bem! Pausei o atendimento automático. Quando quiser voltar, é só mandar MENU.', optedOut: true };
+  if (wantsHuman(text)) return { text: shortMessage(data.handoffText,DEFAULT_MESSAGES.handoffText), human: true };
   if (['2', 'horario', 'horarios', 'endereco', 'que horas abre', 'esta aberto', 'estao abertos', 'localizacao'].includes(value)) {
-    const days = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
-    const status = openingStatus(data.openingHours, data.timezone || 'America/Sao_Paulo');
-    const hours = [...data.openingHours].sort((a,b) => a.dayOfWeek-b.dayOfWeek).map(day => `${days[day.dayOfWeek]}: ${day.isOpen ? day.periods.map(p => `${p.openTime} às ${p.closeTime}`).join(' / ') : 'fechado'}`).join('\n');
-    return { text: `${!data.open ? 'Estamos com os pedidos pausados no momento.' : status.isOpen === null ? 'Confira nossos horários e disponibilidade.' : status.isOpen ? 'Estamos abertos! 😊' : 'Estamos fechados no momento.'}\n\n${hours || 'Horários ainda não informados.'}\n\n📍 ${data.address || 'Endereço ainda não informado.'}${data.mapUrl ? `\n${data.mapUrl}` : ''}` };
+    const days = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    const status = openingStatus(data.openingHours, data.timezone || 'America/Belem');
+    const hours = [...data.openingHours].sort((a,b) => a.dayOfWeek-b.dayOfWeek).map(day => `${days[day.dayOfWeek]}: ${day.isOpen ? day.periods.map(p => `${p.openTime}–${p.closeTime}`).join(' / ') : 'fechado'}`).join('\n');
+    return { text: `${!data.open ? 'Estamos com os pedidos pausados.' : status.isOpen === null ? 'Confira nossos horários.' : status.isOpen ? 'Estamos abertos! 😊' : 'Estamos fechados no momento.'}\n${hours || 'Horários ainda não informados.'}\n📍 ${data.address || 'Endereço ainda não informado.'}${data.mapUrl ? `\n${data.mapUrl}` : ''}${menuHint(data.menuUrl)}` };
   }
-  if (['3', 'entrega', 'retirada', 'taxa', 'taxa de entrega', 'delivery', 'faz entrega'].includes(value)) return { text: `${data.deliveryEnabled ? '🛵 Fazemos entregas! Confira a taxa para seu endereço no cardápio.' : 'Entrega não está habilitada.'}\n${data.pickupEnabled ? '📦 Você também pode retirar na loja.' : 'Retirada indisponível no momento.'}${data.deliveryText?.trim() ? `\n${data.deliveryText.trim()}` : ''}${data.deliveryEnabled && data.menuUrl && !data.deliveryText?.includes(data.menuUrl) ? `\n${data.menuUrl}` : ''}` };
-  if (['1', 'cardapio', 'pedido', 'pedir', 'menu digital', 'cardapio digital', 'ver cardapio', 'fazer pedido', 'quero fazer um pedido', 'cardapo'].includes(value)) return { text: `Confira o cardápio e escolha o que mais gosta! 😋\n${data.menuUrl}\n\nSe precisar de ajuda, envie 4.` };
-  const name = data.customerName?.trim().split(/\s+/)[0]?.slice(0,30);
-  const greeting = ['oi','ola','opa','oie','bom dia','boa tarde','boa noite','menu','inicio','oi tudo bem','ola tudo bem'].includes(value);
-  const state = openingStatus(data.openingHours,data.timezone||'America/Belem');
-  const closed = !data.open || state.isOpen===false ? '\nEstamos fora do horário de pedidos ou com os pedidos pausados.' : '';
-  // The options stay available, but unknown questions do not repeat the greeting or link.
-  const options = '1 — Cardápio\n2 — Horários e endereço\n3 — Entrega e retirada\n4 — Falar com a loja\n5 — Acompanhar pedido';
-  if (!greeting) return { text: `Posso te ajudar com estas opções 😊\n${options}` };
-  const custom = data.greeting?.trim();
-  const intro = custom || `Oi${name?`, ${name}`:''}! 👋 Que bom ter você por aqui na ${data.name}!`;
-  // Do not append another menu URL when the merchant already included one.
-  const hasLink = /https?:\/\//i.test(intro);
-  return { text: `${intro}${closed}${!hasLink && data.menuUrl ? `\n🍽️ ${data.menuUrl}` : ''}\n\nComo posso te ajudar? Digite uma opção:\n${options}` };
+  if (['3', 'entrega', 'retirada', 'taxa', 'taxa de entrega', 'delivery', 'faz entrega'].includes(value)) return { text: `${data.deliveryEnabled ? '🛵 Fazemos entregas!' : 'Entrega não está habilitada.'} ${data.pickupEnabled ? 'Você pode retirar na loja.' : 'Retirada indisponível.'}${data.deliveryEnabled&&shortMessage(data.deliveryText)?`\n${shortMessage(data.deliveryText)}`:''}${menuHint(data.menuUrl)}` };
+  if (isMenuRequest(text)) return { text: `Confira o cardápio digital e escolha o que mais gosta! 😋${menuHint(data.menuUrl)}\nSe quiser ajuda, é só pedir um atendente.` };
+  if (isGreeting(text)) return {text:greetingReply(data)};
+  return {text:`Posso ajudar com o cardápio, horários, entrega ou acompanhar um pedido. 😊${menuHint(data.menuUrl)}\nSe quiser falar com alguém, é só pedir um atendente.`};
 }

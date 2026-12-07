@@ -23,14 +23,14 @@ test('24h window excludes expired, invalid, missing and far-future dates',()=>{
 });
 test('greeting includes the correct tenant menu and handoff option',()=>{
  const a=botReply('Oi',data).text;const b=botReply('Oi',{...data,name:'Loja B',menuUrl:'https://menu.example/loja-b'}).text;
- assert.match(a,/loja-a/);assert.match(a,/4 — Falar com a loja/);assert.ok(!b.includes('loja-a'));assert.match(b,/Loja B/);
+ assert.match(a,/loja-a/);assert.match(a,/pedir um atendente/);assert.ok(!b.includes('loja-a'));assert.match(b,/Loja B/);
 });
 test('all menu choices and accented commands route correctly',()=>{
  assert.match(botReply('Cardápio',data).text,/Confira o cardápio/);
  assert.match(botReply('2',data).text,/Horários ainda não informados/);
  assert.match(botReply('3',{...data,deliveryEnabled:false}).text,/Entrega não está habilitada/);
  assert.equal(botReply('4',data).human,true);assert.equal(botReply('SAIR',data).optedOut,true);
- assert.match(botReply('MENU',data).text,/Digite uma opção/);
+ assert.match(botReply('MENU',data).text,/Como posso ajudar/);
 });
 test('webhook challenge fails closed when verification token is missing or wrong',()=>{
  const old=process.env.WHATSAPP_VERIFY_TOKEN;const controller=new WhatsappWebhookController({});

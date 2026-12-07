@@ -4,7 +4,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
-import { botReply, decryptToken, encryptToken, normalize, withinWindow } from './whatsapp.logic';
+import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES } from './whatsapp.logic';
 import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
 
 class MetaRecipientNotAllowedException extends BadRequestException {}
@@ -42,19 +42,24 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private ensureReady() { if (!this.readiness().ready) throw new ServiceUnavailableException('O administrador precisa concluir a configuração do WhatsApp no servidor.'); }
   private publicConnection(c: any) {
-    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), coexistence: c?.coexistence === true, connectionSource: c?.connectionSource || 'manual', wabaId: c?.wabaId || '', phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, greeting: c?.greeting || '', deliveryText: c?.deliveryText || '', handoffText: c?.handoffText || '', verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
+    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), coexistence: c?.coexistence === true, connectionSource: c?.connectionSource || 'manual', wabaId: c?.wabaId || '', phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, ...messageTemplates(c), defaultMessages: DEFAULT_MESSAGES, verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
   }
   async getSettings(id: string) {
     const rid = this.oid(id); const [c, store] = await Promise.all([this.connections.findOne({ restaurantId: rid }).lean(), this.restaurants.findById(rid).lean()]);
     if (!store) throw new NotFoundException('Loja não encontrada.');
     return { ...this.publicConnection(c), serverReady: this.readiness().ready, aiEnabled: await this.ai.enabled(rid), aiReady: this.ai.ready(), aiOrderPilot: this.ai.orderPilot(), menuUrl: this.menuUrl(store.slug) };
   }
-  private menuUrl(slug: string) { const base = process.env.WHATSAPP_PUBLIC_MENU_URL?.replace(/\/+$/, ''); return base ? `${base}/${encodeURIComponent(slug)}` : ''; }
+  private menuUrl(slug: string) { return publicMenuUrl(slug); }
   async updateSettings(id: string, input: { enabled?: boolean; greeting?: string; deliveryText?: string; handoffText?: string }) {
     const rid = this.oid(id); const c = await this.connections.findOne({ restaurantId: rid }).lean();
     if (!c) throw new BadRequestException('Solicite a conexão do número ao administrador.');
     if (input.enabled) { this.ensureReady(); if (!c.verifiedAt || !c.phoneNumberId) throw new BadRequestException('Conecte um número primeiro.'); }
-    await this.connections.updateOne({ restaurantId: rid }, { $set: input }); return this.getSettings(id);
+    const next: Record<string,unknown> = {...input};
+    if (input.greeting !== undefined || input.deliveryText !== undefined || input.handoffText !== undefined) {
+      const defaults = messageTemplates(c);
+      Object.assign(next, {messageStyleVersion:MESSAGE_STYLE_VERSION, greeting:shortMessage(input.greeting ?? defaults.greeting,DEFAULT_MESSAGES.greeting), deliveryText:shortMessage(input.deliveryText ?? defaults.deliveryText,DEFAULT_MESSAGES.deliveryText), handoffText:shortMessage(input.handoffText ?? defaults.handoffText,DEFAULT_MESSAGES.handoffText)});
+    }
+    await this.connections.updateOne({ restaurantId: rid }, { $set: next }); return this.getSettings(id);
   }
   async aiDiagnose() { return this.ai.diagnose(); }
   async aiStats() { return { model: process.env.WHATSAPP_AI_MODEL || null, ready: this.ai.ready(), orderPilot: this.ai.orderPilot(), rows: await this.ai.stats() }; }
@@ -227,7 +232,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const data = await sendWithTestRecipientFallback(
         connection.phoneNumberId, c.customerPhone,
         testSenderIds(process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS, process.env.WHATSAPP_TEST_BR_RECIPIENTS),
-        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text', text: { preview_url: true, body: message.text } }),
+        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text', text: { preview_url: false, body: message.text } }),
         (error) => error instanceof MetaRecipientNotAllowedException,
         () => this.logger.log('WhatsApp: erro 131030; tentando uma vez o formato brasileiro alternativo no remetente de teste.'),
       );
@@ -243,13 +248,14 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if (resume && connection.enabled) await this.conversations.updateOne({ _id: c._id }, { $set: { human: false, optedOut: false }, $unset: { handoffRequestedAt: 1 } });
     if (eligible) {
       const setting = await this.settings.findOne({ restaurantId: connection.restaurantId }).lean();
-      const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), greeting: connection.greeting, deliveryText: connection.deliveryText, handoffText: connection.handoffText, address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
+      const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), ...messageTemplates(connection), address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
       const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
       const fixed = botReply(effectiveText, botData);
+      const numericCheckout = /^[1-5]$/.test(command) && await this.ai.expectsNumber(c);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
       let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'} = {...fixed,source:'RULE'};
-      if (track) reply = {text:await this.ai.track(c),source:'RULE'};
-      else if (!(stop || fixed.human || message.text.startsWith('[Mensagem não textual'))) {
+      if (track && !numericCheckout) reply = {text:await this.ai.track(c),source:'RULE'};
+      else if (!(stop || (fixed.human && !numericCheckout) || message.text.startsWith('[Mensagem não textual'))) {
         try { const aiReply=await this.ai.respond(c,message,store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'}; }
         catch { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId}`);reply={...fixed,source:'FALLBACK'}; }
       }

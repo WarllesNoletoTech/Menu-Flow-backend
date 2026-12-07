@@ -11,6 +11,7 @@ export class WhatsappConnection {
   @Prop({ enum: ['manual', 'embedded'] }) connectionSource?: string;
   @Prop({ select: false }) encryptedToken?: string;
   @Prop({ default: false }) enabled!: boolean;
+  @Prop() messageStyleVersion?: number;
   @Prop({ default: '' }) greeting!: string;
   @Prop({ default: '' }) deliveryText!: string;
   @Prop({ default: '' }) handoffText!: string;

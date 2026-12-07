@@ -25,6 +25,9 @@ export class RestaurantDevelopmentSettings {
 
   @Prop({ type: Object, default: undefined })
   aiPersonalization?: Record<string, unknown>;
+
+  @Prop({ type: Object, default: undefined })
+  aiBudget?: Record<string, unknown>;
 }
 
 export const RestaurantDevelopmentSettingsSchema = SchemaFactory.createForClass(RestaurantDevelopmentSettings);

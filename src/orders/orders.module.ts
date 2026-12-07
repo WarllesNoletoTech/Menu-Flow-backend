@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Category, CategorySchema, Coupon, CouponSchema, Customer, CustomerSchema, DeliveryZone, DeliveryZoneSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema } from '../common/schemas';
 import { AdminOrdersController, CustomerOrdersController, EmployeeOrdersController, OrdersController, PublicOrderController } from './orders.controller';
+import { MerchantCrmController } from './merchant-crm.controller';
 import { OrdersGateway } from './orders.gateway';
 import { OrdersService } from './orders.service';
 import { AuthModule } from '../auth/auth.module';
@@ -22,7 +23,7 @@ import { DevelopmentFeeModule } from '../development-fee/development-fee.module'
     { name: Coupon.name, schema: CouponSchema },
     { name: Payment.name, schema: PaymentSchema },
   ])],
-  controllers: [OrdersController, AdminOrdersController, CustomerOrdersController, PublicOrderController, EmployeeOrdersController],
+  controllers: [MerchantCrmController, OrdersController, AdminOrdersController, CustomerOrdersController, PublicOrderController, EmployeeOrdersController],
   providers: [OrdersService],
   exports: [OrdersService],
 })

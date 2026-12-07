@@ -10,7 +10,7 @@ class CheckoutPricingDto {
   @IsIn(['DELIVERY', 'PICKUP']) fulfillment!: 'DELIVERY' | 'PICKUP';
   @IsOptional() @IsMongoId() deliveryZoneId?: string;
   @IsOptional() @IsObject() address?: Record<string, string>;
-  @IsOptional() @IsString() couponCode?: string;
+  @IsOptional() @IsString() @MaxLength(32) couponCode?: string;
   @IsArray() @ArrayMinSize(1) @ValidateNested({ each: true }) @Type(() => CheckoutItemDto)
   items!: CheckoutItemDto[];
 }

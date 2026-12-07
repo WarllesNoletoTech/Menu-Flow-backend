@@ -1,3 +1,4 @@
+import { MerchantToolsModule } from './merchant-tools/merchant-tools.module';
 import { SupportModule } from './support/support.module';
 import { WhatsappModule } from './whatsapp/whatsapp.module';
 import { Module } from '@nestjs/common';
@@ -38,7 +39,7 @@ function validateEnvironment(environment: Record<string, unknown>) {
 }
 
 @Module({
-  imports: [WhatsappModule, ConfigModule.forRoot({ isGlobal: true, cache: true, validate: validateEnvironment }), ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]), MongooseModule.forRootAsync({ inject: [ConfigService], useFactory: (config: ConfigService) => ({ uri: config.getOrThrow<string>('MONGODB_URI'), serverSelectionTimeoutMS: 10000, retryAttempts: 5, retryDelay: 1000 }) }), AuthModule, EstablishmentTypesModule, HomeBannersModule, RestaurantsModule, CatalogModule, NotificationsModule, OrdersModule, PrinterModule, CashRegisterModule, TablesModule, UsersModule, CustomersModule, LocationsModule, BillingModule, DevelopmentFeeModule, AdminAnalyticsModule, SupportModule],
+  imports: [WhatsappModule, ConfigModule.forRoot({ isGlobal: true, cache: true, validate: validateEnvironment }), ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]), MongooseModule.forRootAsync({ inject: [ConfigService], useFactory: (config: ConfigService) => ({ uri: config.getOrThrow<string>('MONGODB_URI'), serverSelectionTimeoutMS: 10000, retryAttempts: 5, retryDelay: 1000 }) }), AuthModule, EstablishmentTypesModule, HomeBannersModule, RestaurantsModule, CatalogModule, NotificationsModule, OrdersModule, PrinterModule, CashRegisterModule, TablesModule, UsersModule, CustomersModule, LocationsModule, BillingModule, DevelopmentFeeModule, AdminAnalyticsModule, SupportModule, MerchantToolsModule],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

@@ -1069,19 +1069,22 @@ export class OrdersService {
     return coupon;
   }
   private async consumeCoupon(id: Types.ObjectId, orderId: Types.ObjectId) {
+    const now = new Date();
     const used = await this.coupons.updateOne(
       {
         _id: id,
-        $or: [
-          { usageLimit: { $exists: false } },
-          { $expr: { $lt: ["$usageCount", "$usageLimit"] } },
+        active: true,
+        $and: [
+          { $or: [{ startsAt: { $exists: false } }, { startsAt: { $lte: now } }] },
+          { $or: [{ endsAt: { $exists: false } }, { endsAt: { $gte: now } }] },
+          { $or: [{ usageLimit: { $exists: false } }, { $expr: { $lt: ["$usageCount", "$usageLimit"] } }] },
         ],
       },
       { $inc: { usageCount: 1 } },
     );
     if (used.modifiedCount !== 1) {
       await this.orders.deleteOne({ _id: orderId });
-      throw new BadRequestException("O limite do cupom foi atingido.");
+      throw new BadRequestException("O cupom não está mais disponível ou atingiu o limite de usos.");
     }
   }
 }

@@ -68,6 +68,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   async aiPreview(id:string,text:string,input:unknown,simulation?:Record<string,unknown>){const rid=this.oid(id);const store=await this.restaurants.findById(rid).lean();if(!store)throw new NotFoundException('Loja não encontrada.');return this.ai.preview(rid,text,input,store,this.menuUrl(store.slug),simulation);}
   async salesStats(id:string){return this.ai.salesStats(this.oid(id));}
+  async aiBudget(id:string){const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');return this.ai.budget(rid);}
+  async aiBudgetUpdate(id:string,input:unknown){const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');return this.ai.setBudget(rid,input);}
+  async recoveryCandidates(id:string){const rid=this.oid(id);if(!(await this.ai.config(rid)).sales)return [];return this.ai.recoveryCandidates(rid);}
   async aiProducts(id:string){return this.ai.preferencesProducts(this.oid(id));}
   async aiPreferences(id:string){const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');return this.ai.config(rid);}
   async aiPreferencesUpdate(id:string,input:unknown){const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');return this.ai.setPreferences(rid,input);}

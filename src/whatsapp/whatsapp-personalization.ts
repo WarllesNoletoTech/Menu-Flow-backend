@@ -22,11 +22,16 @@ export const acceptOffer=(s:string)=>/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim
 export const historyAllowed=(type:unknown)=>type==='RESTAURANT'||type==='CLOTHING';
 const prohibitedSuggestion=(s:string)=>/\b(?:cerveja|chopp|vinho|vodka|whisky|whiskey|cachaca|alcool|alcoolica|alcoolico|gin|licor|medicamento|cigarro|tabaco|energetico|heineken|budweiser|brahma|skol|corona|amstel|stella|spaten|itaipava)\b/.test(norm(s));
 const nonAlcoholic=(s:string)=>/\b(?:refrigerantes?|sucos?|aguas?|coca cola|coca-cola|guarana|fanta|sprite|pepsi|limonada|cha gelado|vitamina)\b/.test(norm(s));
-export function chooseSuggestion(products:AiProduct[],cartIds:string[],p:AiPreferences,type:unknown,favorites:string[]=[]):AiProduct|undefined{
+export function chooseSuggestion(products:AiProduct[],cartIds:string[],p:AiPreferences,type:unknown,favorites:string[]=[],cartProducts:AiProduct[]=[]):AiProduct|undefined{
  if(type!=='RESTAURANT'&&type!=='CLOTHING')return;
  const safe=products.filter(x=>!cartIds.includes(x.id)&&!p.excludedIds.includes(x.id)&&x.groups.length===0&&x.priceCents>0&&!prohibitedSuggestion(x.name+' '+(x.category||'')+' '+x.description));
  const ranked=safe.filter(x=>{const s=norm(x.category||'');return type==='CLOTHING'?p.priorityIds.includes(x.id)&&/\b(?:acessorios?|cintos?|meias?|bolsas?)\b/.test(s):(p.drinks&&/\b(?:bebidas?|refrigerantes?|sucos?|aguas?)\b/.test(s)&&nonAlcoholic(x.name+' '+s))||(p.desserts&&/\b(?:sobremesas?|doces?|sorvetes?)\b/.test(s))||(p.sides&&/\b(?:acompanhamentos?|porcoes?|batatas?)\b/.test(s));});
- return ranked.sort((a,b)=>Number(p.priorityIds.includes(b.id))-Number(p.priorityIds.includes(a.id))||((favorites.includes(a.id)?favorites.indexOf(a.id):Number.MAX_SAFE_INTEGER)-(favorites.includes(b.id)?favorites.indexOf(b.id):Number.MAX_SAFE_INTEGER))||a.priceCents-b.priceCents||a.id.localeCompare(b.id))[0];
+ // Prefer genuinely complementary categories, never a second drink/dessert/side
+ // merely because it is a different product. No guessing from customer identity.
+ const family=(x:AiProduct)=>{const c=norm(x.category||'');return /\b(?:bebidas?|refrigerantes?|sucos?|aguas?)\b/.test(c)?'drink':/\b(?:sobremesas?|doces?|sorvetes?)\b/.test(c)?'dessert':/\b(?:acompanhamentos?|porcoes?|batatas?)\b/.test(c)?'side':'';};
+ const present=new Set(cartProducts.filter(x=>cartIds.includes(x.id)).map(family).filter(Boolean));
+ const complementary=type==='RESTAURANT'?ranked.filter(x=>!present.has(family(x))):ranked;
+ return complementary.sort((a,b)=>Number(p.priorityIds.includes(b.id))-Number(p.priorityIds.includes(a.id))||((favorites.includes(a.id)?favorites.indexOf(a.id):Number.MAX_SAFE_INTEGER)-(favorites.includes(b.id)?favorites.indexOf(b.id):Number.MAX_SAFE_INTEGER))||a.priceCents-b.priceCents||a.id.localeCompare(b.id))[0];
 }
 // Conservative hybrid FAQ: exact match first, then explicit semantic families.
 // Unknown or ambiguous topics never inherit an unrelated answer.

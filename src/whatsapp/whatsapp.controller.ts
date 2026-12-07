@@ -32,6 +32,9 @@ export class WhatsappController {
   @Post('ai-preview') @HttpCode(200) @Throttle({default:{limit:20,ttl:60000}}) aiPreview(@Req() r:ActorRequest,@Body() dto:AiPreviewDto){return this.service.aiPreview(r.user.restaurantId,dto.text,dto.config,dto.simulation);}
   @Get('ai-sales-stats') @Header('Cache-Control','no-store, private') salesStats(@Req() r:ActorRequest){return this.service.salesStats(r.user.restaurantId);}
   @Get('admin/stores/:id/ai-sales-stats') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','no-store, private') adminSalesStats(@Param('id') id:string){return this.service.salesStats(id);}
+  @Get('admin/stores/:id/ai-budget') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','no-store, private') aiBudget(@Param('id') id:string){return this.service.aiBudget(id);}
+  @Patch('admin/stores/:id/ai-budget') @Roles(Role.SUPER_ADMIN) aiBudgetUpdate(@Param('id') id:string,@Body() dto:AiConfigDto){return this.service.aiBudgetUpdate(id,dto.config);}
+  @Get('ai-recovery') @Header('Cache-Control','no-store, private') recovery(@Req() r:ActorRequest){return this.service.recoveryCandidates(r.user.restaurantId);}
   @Get('ai-products') aiProducts(@Req() r:ActorRequest){return this.service.aiProducts(r.user.restaurantId);}
   @Get('ai-preferences') @Header('Cache-Control','no-store, private') aiPreferences(@Req() r:ActorRequest){return this.service.aiPreferences(r.user.restaurantId);}
   @Patch('ai-preferences') aiPreferencesUpdate(@Req() r:ActorRequest,@Body() dto:AiConfigDto){return this.service.aiPreferencesUpdate(r.user.restaurantId,dto.config);}

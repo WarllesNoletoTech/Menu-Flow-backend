@@ -46,9 +46,9 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
   const ca=await conversations.findOne({restaurantId:a._id});
   await t.test('history, replies and handoff are isolated from other stores',async()=>{assert.equal((await call(`/whatsapp/conversations/${ca.id}`,other)).status,404);assert.equal((await call(`/whatsapp/conversations/${ca.id}`,other,'PATCH',{human:true})).status,404);assert.equal((await call(`/whatsapp/conversations/${ca.id}/messages`,other,'POST',{text:'attack',requestId:crypto.randomUUID()})).status,404)});
   await t.test('human handoff stops bot; human sends are idempotent; MENU resumes',async()=>{
-   await webhook(incoming('111111','h1','4'));await drain();assert.equal((await conversations.findById(ca._id)).human,true);const before=sent.length;
+   await webhook(incoming('111111','h1','4'));await drain();assert.equal((await conversations.findById(ca._id)).human,true); const waiting=await call('/whatsapp/handoffs/pending',owner); assert.equal(waiting.status,200); assert.ok(waiting.body.some(row=>row._id===ca.id)); assert.equal((await call('/whatsapp/handoffs/pending',other)).body.length,0); const before=sent.length;
    await webhook(incoming('111111','h2','Quero falar'));await drain();assert.equal(sent.length,before);
-   const input={text:'Olá, sou da loja.',requestId:crypto.randomUUID()};await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',input);await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',input);await drain();assert.equal(sent.length,before+1);
+   const input={text:'Olá, sou da loja.',requestId:crypto.randomUUID()};await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',input);await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',input);await drain();assert.equal(sent.length,before+1); assert.equal((await call('/whatsapp/handoffs/pending',owner)).body.length,0);
    await webhook(incoming('111111','h3','MENU'));await drain();assert.equal(sent.length,before+2);assert.equal((await conversations.findById(ca._id)).human,false);
   });
   await t.test('SAIR gets one confirmation then suppresses replies until MENU',async()=>{

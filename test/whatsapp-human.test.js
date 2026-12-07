@@ -1,0 +1,8 @@
+const test=require('node:test');const assert=require('node:assert/strict');
+const {botReply,wantsHuman}=require('../dist/whatsapp/whatsapp.logic');
+const data={name:'Loja A',menuUrl:'https://menu.example/loja-a',customerName:'João Silva',openingHours:[],open:true,deliveryEnabled:true,pickupEnabled:true};
+test('default greeting is short, personalized and links to the correct menu only once',()=>{const r=botReply('Oi',data);assert.match(r.text,/João/);assert.match(r.text,/Loja A/);assert.equal(r.text.split(data.menuUrl).length-1,1);assert.ok(r.text.length<340);});
+test('custom greeting is preserved without a duplicated menu link',()=>{const r=botReply('Olá',{...data,greeting:'Oi, veja '+data.menuUrl});assert.equal(r.text.split(data.menuUrl).length-1,1);});
+test('unrecognized question does not repeat greeting or menu link',()=>{const r=botReply('O que vocês vendem?',data);assert.doesNotMatch(r.text,/João|https:\/\//);});
+test('natural requests for a human are recognized without matching unrelated sentences',()=>{for(const text of ['4','Quero falar com um atendente!','Me chama um atendente','Quero atendimento humano','Gostaria de conversar com uma pessoa']){assert.equal(wantsHuman(text),true);assert.equal(botReply(text,data).human,true);}assert.equal(wantsHuman('Quero uma pizza'),false);assert.equal(botReply('SAIR',data).optedOut,true);});
+test('delivery and pickup replies respect actual settings',()=>{const r=botReply('3',{...data,deliveryEnabled:false,pickupEnabled:false});assert.match(r.text,/Entrega não está habilitada/);assert.match(r.text,/Retirada indisponível/);assert.doesNotMatch(r.text,/https:\/\//);});

@@ -56,6 +56,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if (input.enabled) { this.ensureReady(); if (!c.verifiedAt || !c.phoneNumberId) throw new BadRequestException('Conecte um número primeiro.'); }
     await this.connections.updateOne({ restaurantId: rid }, { $set: input }); return this.getSettings(id);
   }
+  async aiDiagnose() { return this.ai.diagnose(); }
   async aiStats() { return { model: process.env.WHATSAPP_AI_MODEL || null, ready: this.ai.ready(), orderPilot: this.ai.orderPilot(), rows: await this.ai.stats() }; }
   async adminStores() {
     const [stores, connections] = await Promise.all([this.restaurants.find().select('name slug blocked').sort({ name: 1 }).lean(), this.connections.find().lean()]);
@@ -96,6 +97,12 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     return { disconnected: true };
   }
   async inbox(id: string) { return this.conversations.find({ restaurantId: this.oid(id) }).sort({ updatedAt: -1 }).limit(100).lean(); }
+  async pendingHandoffs(id: string) {
+    const rid = this.oid(id);
+    const connection = await this.connections.findOne({restaurantId:rid}).select('phoneNumberId verifiedAt').lean();
+    if (!connection?.phoneNumberId || !connection.verifiedAt) return [];
+    return this.conversations.find({restaurantId:rid,phoneNumberId:connection.phoneNumberId,human:true,optedOut:false,handoffRequestedAt:{$exists:true},lastIncomingAt:{$gte:new Date(Date.now()-86400000)}}).select('_id handoffRequestedAt').sort({handoffRequestedAt:-1}).limit(100).lean();
+  }
   async conversation(id: string, cid: string) {
     const c = await this.conversations.findOne({ _id: this.oid(cid), restaurantId: this.oid(id) }).lean();
     if (!c) throw new NotFoundException('Conversa não encontrada.'); return c;
@@ -107,7 +114,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   async mode(id: string, cid: string, human: boolean) {
     const c = await this.conversation(id, cid);
-    await this.conversations.updateOne({ _id: c._id, restaurantId: c.restaurantId }, { $set: { human } });
+    await this.conversations.updateOne({ _id: c._id, restaurantId: c.restaurantId }, { $set: { human }, $unset: { handoffRequestedAt: 1 } });
     return { human };
   }
   async reply(id: string, cid: string, text: string, requestId: string) {
@@ -117,8 +124,8 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const connection = await this.connections.findOne({ restaurantId: c.restaurantId, phoneNumberId: c.phoneNumberId }).lean();
     if (!connection?.verifiedAt) throw new BadRequestException('Esta conversa não pertence ao número atualmente conectado.');
     if (!text.trim()) throw new BadRequestException('Digite uma mensagem.');
-    await this.conversations.updateOne({ _id: c._id }, { $set: { human: true } });
-    await this.messages.updateOne({ key: `manual:${id}:${requestId}` }, { $setOnInsert: { restaurantId: c.restaurantId, conversationId: c._id, key: `manual:${id}:${requestId}`, direction: 'OUT', text: text.trim(), status: 'pending' } }, { upsert: true });
+    await this.conversations.updateOne({ _id: c._id }, { $set: { human: true }, $unset: { handoffRequestedAt: 1 } });
+    await this.messages.updateOne({ key: `manual:${id}:${requestId}` }, { $setOnInsert: { restaurantId: c.restaurantId, conversationId: c._id, key: `manual:${id}:${requestId}`, direction: 'OUT', text: text.trim(), status: 'pending', source: 'MANUAL' } }, { upsert: true });
     return { queued: true };
   }
   async receive(payload: any) {
@@ -172,11 +179,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if (!c) continue;
       const key = `echo:${connection.phoneNumberId}:${echo.id}`;
       try {
-        const saved = await this.messages.updateOne({ key }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'OUT', text: text.slice(0,4000), status: 'sent', metaId: echo.id, sentAt: at } }, { upsert: true });
+        const saved = await this.messages.updateOne({ key }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'OUT', text: text.slice(0,4000), status: 'sent', source: 'MANUAL', metaId: echo.id, sentAt: at } }, { upsert: true });
         if (!saved.upsertedCount) continue;
       } catch (error: any) { if (error.code === 11000) continue; throw error; }
       // An app-originated reply is human, never an inbound command to the bot.
-      await this.conversations.updateOne({ _id: c._id }, { $set: { human: true, lastText: text.slice(0,300) } });
+      await this.conversations.updateOne({ _id: c._id }, { $set: { human: true, lastText: text.slice(0,300) }, $unset: { handoffRequestedAt: 1 } });
     }
   }
   async tick() {
@@ -233,22 +240,27 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const resume = ['menu','inicio'].includes(command);
     const stop = ['sair','parar','stop'].includes(command);
     const eligible = connection.enabled && (resume || stop || (!c.human && !c.optedOut));
-    if (resume) await this.conversations.updateOne({ _id: c._id }, { $set: { human: false, optedOut: false } });
+    if (resume && connection.enabled) await this.conversations.updateOne({ _id: c._id }, { $set: { human: false, optedOut: false }, $unset: { handoffRequestedAt: 1 } });
     if (eligible) {
       const setting = await this.settings.findOne({ restaurantId: connection.restaurantId }).lean();
       const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), greeting: connection.greeting, deliveryText: connection.deliveryText, handoffText: connection.handoffText, address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
       const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
       const fixed = botReply(effectiveText, botData);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
-      const reply = track ? { text: await this.ai.track(c), human: false, optedOut: false } : (resume || stop || fixed.human || message.text.startsWith('[Mensagem não textual')) ? fixed : (await this.ai.respond(c,message,store,botData).catch(()=>null)) || fixed;
+      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'} = {...fixed,source:'RULE'};
+      if (track) reply = {text:await this.ai.track(c),source:'RULE'};
+      else if (!(stop || fixed.human || message.text.startsWith('[Mensagem não textual'))) {
+        try { const aiReply=await this.ai.respond(c,message,store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'}; }
+        catch { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId}`);reply={...fixed,source:'FALLBACK'}; }
+      }
       // Recheck after AI calls: a human takeover must suppress bot replies.
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();
       if (!live || (live.optedOut && !stop) || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
       // Deterministic key prevents duplicate replies after a worker restart.
-      await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
-      if (reply.human || message.text.startsWith('[Mensagem não textual')) await this.conversations.updateOne({ _id: c._id }, { $set: { human: true } });
+      await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
+      if (reply.human || message.text.startsWith('[Mensagem não textual')) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
     }
-    if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true } });
+    if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1 } });
     await this.messages.updateOne({ _id: message._id }, { $set: { status: 'received' } });
   }
 }

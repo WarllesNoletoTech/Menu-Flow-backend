@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { IsBoolean, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
@@ -30,9 +30,11 @@ export class WhatsappController {
   @Get('settings') @Header('Cache-Control', 'no-store, private') settings(@Req() r: ActorRequest) { return this.service.getSettings(r.user.restaurantId); }
   @Patch('settings') update(@Req() r: ActorRequest, @Body() dto: SettingsDto) { return this.service.updateSettings(r.user.restaurantId, dto); }
   @Get('conversations') @Header('Cache-Control', 'no-store, private') inbox(@Req() r: ActorRequest) { return this.service.inbox(r.user.restaurantId); }
+  @Get('handoffs/pending') @Header('Cache-Control', 'no-store, private') pendingHandoffs(@Req() r: ActorRequest) { return this.service.pendingHandoffs(r.user.restaurantId); }
   @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string) { return this.service.history(r.user.restaurantId, id); }
   @Patch('conversations/:id') mode(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ModeDto) { return this.service.mode(r.user.restaurantId, id, dto.human); }
   @Post('conversations/:id/messages') reply(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ReplyDto) { return this.service.reply(r.user.restaurantId, id, dto.text, dto.requestId); }
+  @Post('admin/ai-diagnose') @HttpCode(200) @Roles(Role.SUPER_ADMIN) @Throttle({ default: { limit: 3, ttl: 60_000 } }) @Header('Cache-Control', 'no-store, private') aiDiagnose() { return this.service.aiDiagnose(); }
   @Get('admin/ai-usage') @Roles(Role.SUPER_ADMIN) aiUsage() { return this.service.aiStats(); }
   @Get('admin/stores') @Header('Cache-Control', 'no-store, private') @Roles(Role.SUPER_ADMIN) stores() { return this.service.adminStores(); }
   @Post('admin/stores/:id/connection') @Roles(Role.SUPER_ADMIN) connect(@Param('id') id: string, @Body() dto: ConnectionDto) { return this.service.connect(id, dto); }

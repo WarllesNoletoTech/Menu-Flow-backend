@@ -28,6 +28,7 @@ export class WhatsappConversation {
   @Prop({ required: true }) customerPhone!: string;
   @Prop({ default: '' }) customerName!: string;
   @Prop({ default: false }) human!: boolean;
+  @Prop() handoffRequestedAt?: Date;
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;
   @Prop({ default: '' }) lastText!: string;
@@ -36,6 +37,7 @@ export class WhatsappConversation {
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
 WhatsappConversationSchema.index({ restaurantId: 1, phoneNumberId: 1, customerPhone: 1 }, { unique: true });
 WhatsappConversationSchema.index({ restaurantId: 1, updatedAt: -1 });
+WhatsappConversationSchema.index({ restaurantId: 1, human: 1, optedOut: 1, handoffRequestedAt: -1 });
 
 @Schema({ timestamps: true })
 export class WhatsappMessage {
@@ -47,6 +49,7 @@ export class WhatsappMessage {
   @Prop() metaId?: string;
   @Prop({ default: 'pending' }) status!: string;
   @Prop({ default: '' }) controlReply!: string;
+  @Prop({ enum: ['AI','RULE','FALLBACK','MANUAL'] }) source?: string;
   @Prop() error?: string;
   @Prop() sentAt?: Date;
 }

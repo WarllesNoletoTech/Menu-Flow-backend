@@ -2,7 +2,7 @@ import type { CheckoutItem } from '../orders/orders.service';
 export const aiMoney=(c:number)=> (c/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
 export const aiOid=(s:unknown):s is string=>typeof s==='string'&&/^[a-f0-9]{24}$/i.test(s);
 export function aiLimit(value:unknown,fallback:number,max:number){const n=Number(value);return Number.isSafeInteger(n)&&n>0&&n<=max?n:fallback;}
-export function aiWords(text:string){return [...new Set(text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').split(/[^a-z0-9]+/).filter(w=>w.length>=3&&!['quero','gostaria','uma','para','com','tem','qual','quanto','por','favor','pedido','adicionar','remover','trocar','mais','meu','fazer','voces','voce','sem'].includes(w)))].slice(0,10);}
+export function aiWords(text:string){return [...new Set(text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').split(/[^a-z0-9]+/).filter(w=>w.length>=3&&!['quero','gostaria','uma','para','com','tem','qual','quanto','por','favor','pedido','adicionar','remover','trocar','mais','meu','fazer','voces','voce','sem','quais','produtos','produto','opcoes','opcao','cardapio','precos','preco','disponiveis','disponivel','algum','alguma','lista','listar','mostrar','mostra','vendem','vende','hoje','sao','todos','todas','comprar','conhecer','pode','poderia','mandar','enviar','saber','aqui','loja','seus','suas','estao','que','como','sobre','bom','boa','noite','tarde','dia','ola','quaisquer'].includes(w)))].slice(0,10);}
 export function escapeAIRegex(s:string){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 export type AiProduct={id:string;name:string;description:string;priceCents:number;groups:{id:string;name:string;min:number;max:number;mode:string;addons:{id:string;name:string;priceCents:number}[]}[]};
 export function parseAiItems(value:unknown,products:AiProduct[]):CheckoutItem[]|null{
@@ -17,3 +17,34 @@ export function parseAiItems(value:unknown,products:AiProduct[]):CheckoutItem[]|
 }
 export function redactAI(text:string){return text.slice(0,600).replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,'[dado omitido]').replace(/\b(?:\d[ .()-]?){8,}\b/g,'[número omitido]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[e-mail omitido]');}
 export function estimatedAiCost(input:number,output:number,rateIn:number,rateOut:number,fx:number){return [input,output,rateIn,rateOut,fx].every(n=>Number.isFinite(n)&&n>=0)&&fx>0&&(rateIn>0||rateOut>0)?(input*rateIn+output*rateOut)/1e6*fx:null;}
+
+// Only generic catalog requests browse; a named product remains a targeted search.
+export function isCatalogBrowse(text:string){const normalized=text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');return /\b(produtos?|opcoes|cardapio|precos|vendem|vende|disponiveis)\b/.test(normalized)&&aiWords(text).length===0;}
+export function catalogPattern(words:string[]):RegExp|undefined {
+ const accents:Record<string,string>={a:'[aáàâãä]',e:'[eéèêë]',i:'[iíìîï]',o:'[oóòôõö]',u:'[uúùûü]',c:'[cç]'};
+ const stems=words.map(w=>w.endsWith('ueres')?w.slice(0,-2):w.length>4&&w.endsWith('s')?w.slice(0,-1):w);
+ return stems.length?new RegExp(stems.map(w=>Array.from(w,ch=>accents[ch]||escapeAIRegex(ch)).join('')).join('|'),'i'):undefined;
+}
+
+// Deterministic checkout replies: do not ask the model to guess personal/payment data.
+export function checkoutCommand(text:string){
+ const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/[!?.,]+$/g,'');
+ if(/^(?:(?:quero|prefiro|pode ser|vai ser) (?:a |uma )?)?(?:entrega|delivery|entregar|para entrega|pra entrega|entregar em casa|entrega em casa)$/.test(v))return 'entrega';
+ if(/^(?:(?:quero|prefiro|vou|pode ser) (?:a |uma )?)?(?:retirada|retirar|buscar|retirar na loja|buscar na loja|retirada no local)$/.test(v))return 'retirada';
+ const pay=v.replace(/^(?:vou pagar|quero pagar|pagar|pagamento|pode ser|vai ser)\s+(?:(?:no|na|com|em|por)\s+)?/,'').replace(/^(?:no|na|em|com)\s+/,'');
+ const methods:Record<string,string>={pix:'PIX',dinheiro:'CASH',cash:'CASH',credito:'CREDIT_CARD','cartao de credito':'CREDIT_CARD',credit_card:'CREDIT_CARD',debito:'DEBIT_CARD','cartao de debito':'DEBIT_CARD',debit_card:'DEBIT_CARD'};
+ if(Object.hasOwn(methods,pay))return 'pagamento '+methods[pay];
+ if(/^(?:sem troco|nao preciso de troco|nao precisa de troco|nao precisa|nao quero troco)$/.test(v))return 'sem troco';
+ const change=v.match(/^(?:troco(?: para| pra| de)?|preciso de troco para)\s*(?:r\$\s*)?(\d{1,6}(?:[,.]\d{1,2})?)$/);
+ if(change)return 'troco '+change[1];
+ return v;
+}
+export function parseCheckoutAddress(text:string,city:string,state:string):Record<string,string>|null{
+ const raw=text.trim().replace(/^endere[çc]o\s*:?\s*/i,'');
+ const parts=raw.split('|').map(p=>p.trim());
+ if(parts.length<4||parts.length>5||!/^\d{5}-?\d{3}$/.test(parts[0])||parts.slice(1,4).some(p=>!p||p.length>100)||!city.trim()||!state.trim()||(parts[4]||'').length>160)return null;
+ return {zipCode:parts[0],street:parts[1],number:parts[2],neighborhood:parts[3],complement:parts[4]||'',city,state};
+}
+export function addonChoices(product:AiProduct){
+ return product.groups.map(group=>`${group.name}${group.min ? ` (escolha ${group.min===group.max?group.min:`${group.min} a ${group.max}`})` : ' (opcional)'}${group.mode==='MAX'?' — cobra somente a opção mais cara':''}: ${group.addons.map(addon=>`${addon.name}${addon.priceCents ? ` (+${aiMoney(addon.priceCents)})`:''}`).join(', ')}`).join('\n');
+}

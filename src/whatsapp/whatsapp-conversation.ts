@@ -4,14 +4,16 @@ import { nextAddressField } from './whatsapp-ai.logic';
 
 export const conversationalIntents = ['GREETING','THANKS','WAIT','CLARIFY','PAYMENT_INFO'] as const;
 export type ConversationalIntent = typeof conversationalIntents[number];
-export type Context = { stage?:string; items?:readonly unknown[]; addressPartial?:Record<string,string>; pendingLine?:unknown };
+export type Context = { stage?:string; items?:readonly unknown[]; addressPartial?:Record<string,string>; pendingLine?:unknown; reviewingCart?:boolean; cartEditProposal?:unknown };
 
 // Do not send address values, customer data, location or payment details to the model.
 export function currentConversationContext(d:Context){
- return {stage:d.stage||'conversation',hasCart:!!d.items?.length,choosingAddon:!!d.pendingLine,
+ return {stage:d.stage||'conversation',hasCart:!!d.items?.length,choosingAddon:!!d.pendingLine,reviewingCart:!!d.reviewingCart,awaitingCartEdit:!!d.cartEditProposal,
   missingAddressField:d.stage==='address'?nextAddressField(d.addressPartial)||'street':undefined};
 }
 export function resumeQuestion(d:Context):string {
+ if(d.cartEditProposal)return 'Confirma a alteração proposta?';
+ if(d.reviewingCart)return 'O que deseja corrigir no pedido?';
  switch(d.stage){
   case 'address':return addressQuestions[nextAddressField(d.addressPartial)||'street'];
   case 'location':return locationQuestion;

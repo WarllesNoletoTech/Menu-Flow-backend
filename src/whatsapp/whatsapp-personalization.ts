@@ -16,6 +16,14 @@ export function preferences(v:unknown):AiPreferences{
 }
 export function effectiveConfig(s:unknown){const r=record(s)?s:{};const allowed=flags(r.aiFeatures),saved=preferences(r.aiPersonalization);const p=allowed.personalization?saved:{...DEFAULT_PREFERENCES,memory:saved.memory,sales:saved.sales,repeat:saved.repeat,retentionDays:saved.retentionDays};return {enabled:r.aiEnabled===true,allowed,saved,p,memory:r.aiEnabled===true&&allowed.memory&&p.memory,sales:r.aiEnabled===true&&allowed.sales&&p.sales,personalization:r.aiEnabled===true&&allowed.personalization};}
 export const privacyCommand=(s:string)=>/^(?:pode lembrar meus pedidos|aceito a memoria|ativar memoria)$/.test(norm(s))?'ALLOW':/^(?:esqueca meus dados|esquecer meus dados|nao lembre meus pedidos|desativar memoria|apagar memoria|esquecer minhas preferencias)$/.test(norm(s))?'FORGET':null;
+// Automatic order history within enabled stores; an explicit objection always wins.
+export function canRememberHistory(c:{memoryAllowedAt?:unknown;memoryForgotAt?:unknown}|null|undefined):boolean {
+ if(!c)return false;
+ if(!c.memoryForgotAt)return true;
+ const forgotten=(c.memoryForgotAt instanceof Date?c.memoryForgotAt:new Date(String(c.memoryForgotAt))).getTime();
+ const allowed=c.memoryAllowedAt?(c.memoryAllowedAt instanceof Date?c.memoryAllowedAt:new Date(String(c.memoryAllowedAt))).getTime():NaN;
+ return Number.isFinite(forgotten)&&Number.isFinite(allowed)&&allowed>forgotten;
+}
 export const repeatRequest=(s:string)=>/^(?:(?:repete|repetir|quero repetir|manda|mandar) (?:o )?(?:ultimo|mesmo)(?: pedido)?|(?:quero |manda )?igual (?:ao anterior|da outra vez))$/.test(norm(s));
 export const decline=(s:string)=>/^(?:nao|agora nao|nao obrigado|nao obrigada|nao quero|nao precisa|so isso|so o pedido|somente isso|sem|dispenso|nada mais|2)$/.test(norm(s));
 export const acceptOffer=(s:string)=>/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim por favor|pode|pode sim|isso|isso mesmo|quero|quero sim|pode acrescentar|pode adicionar|pode incluir|pode colocar|sim pode incluir|sim pode colocar|sim coloca|coloca sim|inclui sim|bota sim|manda junto|pode mandar junto)$/.test(norm(s).replace(/[,;]+/g,'').replace(/\s+/g,' '));
@@ -48,4 +56,4 @@ export function toneReply(text:string,p:AiPreferences){
  if(formal)result=result.replace(/^Prontinho!/,'Pedido registrado!').replace(/^Combinado!/,'Certo.').replace(/^Me conta o que/,'Por favor, informe o que');
  return result;
 }
-export function greetingPrefix(p:AiPreferences,name:string){const who=p.name?`Sou ${p.name}, assistente virtual com IA de ${name}.`:`Sou a assistente virtual com IA de ${name}.`;const tone=/\b(?:tom formal|mais formal|linguagem formal)\b/.test(norm(p.instructions))?'formal':p.tone;const start=p.greeting||({friendly:'Oi! Que bom ter você por aqui!',formal:'Olá! Seja bem-vindo(a).',direct:'Olá!',relaxed:'Oi! Tudo bem?',commercial:'Olá! Vamos encontrar algo para você?'})[tone];return toneReply(`${start} ${who}`,p);}
+export function greetingPrefix(p:AiPreferences,name:string){const who=p.name?`Sou ${p.name}, assistente virtual com IA de ${name}.`:`Sou a assistente virtual com IA de ${name}.`;const tone=/\b(?:tom formal|mais formal|linguagem formal)\b/.test(norm(p.instructions))?'formal':p.tone;const custom=p.greeting.replace(/Se quiser facilitar os próximos pedidos,? diga [“"']?pode lembrar meus pedidos[”"']?\.?/gi,'').trim();const start=custom||({friendly:'Oi! Que bom ter você por aqui!',formal:'Olá! Seja bem-vindo(a).',direct:'Olá!',relaxed:'Oi! Tudo bem?',commercial:'Olá! Vamos encontrar algo para você?'})[tone];return toneReply(`${start} ${who}`,p);}

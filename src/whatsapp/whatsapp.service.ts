@@ -1,3 +1,6 @@
+import { affirmative } from './whatsapp-ai.logic';
+import { finalizeRequest, shortYes } from './whatsapp-cart-edit';
+import { burstWindow, burstStage, burstText, selectBurst, joinBurst, arrivedBeforePrompt, MAX_BURST_MESSAGES } from './whatsapp-turn-context';
 import { coordinatesMap } from '../common/delivery-map';
 import { closeReason, isIdle, SESSION_IDLE_MS } from './whatsapp-session';
 import { safeVoiceError } from './whatsapp-audio';
@@ -184,7 +187,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }); }
         catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
         if (!c) throw new ServiceUnavailableException();
-        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(mediaId?{mediaId,mediaKind:'audio'}:{}) }); }
+        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(message.type==='text'?{incomingKind:'text'}:{}), ...(mediaId?{mediaId,mediaKind:'audio'}:{}) }); }
         catch (error: any) { if (error.code !== 11000) throw error; await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at } }); continue; }
         const name = (Array.isArray(value.contacts) ? value.contacts : []).find((item: any) => item?.wa_id === message.from)?.profile?.name;
         await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at }, $set: { lastText: text.slice(0,300), ...(typeof name === 'string' ? { customerName: name.slice(0,100) } : {}) } });
@@ -226,7 +229,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const orders=await this.ai.linkedOrders(c);
       const hasDraft=!!(draft?.items?.length||draft?.pendingRequest||draft?.stage);
       const reason=closeReason({lastIncomingAt:c.lastIncomingAt,activeOrders:orders,hasDraft,pendingConfirmation:false},now);
-      if(reason){const closed=await this.conversations.updateOne(filter,{$set:{sessionClosedAt:new Date(now),sessionClosedReason:reason,sessionCheckedAt:new Date(now),human:false},$unset:{aiDraft:1,handoffRequestedAt:1,activeOrderKeys:1}});
+      if(reason){const closed=await this.conversations.updateOne(filter,{$set:{sessionClosedAt:new Date(now),sessionClosedReason:reason,sessionCheckedAt:new Date(now),human:false},$unset:{aiDraft:1,aiTurnMemory:1,handoffRequestedAt:1,activeOrderKeys:1}});
         if(closed.modifiedCount&&reason==='INACTIVITY'&&!orders.length&&draft?.items?.length&&c.sessionStartedAt){try{await this.messages.updateOne({restaurantId:rid,conversationId:c._id,direction:'IN',aiSessionStartedAt:c.sessionStartedAt,aiMilestones:'CART'},{$addToSet:{aiMilestones:'ABANDONED'}});}catch{this.logger.warn('IA: falha ao registrar abandono');}}
       }
       else{await this.conversations.updateOne(filter,{$set:{sessionCheckedAt:new Date(now)}},{timestamps:false});}
@@ -249,17 +252,53 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (!connection) continue;
         try {
           if(sweep&&sweepIds.some(id=>String(id)===String(rid)))await this.sweepSessions(rid);
-          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId').sort({ createdAt: 1, _id: 1 }).lean();
+          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId +batchMemberKeys +batchedInto').sort({ createdAt: 1, _id: 1 }).lean();
           if (!message) continue;
-          try { await this.process(connection, message); }
+          try { const turn=await this.prepareBurst(connection,message); if(turn)await this.process(connection,turn); }
           catch (error) {
             const reason = error instanceof BadRequestException || error instanceof ServiceUnavailableException ? error.message : 'Erro interno ao processar mensagem. Contate o administrador.';
+            if(Array.isArray(message.batchMemberKeys)&&message.batchMemberKeys.length&&message.batchMemberKeys.length<MAX_BURST_MESSAGES){
+              await this.messages.updateMany({restaurantId:rid,conversationId:message.conversationId,key:{$in:message.batchMemberKeys},direction:'IN',status:'pending'},{$set:{status:'failed',error:'O agrupamento não foi concluído; confira a conversa.'}});
+            }
             await this.messages.updateOne({ _id: message._id }, { $set: { status: message.direction === 'OUT' && error instanceof ServiceUnavailableException ? 'unknown' : 'failed', error: reason } });
             await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: reason } });
           }
         } finally { await this.connections.updateOne({ _id: connection._id, leaseUntil: lease }, { $unset: { leaseUntil: 1 } }); }
       }
     } finally { this.busy = false; }
+  }
+  // Called only while holding the existing restaurant lease. Persist membership on the oldest
+  // message before consuming any member. A restart resumes that exact turn, not a new batch.
+  private async prepareBurst(connection:any,message:any):Promise<any|null>{
+    const scope={restaurantId:connection.restaurantId,conversationId:message.conversationId};
+    if(message.batchedInto){
+      // A partially consumed member must never become a second AI request.
+      await this.messages.updateOne({...scope,_id:message._id,status:'pending'},{$set:{status:'received'}});return null;
+    }
+    let keys:string[]|undefined=message.batchMemberKeys;
+    if(!keys?.length){
+      const window=burstWindow(process.env.WHATSAPP_AI_BURST_MS);
+      if(!window||!connection.enabled||!burstText(message)||!withinWindow(message.sentAt))return message;
+      const c=await this.conversations.findOne({_id:message.conversationId,restaurantId:connection.restaurantId}).select('+aiDraft').lean();
+      if(!c||c.human||c.optedOut||c.sessionClosedAt||c.phoneNumberId!==connection.phoneNumberId||!burstStage(c.aiDraft)||!await this.ai.enabled(connection.restaurantId))return message;
+      const rows=await this.messages.find({...scope,status:'pending'}).select('+batchedInto').sort({createdAt:1,_id:1}).limit(MAX_BURST_MESSAGES+1).lean();
+      if(rows[0]?.key!==message.key)return message;
+      const plan=selectBurst(rows,window,Date.now());if(plan.wait)return null;
+      if(plan.rows.length<2)return message;
+      keys=plan.rows.slice(1).map(r=>r.key);
+      const claim=await this.messages.updateOne({...scope,_id:message._id,status:'pending',batchMemberKeys:{$exists:false}},{$set:{batchMemberKeys:keys}});
+      if(!claim.modifiedCount)return null;
+      message.batchMemberKeys=keys;
+    }
+    if(!Array.isArray(keys)||keys.length>=MAX_BURST_MESSAGES||new Set(keys).size!==keys.length||keys.includes(message.key))throw new BadRequestException('Agrupamento de mensagens inválido. Consulte a conversa.');
+    const found=await this.messages.find({...scope,key:{$in:keys},direction:'IN'}).select('+batchedInto').lean();
+    const members=keys.map(key=>found.find(r=>r.key===key));
+    if(members.some(r=>!r||!(r.status==='pending'&&!r.batchedInto||r.status==='received'&&r.batchedInto===message.key)))throw new BadRequestException('Agrupamento incompleto. Confira as mensagens antes de continuar.');
+    // Original text and Meta IDs remain intact in the chat history. Members are consumed
+    // before the anchor so a crash cannot replay them as independent purchases.
+    for(const member of members){if(member!.status==='received')continue;const marked=await this.messages.updateOne({...scope,_id:member!._id,status:'pending',batchedInto:{$exists:false}},{$set:{status:'received',batchedInto:message.key}});if(!marked.modifiedCount)throw new BadRequestException('Agrupamento em conferência. Consulte a conversa.');}
+    const all=[message,...members];const text=joinBurst(all);
+    return {...message,text,fragments:all.map(r=>r.text),sentAt:members.at(-1)!.sentAt};
   }
   private async process(connection: any, message: any) {
     if (message.direction === 'IN' && message.sentAt) {
@@ -293,11 +332,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.messages.updateOne({_id:message._id},{$set:{status:'received'}});return;
     }
     if(c.sessionClosedAt){
-      await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,sessionClosedAt:c.sessionClosedAt},{$set:{human:false,sessionStartedAt:new Date()},$unset:{sessionClosedAt:1,sessionClosedReason:1,handoffRequestedAt:1,sessionCheckedAt:1}});
+      await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,sessionClosedAt:c.sessionClosedAt},{$set:{human:false,sessionStartedAt:new Date()},$unset:{sessionClosedAt:1,sessionClosedReason:1,aiTurnMemory:1,handoffRequestedAt:1,sessionCheckedAt:1}});
       c=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).lean();if(!c)return;
     }else if(!c.activeOrderKeys?.length&&isIdle(c.lastProcessedIncomingAt,sentMs)&&!(await this.ai.linkedOrders(c)).length){
       // Catch a new message after a gap even if the periodic sweep hasn't run yet.
-      const reset=await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,'aiDraft.pendingKey':{$exists:false}},{$set:{human:false,sessionStartedAt:new Date()},$unset:{aiDraft:1,handoffRequestedAt:1}});
+      const reset=await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,'aiDraft.pendingKey':{$exists:false}},{$set:{human:false,sessionStartedAt:new Date()},$unset:{aiDraft:1,aiTurnMemory:1,handoffRequestedAt:1}});
       if(reset.modifiedCount){c=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).lean();if(!c)return;}
     }
     if(!c.sessionStartedAt){const started=new Date();await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,sessionStartedAt:{$exists:false}},{$set:{sessionStartedAt:started}},{timestamps:false});c={...c,sessionStartedAt:started};}
@@ -321,7 +360,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     }
     const command = normalize(message.text).replace(/[!?.,]+$/g,'').trim();
     // Revocation is honored even if the bot was disabled or a human took over. No automatic reply is forced in these cases.
-    if(privacyCommand(message.text)==='FORGET')await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1}});
+    if(privacyCommand(message.text)==='FORGET')await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1,aiTurnMemory:1}});
     const resume = ['menu','inicio'].includes(command);
     const stop = ['sair','parar','stop'].includes(command);
     const eligible = connection.enabled && (resume || stop || (!c.human && !c.optedOut));
@@ -332,9 +371,15 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
       const fixed = botReply(effectiveText, botData);
       const numericCheckout = !!choiceNumbers(command) && await this.ai.expectsNumber(c);
+      const confirming = !numericCheckout&&(affirmative(effectiveText)||shortYes(effectiveText)||finalizeRequest(effectiveText))&&await this.ai.expectsConfirmation(c);
+      const prompt = numericCheckout||confirming ? await this.messages.findOne({restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT',key:{$regex:'^bot:'}}).sort({createdAt:-1,_id:-1}).select('status sentAt createdAt').lean() : null;
+      const staleNumber = numericCheckout && arrivedBeforePrompt(message,prompt);
+      const staleConfirmation=confirming&&arrivedBeforePrompt(message,prompt);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
       let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'} = audioFailure?{text:voiceRecoveryMessage(audioFailure),source:'FALLBACK'}:{...fixed,source:'RULE'};
-      if (track && !numericCheckout) reply = {text:await this.ai.track(c),source:'RULE'};
+      if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
+      else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
+      else if (track && !numericCheckout) reply = {text:await this.ai.track(c),source:'RULE'};
       else if (!audioFailure && !(stop || (fixed.human && !numericCheckout) || message.text.startsWith('[Mensagem não textual'))) {
         try { const aiReply=await this.ai.respond(c,message,store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'}; }
         catch (error) { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId} tipo=${error instanceof Error?error.name:'unknown'}`);reply=numericCheckout?{text:'Não consegui confirmar essa opção agora. Pode escrever o nome do que escolheu? 😊',source:'FALLBACK'}:{text:'Não consegui processar sua mensagem agora. Pode repetir? Se preferir, diga “atendente” para falar com a equipe.',source:'FALLBACK'}; }
@@ -346,7 +391,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
       if (reply.human || (!audioFailure && message.text.startsWith('[Mensagem não textual'))) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
     }
-    if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1 } });
+    if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1, aiTurnMemory:1 } });
     await this.messages.updateOne({ _id: message._id }, { $set: { status: 'received' } });
   }
 }

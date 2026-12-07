@@ -41,6 +41,7 @@ export class WhatsappConversation {
   @Prop({ default: '' }) lastText!: string;
   @Prop({ select: false }) memoryAllowedAt?: Date;
   @Prop({ select: false }) memoryForgotAt?: Date;
+  @Prop({ type: Object, select: false }) aiTurnMemory?: Record<string, unknown>;
   @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
@@ -57,6 +58,9 @@ export class WhatsappMessage {
   @Prop({ enum: ['IN', 'OUT'], required: true }) direction!: string;
   @Prop({ required: true }) text!: string;
   @Prop() metaId?: string;
+  @Prop({ enum: ['text'] }) incomingKind?: string;
+  @Prop({ type: [String], default: undefined, select: false }) batchMemberKeys?: string[];
+  @Prop({ select: false }) batchedInto?: string;
   @Prop({ enum: ['audio'] }) mediaKind?: string;
   @Prop({ select: false }) mediaId?: string;
   @Prop() audioSeconds?: number;
@@ -75,5 +79,6 @@ export const WhatsappMessageSchema = SchemaFactory.createForClass(WhatsappMessag
 WhatsappMessageSchema.index({ restaurantId: 1, status: 1, createdAt: 1 });
 WhatsappMessageSchema.index({ restaurantId: 1, metaId: 1 });
 WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
+WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, status: 1, createdAt: 1, _id: 1 });
 WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });
 WhatsappMessageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });

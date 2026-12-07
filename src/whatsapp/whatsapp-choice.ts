@@ -48,8 +48,8 @@ export function quantityHint(text:string):number {
  return Math.min(20,Math.max(1,words[m[1]]||Number(m[1])||1));
 }
 export function exactAddonChoices(text:string,group:AiProduct['groups'][number]){
- const clean=(v:string)=>v.replace(/^(?:(?:eu )?(?:vou querer|gostaria de|queria|quero|prefiro|escolho|pode ser|vai ser|me ve|me manda|manda))\s+/,'').replace(/^(?:(?:a |uma )?(?:outra )?(?:metade|meia)|1\/2|(?:a )?outra)\s+(?:de\s+)?/,'').replace(/\s+por favor$/,'').trim();
- const v=clean(expandCatalogAliases(checkoutCommand(text)));if(!v||v.length>600)return null;
+ const clean=(v:string)=>v.replace(/^(?:(?:eu )?(?:vou querer|gostaria de|queria|quero|prefiro|escolho|pode ser|vai ser|me ve|me manda|manda))\s+/,'').replace(/^(?:(?:a |uma )?(?:outra )?(?:metade|meia)|1\/2|(?:a )?outra)\s+(?:de\s+)?/,'').replace(/^(?:e de|de)\s+/,'').replace(/\s+por favor$/,'').trim();
+ let v=clean(expandCatalogAliases(checkoutCommand(text)));if(group.max===1)v=v.replace(/^(?:1|um|uma)\s+/,'');if(!v||v.length>600)return null;
  const labels=group.addons.map(a=>({a,label:expandCatalogAliases(a.name).trim()})).filter(x=>x.label);
  const exact=labels.filter(x=>x.label===v);if(exact.length===1)return [exact[0].a];if(exact.length>1)return null;
  // Resolve only complete, unambiguous matches. Preserve “frango com catupiry” as a single flavor.
@@ -65,6 +65,20 @@ export function exactAddonChoices(text:string,group:AiProduct['groups'][number])
  };
  const matches=search(v);return matches.length===1&&matches[0].length?matches[0]:null;
 }
+
+// Recover an explicitly requested flavor from a single pizza clause, never from a question,
+// negation, change request or a different product. Resolve against the selected live group.
+export function requestedPizzaFlavors(text:string,group:AiProduct['groups'][number]) {
+ if(!/sabor/i.test(group.name)||text.includes('?')||isProductQuestionLike(text))return null;
+ const v=commerceLanguage(text).replace(/[.!]+$/g,'').trim();
+ if(/\b(?:nao|sem|trocar|troca|mudar|muda|tirar|retirar|remover|cancelar|outro|outra pizza|ou)\b/.test(v)||splitOrderRequest(v).length>1)return null;
+ const m=/^(?:(?:eu )?(?:quero|queria|vou querer|gostaria de|prefiro|escolho|pode ser|vai ser|manda)\s+)?(?:(?:uma|um|a|o|\d{1,2})\s+)?(?:pizza(?:\s+(?:tradicional|salgada|doce))?(?:\s+(?:pequena|media|grande|gigante|broto|familia|p|m|g|gg))?(?:\s*\(?\s*(?:de\s+)?\d{1,2}\s+fatias?\s*\)?)?|(?:tradicional|salgada|doce)|(?:pequena|media|grande|gigante)|(?:de\s+)?\d{1,2}\s+fatias?)\s+(?:de\s+|sabor\s+)?(.+)$/.exec(v);
+ if(!m)return null;
+ const flavor=m[1].replace(/\s+(?:pequena|media|grande|gigante|broto|familia|p|m|g|gg)$/,'');
+ const choices=exactAddonChoices(m[1],group)||exactAddonChoices(flavor,group);
+ return choices&&choices.length<=group.max?choices:null;
+}
+function isProductQuestionLike(s:string){return /\b(?:qual|quais|quanto|quantos|tem|vende|preco|valor|ingredientes|disponivel|disponiveis)\b/.test(commerceLanguage(s));}
 
 // Accept voice/text variations of short numeric checkout answers, without guessing digits in names or streets.
 const digits:Record<string,string>={zero:'0',um:'1',uma:'1',dois:'2',duas:'2',tres:'3',quatro:'4',cinco:'5',seis:'6',meia:'6',sete:'7',oito:'8',nove:'9'};

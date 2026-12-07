@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -70,6 +70,7 @@ export class NotificationsService implements OnModuleInit {
       orderStatus: row.orderStatus,
       deviceCount,
       publicKey: null,
+      oneSignalAppId: this.oneSignalAppId,
       pushAvailable: this.oneSignalReady(),
       provider: 'onesignal' as const,
     };
@@ -95,28 +96,24 @@ export class NotificationsService implements OnModuleInit {
     if (!cleanSubscriptionId) throw new Error('Subscription ID do OneSignal é obrigatório.');
     const cleanDeviceId = deviceId?.trim() || undefined;
 
-    // Um mesmo navegador pode trocar de usuário operacional. O Subscription ID
-    // deve pertencer somente à conta que está ativa naquele momento.
-    await this.oneSignalSubscriptions.updateOne(
-      { subscriptionId: cleanSubscriptionId },
-      {
-        $set: {
-          userId: uid,
-          active: true,
-          lastSeenAt: new Date(),
-          ...(cleanDeviceId ? { deviceId: cleanDeviceId } : {}),
-          ...(userAgent ? { userAgent } : {}),
-        },
-      },
-      { upsert: true },
-    );
-
-    // Se o mesmo deviceId reaparecer com outro Subscription ID, desativa o antigo.
+    // Libera a chave única (usuário, dispositivo) antes de gravar uma inscrição rotacionada.
+    // Só desativa registros da mesma conta/dispositivo; não remove histórico.
     if (cleanDeviceId) {
       await this.oneSignalSubscriptions.updateMany(
         { userId: uid, deviceId: cleanDeviceId, subscriptionId: { $ne: cleanSubscriptionId } },
-        { $set: { active: false } },
+        { $set: { active: false }, $unset: { deviceId: 1 } },
       );
+    }
+    const filter = { subscriptionId: cleanSubscriptionId };
+    const changes = { $set: { userId: uid, active: true, lastSeenAt: new Date(), ...(cleanDeviceId ? { deviceId: cleanDeviceId } : {}), ...(userAgent ? { userAgent } : {}) } };
+    try {
+      await this.oneSignalSubscriptions.updateOne(filter, changes, { upsert: true });
+    } catch (error) {
+      if ((error as { code?: number }).code !== 11000) throw error;
+      // Duas abas podem registrar a mesma inscrição simultaneamente. Não force
+      // a troca de um dispositivo concorrente: repita apenas a atualização exata.
+      const retry = await this.oneSignalSubscriptions.updateOne(filter, changes, { upsert: false });
+      if (!retry.matchedCount) throw new ConflictException('Inscrição concorrente. Atualize a página e tente ativar novamente.');
     }
 
     return {

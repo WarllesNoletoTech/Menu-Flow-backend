@@ -66,7 +66,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     }
     await this.connections.updateOne({ restaurantId: rid }, { $set: next }); return this.getSettings(id);
   }
-  async aiPreview(id:string,text:string,input:unknown){const rid=this.oid(id);const store=await this.restaurants.findById(rid).lean();if(!store)throw new NotFoundException('Loja não encontrada.');return this.ai.preview(rid,text,input,store,this.menuUrl(store.slug));}
+  async aiPreview(id:string,text:string,input:unknown,simulation?:Record<string,unknown>){const rid=this.oid(id);const store=await this.restaurants.findById(rid).lean();if(!store)throw new NotFoundException('Loja não encontrada.');return this.ai.preview(rid,text,input,store,this.menuUrl(store.slug),simulation);}
   async salesStats(id:string){return this.ai.salesStats(this.oid(id));}
   async aiProducts(id:string){return this.ai.preferencesProducts(this.oid(id));}
   async aiPreferences(id:string){const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');return this.ai.config(rid);}
@@ -220,7 +220,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const orders=await this.ai.linkedOrders(c);
       const hasDraft=!!(draft?.items?.length||draft?.pendingRequest||draft?.stage);
       const reason=closeReason({lastIncomingAt:c.lastIncomingAt,activeOrders:orders,hasDraft,pendingConfirmation:false},now);
-      if(reason){await this.conversations.updateOne(filter,{$set:{sessionClosedAt:new Date(now),sessionClosedReason:reason,sessionCheckedAt:new Date(now),human:false},$unset:{aiDraft:1,handoffRequestedAt:1,activeOrderKeys:1}});}
+      if(reason){const closed=await this.conversations.updateOne(filter,{$set:{sessionClosedAt:new Date(now),sessionClosedReason:reason,sessionCheckedAt:new Date(now),human:false},$unset:{aiDraft:1,handoffRequestedAt:1,activeOrderKeys:1}});
+        if(closed.modifiedCount&&reason==='INACTIVITY'&&!orders.length&&draft?.items?.length&&c.sessionStartedAt){try{await this.messages.updateOne({restaurantId:rid,conversationId:c._id,direction:'IN',aiSessionStartedAt:c.sessionStartedAt,aiMilestones:'CART'},{$addToSet:{aiMilestones:'ABANDONED'}});}catch{this.logger.warn('IA: falha ao registrar abandono');}}
+      }
       else{await this.conversations.updateOne(filter,{$set:{sessionCheckedAt:new Date(now)}},{timestamps:false});}
     }
   }

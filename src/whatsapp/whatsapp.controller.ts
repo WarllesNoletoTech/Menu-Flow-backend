@@ -20,7 +20,7 @@ class ReplyDto {
   @IsString() @MinLength(1) @MaxLength(4000) text!: string;
   @IsUUID('4') requestId!: string;
 }
-class AiPreviewDto { @IsString() @MaxLength(300) text!:string; @IsObject() config!:Record<string,unknown>; }
+class AiPreviewDto { @IsString() @MaxLength(300) text!:string; @IsObject() config!:Record<string,unknown>; @IsOptional() @IsObject() simulation?:Record<string,unknown>; }
 class AiConfigDto { @IsObject() config!: Record<string, unknown>; }
 class ModeDto { @IsBoolean() human!: boolean; }
 type ActorRequest = { user: { restaurantId: string } };
@@ -29,7 +29,7 @@ type ActorRequest = { user: { restaurantId: string } };
 @Roles(Role.RESTAURANT_ADMIN)
 export class WhatsappController {
   constructor(private readonly service: WhatsappService) {}
-  @Post('ai-preview') @HttpCode(200) @Throttle({default:{limit:20,ttl:60000}}) aiPreview(@Req() r:ActorRequest,@Body() dto:AiPreviewDto){return this.service.aiPreview(r.user.restaurantId,dto.text,dto.config);}
+  @Post('ai-preview') @HttpCode(200) @Throttle({default:{limit:20,ttl:60000}}) aiPreview(@Req() r:ActorRequest,@Body() dto:AiPreviewDto){return this.service.aiPreview(r.user.restaurantId,dto.text,dto.config,dto.simulation);}
   @Get('ai-sales-stats') @Header('Cache-Control','no-store, private') salesStats(@Req() r:ActorRequest){return this.service.salesStats(r.user.restaurantId);}
   @Get('admin/stores/:id/ai-sales-stats') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','no-store, private') adminSalesStats(@Param('id') id:string){return this.service.salesStats(id);}
   @Get('ai-products') aiProducts(@Req() r:ActorRequest){return this.service.aiProducts(r.user.restaurantId);}

@@ -62,6 +62,8 @@ export class WhatsappMessage {
   @Prop() audioSeconds?: number;
   @Prop({ enum: ['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE'], select:false }) aiSaleEvent?: string;
   @Prop({ select:false }) aiSaleProductId?: string;
+  @Prop({ select:false }) aiSessionStartedAt?: Date;
+  @Prop({ type:[String], default:undefined, select:false }) aiMilestones?: string[];
   @Prop({ enum: ['TRANSCRIBED','UNAVAILABLE'] }) transcriptionStatus?: string;
   @Prop({ default: 'pending' }) status!: string;
   @Prop({ default: '' }) controlReply!: string;
@@ -73,4 +75,5 @@ export const WhatsappMessageSchema = SchemaFactory.createForClass(WhatsappMessag
 WhatsappMessageSchema.index({ restaurantId: 1, status: 1, createdAt: 1 });
 WhatsappMessageSchema.index({ restaurantId: 1, metaId: 1 });
 WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
+WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });
 WhatsappMessageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });

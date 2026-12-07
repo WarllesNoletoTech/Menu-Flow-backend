@@ -24,6 +24,7 @@ EstablishmentTypeDefinitionSchema.index({ sortOrder: 1, name: 1 });
 
 @Schema({ timestamps: true })
 export class HomeBanner {
+  updatedAt?: Date;
   @Prop({ required: true, trim: true }) name!: string;
   @Prop({ trim: true }) title?: string;
   @Prop({ trim: true }) description?: string;
@@ -311,6 +312,7 @@ export class Order {
   @Prop({ default: 0, min: 0, validate: Number.isSafeInteger, immutable: true })
   developmentFeeCents!: number;
   @Prop() developmentFeeReceivedAt?: Date;
+  @Prop() developmentFeeAccountedAt?: Date;
   @Prop() developmentFeeRefundedAt?: Date;
   @Prop({ enum: ["WEB", "AI"] }) checkoutSource?: string;
   @Prop() aiSuggestedProductId?: string;
@@ -375,6 +377,7 @@ OrderSchema.set("optimisticConcurrency", true);
 OrderSchema.index({ restaurantId: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, status: 1, completedAt: 1 });
+OrderSchema.index({ status: 1, developmentFeeAccountedAt: 1, developmentFeeReceivedAt: 1, completedAt: 1 }, { name: "weekly_fee_pending", partialFilterExpression: { status: "COMPLETED", developmentFeeCents: { $gt: 0 } } });
 OrderSchema.index({ restaurantId: 1, status: 1, rejectedAt: 1 });
 OrderSchema.index({ restaurantId: 1, status: 1, cancelledAt: 1 });
 OrderSchema.index({ customerId: 1, createdAt: -1 });

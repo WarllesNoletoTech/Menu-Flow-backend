@@ -10,3 +10,11 @@ export function feeWeek(now = new Date()) {
 export function weeklyStatus(end: Date, due: Date, paidAt?: Date, now = new Date()) {
   return paidAt ? 'PAID' : now < end ? 'OPEN' : now > due ? 'OVERDUE' : 'PENDING';
 }
+
+/** Automatic invoicing never implies that the customer or merchant has paid. */
+export function previousFeeWeek(now = new Date()) {
+  return feeWeek(new Date(feeWeek(now).start.getTime() - 1));
+}
+export function accrualWeek(completedAt: Date, now: Date, originalSettled: boolean) {
+  return originalSettled ? feeWeek(now) : feeWeek(completedAt);
+}

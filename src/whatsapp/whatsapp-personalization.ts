@@ -22,13 +22,20 @@ export const acceptOffer=(s:string)=>/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim
 export const historyAllowed=(type:unknown)=>type==='RESTAURANT'||type==='CLOTHING';
 const prohibitedSuggestion=(s:string)=>/\b(?:cerveja|chopp|vinho|vodka|whisky|whiskey|cachaca|alcool|alcoolica|alcoolico|gin|licor|medicamento|cigarro|tabaco|energetico|heineken|budweiser|brahma|skol|corona|amstel|stella|spaten|itaipava)\b/.test(norm(s));
 const nonAlcoholic=(s:string)=>/\b(?:refrigerantes?|sucos?|aguas?|coca cola|coca-cola|guarana|fanta|sprite|pepsi|limonada|cha gelado|vitamina)\b/.test(norm(s));
-export function chooseSuggestion(products:AiProduct[],cartIds:string[],p:AiPreferences,type:unknown):AiProduct|undefined{
+export function chooseSuggestion(products:AiProduct[],cartIds:string[],p:AiPreferences,type:unknown,favorites:string[]=[]):AiProduct|undefined{
  if(type!=='RESTAURANT'&&type!=='CLOTHING')return;
  const safe=products.filter(x=>!cartIds.includes(x.id)&&!p.excludedIds.includes(x.id)&&x.groups.length===0&&x.priceCents>0&&!prohibitedSuggestion(x.name+' '+(x.category||'')+' '+x.description));
  const ranked=safe.filter(x=>{const s=norm(x.category||'');return type==='CLOTHING'?p.priorityIds.includes(x.id)&&/\b(?:acessorios?|cintos?|meias?|bolsas?)\b/.test(s):(p.drinks&&/\b(?:bebidas?|refrigerantes?|sucos?|aguas?)\b/.test(s)&&nonAlcoholic(x.name+' '+s))||(p.desserts&&/\b(?:sobremesas?|doces?|sorvetes?)\b/.test(s))||(p.sides&&/\b(?:acompanhamentos?|porcoes?|batatas?)\b/.test(s));});
- return ranked.sort((a,b)=>Number(p.priorityIds.includes(b.id))-Number(p.priorityIds.includes(a.id))||a.priceCents-b.priceCents||a.id.localeCompare(b.id))[0];
+ return ranked.sort((a,b)=>Number(p.priorityIds.includes(b.id))-Number(p.priorityIds.includes(a.id))||((favorites.includes(a.id)?favorites.indexOf(a.id):Number.MAX_SAFE_INTEGER)-(favorites.includes(b.id)?favorites.indexOf(b.id):Number.MAX_SAFE_INTEGER))||a.priceCents-b.priceCents||a.id.localeCompare(b.id))[0];
 }
-export function faqReply(text:string,p:AiPreferences){const q=norm(text);if(/\b(?:preco|valor|taxa|desconto|promocao|horario|aberto|fechado|pagamento|pix|estoque|disponivel|entrega|retirada|pedido|comprar|quero|medicamento|alergia)\b/.test(q))return;return p.faq.find(f=>norm(f.question)===q)?.answer;}
+// Conservative hybrid FAQ: exact match first, then explicit semantic families.
+// Unknown or ambiguous topics never inherit an unrelated answer.
+const faqTopics:Record<string,RegExp>={parking:/\b(?:estacion\w*|vaga[s]? (?:para (?:o |meu )?carro|de estacionamento)|onde (?:deixo|parar|guardar) (?:o |meu )?carro)\b/,reservation:/\b(?:reserv\w*|guardar (?:uma )?mesa|marcar (?:uma )?mesa)\b/,accessibility:/\b(?:acessibilidade|cadeira de rodas|cadeirante|rampa)\b/,pets:/\b(?:pet[s]?|cachorr\w*|animal|animais)\b/,wifi:/\b(?:wi[ -]?fi|internet)\b/};
+const dynamicFaq=/\b(?:preco|valor|taxa|desconto|promocao|horario|aberto|fechado|pagamento|pix|estoque|disponivel|entrega|retirada|pedido|comprar|quero|medicamento|alergia|hoje|amanha|agora|quanto|cancelar|confirmar)\b/;
+function topic(q:string){return Object.keys(faqTopics).filter(k=>faqTopics[k].test(q));}
+export function faqReply(text:string,p:AiPreferences){const q=norm(text);if(dynamicFaq.test(q))return;const safe=p.faq.filter(f=>!dynamicFaq.test(norm(f.question))&&!dynamicFaq.test(norm(f.answer)));const exact=safe.find(f=>norm(f.question)===q);if(exact)return exact.answer;
+ const topics=topic(q);if(topics.length!==1||/\b(?:nao|sem|exceto|mas|e se)\b/.test(q))return;const matched=safe.filter(f=>{const t=topic(norm(f.question));return t.length===1&&t[0]===topics[0];});return matched.length===1?matched[0].answer:undefined;
+}
 export function toneReply(text:string,p:AiPreferences){
  const hint=norm(p.instructions);const noEmoji=!p.emojis||/\b(?:sem emojis?|nao (?:use|utilize) emojis?)\b/.test(hint);
  let result=noEmoji?text.replace(/\p{Extended_Pictographic}\uFE0F?/gu,'').replace(/ +\n/g,'\n').trim():text;

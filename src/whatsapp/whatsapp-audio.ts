@@ -57,7 +57,7 @@ export async function downloadVoice(mediaId:string,phoneNumberId:string,version:
  }
 }
 export async function transcribeVoice(bytes:Buffer,key:string,fetcher:typeof fetch=fetch){
- const form=new FormData();form.set('model',AUDIO_MODEL);form.set('language','pt');form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');form.set('prompt','Português brasileiro. Transcreva fielmente nomes de produtos, tamanhos, quantidades, valores e endereços. Não invente palavras.');
+ const form=new FormData();form.set('model',AUDIO_MODEL);form.set('languages[]','pt');form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');form.set('prompt','Português brasileiro. Transcreva fielmente nomes de produtos, tamanhos, quantidades, valores e endereços. Não invente palavras.');
  const res=await fetcher('https://api.openai.com/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${key}`},body:form,redirect:'error',signal:AbortSignal.timeout(18000)});
  if(!res.ok)throw await providerError(res,`openai_audio_${res.status}`);const data:any=await res.json();const text=typeof data.text==='string'?data.text.trim():'';
  if(!text||text.length>4000)throw new VoiceError('invalid_transcript');return text;

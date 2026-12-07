@@ -12,13 +12,15 @@ import { AUDIO_MODEL, downloadVoice, transcribeVoice, voiceCost, VoiceError, saf
 import { ShownChoice, choiceNumbers, numberedOptions, resolveChoices, renderProductChoices, renderAddonChoices, quantityHint, exactAddonChoices, spokenDigits, splitOrderRequest } from './whatsapp-choice';
 import { DIAGNOSTIC_VOICE } from './whatsapp-audio-sample';
 import { openingStatus } from '../restaurants/business-hours';
+import { civilDay, historyReference, matchHistory, rankFavorites } from './whatsapp-history';
 import { SESSION_IDLE_MS } from './whatsapp-session';
 import { requestIntent, AiRequestError, safeAiFailure } from './whatsapp-ai.provider';
 import { effectiveConfig, preferences, flags, privacyCommand, repeatRequest, decline, acceptOffer, historyAllowed, chooseSuggestion, faqReply, greetingPrefix, toneReply } from './whatsapp-personalization';
 import { botReply, isFixedBotCommand, isGreeting, isMenuRequest, greetingReply, menuHint, publicMenuBase } from './whatsapp.logic';
 
+type HistoryOrder={_id:Types.ObjectId;completedAt?:Date;items:Order['items']};
 type PendingLine={productId:string;quantity:number;addons:NonNullable<CheckoutItem['addons']>;doneGroups:string[];groupId?:string;observation?:string};
-type Draft={items:CheckoutItem[];offerId?:string;offerPrice?:number;acceptedOfferId?:string;suggestionDone?:boolean;memoryAddressAsked?:boolean;memoryOrderId?:string;memoryDerivedAddress?:boolean;choicePurpose?:'browse'|'purchase';pendingOfferId?:string;checkoutChoices?:string[];pendingLine?:PendingLine;shownChoices?:ShownChoice[];selectedChoiceId?:string;candidateIds?:string[];pendingRequest?:string;pendingQuestion?:string;pendingVariant?:string;stage?:'name'|'address'|'payment'|'change'|'fulfillment'|'confirm'|'choice'|'offer'|'memoryAddress';addressPartial?:Record<string,string>;customerName?:string;updatedAt?:number;fulfillment?:'DELIVERY'|'PICKUP';address?:Record<string,string>;paymentMethod?:string;needsChange?:boolean;changeForCents?:number;quote?:{code:string;pricing:{developmentFeeCents:number;totalCents:number};fingerprint:string;expires:number};pendingKey?:string;orderNumber?:string};
+type Draft={items:CheckoutItem[];offerId?:string;offerPrice?:number;acceptedOfferId?:string;suggestionDone?:boolean;memoryAddressAsked?:boolean;memoryOrderId?:string;historyChoices?:string[];memoryDerivedAddress?:boolean;choicePurpose?:'browse'|'purchase';pendingOfferId?:string;checkoutChoices?:string[];pendingLine?:PendingLine;shownChoices?:ShownChoice[];selectedChoiceId?:string;candidateIds?:string[];pendingRequest?:string;pendingQuestion?:string;pendingVariant?:string;stage?:'name'|'address'|'payment'|'change'|'fulfillment'|'confirm'|'choice'|'offer'|'memoryAddress'|'historyChoice';addressPartial?:Record<string,string>;customerName?:string;updatedAt?:number;fulfillment?:'DELIVERY'|'PICKUP';address?:Record<string,string>;paymentMethod?:string;needsChange?:boolean;changeForCents?:number;quote?:{code:string;pricing:{developmentFeeCents:number;totalCents:number};fingerprint:string;expires:number};pendingKey?:string;orderNumber?:string};
 const dateKey=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Belem',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 // Match the current OrdersService checkout pricing rule exactly.
 const price=(p:any)=>p.promotionalPriceCents??Math.round((p.promotionalPrice??p.price??0)*100);
@@ -38,20 +40,60 @@ export class WhatsappAiService implements OnModuleInit {
   if(!aiOid(String(c._id)))return null;
   return this.orders.findOne({restaurantId:c.restaurantId,phone:c.customerPhone,checkoutSource:'AI',idempotencyKey:{$regex:`^wa-ai:${String(c._id)}:`},status:'COMPLETED',completedAt:{$gte:cutoff},...(addressOnly?{fulfillment:'DELIVERY'}:{})}).sort({completedAt:-1,_id:-1}).select('_id items customerName address paymentMethod fulfillment completedAt').lean();
  }
- async preview(rid:Types.ObjectId,text:string,input:unknown,store:Restaurant,url:string){
+ private async recentHistory(c:any,retentionDays:number):Promise<HistoryOrder[]>{
+  if(!c.memoryAllowedAt||!aiOid(String(c._id)))return [];
+  const cutoff=new Date(Math.max(Date.now()-retentionDays*86400000,c.memoryForgotAt?new Date(c.memoryForgotAt).getTime():0));
+  return this.orders.find({restaurantId:c.restaurantId,phone:c.customerPhone,checkoutSource:'AI',idempotencyKey:{$regex:`^wa-ai:${String(c._id)}:`},status:'COMPLETED',completedAt:{$gte:cutoff,$lte:new Date()}}).sort({completedAt:-1,_id:-1}).select('_id items completedAt').limit(100).lean();
+ }
+ private async restoreHistory(c:any,row:{items:Order['items']},store:Restaurant,url:string,label:string){
+   const saved:CheckoutItem[]=row.items.map((i:Order['items'][number])=>({productId:String(i.productId||''),quantity:i.quantity,addons:(i.addons||[]).map((a:Order['items'][number]['addons'][number])=>({groupId:String(a.groupId),addonId:String(a.addonId)}))}));
+   const products=await this.catalog(c.restaurantId,'',saved);const items=parseAiItems(saved,products);
+   if(!items)return {text:'Alguns itens do pedido anterior mudaram. Vamos montar um novo com as opções disponíveis?'+menuHint(url),source:'RULE' as const};
+   const draft:Draft={items,suggestionDone:false};await this.save(c,draft);return {text:label+'\n'+await this.prepare(c,draft,store),source:'RULE' as const};
+ }
+ async preview(rid:Types.ObjectId,text:string,input:unknown,store:Restaurant,url:string,simulation?:Record<string,unknown>){
   const config=await this.config(rid);if(!config.personalization)throw new BadRequestException('Personalização não autorizada.');
-  const p=preferences(input);const question=text.trim().slice(0,300);if(!question||isGreeting(question))return {text:toneReply(`${greetingPrefix(p,store.name)} Como posso ajudar?${menuHint(url)}\nSe preferir, peça um atendente.`,p),mode:'PREVIEW'};
+  const p=preferences(input);const question=text.trim().slice(0,300);if(simulation)return this.simulate(rid,question,p,store,url,simulation);if(!question||isGreeting(question))return {text:toneReply(`${greetingPrefix(p,store.name)} Como posso ajudar?${menuHint(url)}\nSe preferir, peça um atendente.`,p),mode:'PREVIEW'};
   const faq=faqReply(question,p);if(faq)return {text:toneReply(faq,p),mode:'PREVIEW'};
   const products=await this.catalog(rid,question);return {text:toneReply(this.catalogReply(products,url,'Estas são algumas opções do cardápio:',false,question),p),mode:'PREVIEW'};
+ }
+ // This is a read-only test harness for the same structured interpreter, NOT a production conversation.
+ // No access to checkout.create, conversations, order history, or Meta sends.
+ private async simulate(rid:Types.ObjectId,question:string,p:ReturnType<typeof preferences>,store:Restaurant,url:string,state:Record<string,unknown>){
+  const mode='SIMULATION';const model=process.env.WHATSAPP_AI_MODEL?.trim();const key=process.env.OPENAI_API_KEY?.trim();
+  const raw=Array.isArray(state.items)?state.items.slice(0,15):[];
+  const ids=raw.map((i:unknown)=>i&&typeof i==='object'?(i as Record<string,unknown>).productId:undefined).filter(aiOid);
+  const current=await this.catalog(rid,'',[],ids);let items:CheckoutItem[]=parseAiItems(raw,current)||[];
+  const recent=Array.isArray(state.recent)?state.recent.filter((x:unknown):x is string=>typeof x==='string').slice(-3).map((x:string)=>redactAI(x)):[];
+  const reply=(text:string,usage={inputTokens:0,outputTokens:0,estimatedCostBrl:0 as number|null})=>({mode,text:toneReply(text,p),items,usage});
+  if(!question||isGreeting(question))return reply(`${greetingPrefix(p,store.name)} Como posso ajudar?${menuHint(url)}`);
+  const faq=faqReply(question,p);if(faq)return reply(faq);
+  if(!model||!key)throw new BadRequestException('OpenAI não configurada.');
+  const day=dateKey(),month=day.slice(0,7);
+  const [daily,monthly,tests]=await Promise.all([this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.countDocuments({restaurantId:rid,day,kind:'SIMULATION'})]);
+  if(daily>=aiLimit(process.env.WHATSAPP_AI_DAILY_CALLS,200,10000)||monthly>=aiLimit(process.env.WHATSAPP_AI_MONTHLY_CALLS,3000,200000)||tests>=20)throw new BadRequestException('Limite de testes ou consumo da loja atingido.');
+  const products=await this.catalog(rid,question,items,ids);const request=JSON.stringify({request:redactAI(question),recent,products,currentCart:items.map(i=>({...i,observation:redactAI(i.observation||'')}))});
+  if(request.length>36000)throw new BadRequestException('Contexto de teste muito grande. Escolha uma categoria.');
+  const usageKey='simulation:'+randomBytes(16).toString('hex');
+  await this.usage.create({restaurantId:rid,conversationId:new Types.ObjectId(),key:usageKey,day,month,model,kind:'SIMULATION'});
+  try{
+   const r=await requestIntent(model,key,request);const cost=estimatedAiCost(r.inputTokens,r.outputTokens,Number(process.env.WHATSAPP_AI_INPUT_USD_PER_MILLION),Number(process.env.WHATSAPP_AI_OUTPUT_USD_PER_MILLION),Number(process.env.WHATSAPP_AI_USD_BRL));
+   const usage={inputTokens:r.inputTokens,outputTokens:r.outputTokens,estimatedCostBrl:cost};await this.usage.updateOne({restaurantId:rid,key:usageKey},{$set:{status:'OK',...usage}});
+   const intent=r.intent;const selected=products.filter(x=>intent.productIds.includes(x.id));
+   if(intent.intent==='CART'&&!isProductQuestion(question)){const parsed=parseAiItems(intent.items,products);if(parsed){items=parsed;return reply('Carrinho de teste (não é um pedido real):\n'+this.summary(items,products)+'\nVocê pode alterar os itens ou continuar consultando o cardápio.',usage);}}
+   if(intent.intent==='HUMAN')return reply('Em produção, você poderia solicitar um atendente. Nenhum chamado foi enviado.',usage);
+   if(['TRACK','DELIVERY','HOURS'].includes(intent.intent))return reply('Consulta operacional de teste. Nenhum dado de cliente ou pedido real foi consultado.'+menuHint(url),usage);
+   return reply(this.catalogReply(selected.length?selected:products,url,'Estas são as opções encontradas:',false,question),usage);
+  }catch(e){await this.usage.updateOne({restaurantId:rid,key:usageKey},{$set:{status:'UNCONFIRMED'}});this.logger.warn('IA simulador: '+JSON.stringify(safeAiFailure(e)));throw new BadRequestException('Não foi possível concluir o teste da IA. Consulte o diagnóstico.');}
  }
  async preferencesProducts(rid:Types.ObjectId){const config=await this.config(rid);if(!config.personalization)throw new BadRequestException('Personalização não autorizada.');return this.products.find({restaurantId:rid,archivedAt:{$exists:false}}).select('_id name categoryId available').sort({name:1}).limit(300).lean();}
  async enabled(rid:Types.ObjectId){return Boolean((await this.settings.findById(rid).select('aiEnabled').lean())?.aiEnabled);}
  ready(){return !!process.env.OPENAI_API_KEY?.trim()&&!!process.env.WHATSAPP_AI_MODEL?.trim();}
  orderPilot(){return process.env.WHATSAPP_AI_ORDER_PILOT==='true';}
- async expectsNumber(c:any){if(!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&(!d.updatedAt||Date.now()-d.updatedAt<SESSION_IDLE_MS)&&((['offer','memoryAddress'].includes(d.stage||''))||(d.stage==='choice'&&!!d.shownChoices?.length)||(this.orderPilot()&&!!d.items?.length&&((['fulfillment','payment'].includes(d.stage||'')&&!!d.checkoutChoices?.length)||d.stage==='change'||(d.stage==='address'&&nextAddressField(d.addressPartial)==='number'))));}
+ async expectsNumber(c:any){if(!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&(!d.updatedAt||Date.now()-d.updatedAt<SESSION_IDLE_MS)&&((['offer','memoryAddress','historyChoice'].includes(d.stage||''))||(d.stage==='choice'&&!!d.shownChoices?.length)||(this.orderPilot()&&!!d.items?.length&&((['fulfillment','payment'].includes(d.stage||'')&&!!d.checkoutChoices?.length)||d.stage==='change'||(d.stage==='address'&&nextAddressField(d.addressPartial)==='number'))));}
  private usageScope(c:any,day:string){return {restaurantId:c.restaurantId,conversationId:c._id,...(c.sessionStartedAt?{createdAt:{$gte:new Date(c.sessionStartedAt)}}:{day})};}
 
- private async save(c:any,draft:Draft|null,confirmedKey?:string){const filter={_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true}};if(draft)await this.conversations.updateOne({...filter,'aiDraft.pendingKey':{$exists:false}},{$set:{aiDraft:{...draft,updatedAt:Date.now()}}});else await this.conversations.updateOne({...filter,'aiDraft.pendingKey':confirmedKey||{$exists:false}},{$unset:{aiDraft:1}});}
+ private async save(c:any,draft:Draft|null,confirmedKey?:string){const filter={_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true}};if(draft){const saved=await this.conversations.updateOne({...filter,'aiDraft.pendingKey':{$exists:false}},{$set:{aiDraft:{...draft,updatedAt:Date.now()}}});if((saved.matchedCount||saved.modifiedCount)&&c.aiMilestones instanceof Set){if(draft.items.length)c.aiMilestones.add('CART');if(draft.stage==='confirm'&&draft.quote)c.aiMilestones.add('CHECKOUT');}}else await this.conversations.updateOne({...filter,'aiDraft.pendingKey':confirmedKey||{$exists:false}},{$unset:{aiDraft:1}});}
  async linkedOrders(c:any){
   // Older deployments already used a tenant-scoped idempotency key with the conversation ID.
   const prefix=`wa-ai:${String(c._id)}:`;
@@ -152,7 +194,9 @@ export class WhatsappAiService implements OnModuleInit {
   const summary=this.summary(d.items,products);const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;
   if(config.sales&&store.open&&!d.fulfillment&&!d.suggestionDone&&d.items.length<15){
    d.suggestionDone=true;const pool=await this.catalog(c.restaurantId,'bebidas sobremesas acompanhamentos refrigerantes sucos porcoes acessorios',d.items,pref.priorityIds);
-   const offer=chooseSuggestion(pool,d.items.map(i=>i.productId),pref,store.establishmentType);
+   const live=config.memory&&historyAllowed(store.establishmentType)?await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+memoryAllowedAt +memoryForgotAt').lean():null;
+   const favorites=live?.memoryAllowedAt?rankFavorites(await this.recentHistory({...c,memoryAllowedAt:live.memoryAllowedAt,memoryForgotAt:live.memoryForgotAt},pref.retentionDays)):[];
+   const offer=chooseSuggestion(pool,d.items.map(i=>i.productId),pref,store.establishmentType,favorites.map(x=>x.id));
    if(offer){d.offerId=offer.id;d.offerPrice=offer.priceCents;const response=await this.ask(c,d,'offer',toneReply(`${summary}\n\nQuer acrescentar ${offer.name} por ${aiMoney(offer.priceCents)}?\n1. Sim\n2. Não, obrigado`,pref));await this.saleEvent(c,'OFFERED',offer.id);return response;}
    await this.save(c,d);
   }
@@ -192,8 +236,9 @@ export class WhatsappAiService implements OnModuleInit {
  async respond(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]){
   const config=await this.config(c.restaurantId);
   if(!config.enabled)return null;
-  const reply=await this.respondCore({...c,aiMessageKey:message.key,aiConfig:config},message,store,botData);
+  const milestones=new Set<string>();const reply=await this.respondCore({...c,aiMessageKey:message.key,aiConfig:config,aiMilestones:milestones},message,store,botData);
   if(!reply)return reply;
+  if(c.sessionStartedAt&&message.key){try{await this.messages.updateOne({restaurantId:c.restaurantId,conversationId:c._id,key:message.key,direction:'IN'},{$set:{aiSessionStartedAt:new Date(c.sessionStartedAt)},$addToSet:{aiMilestones:{$each:[...milestones]}}});}catch{this.logger.warn('IA: falha ao registrar etapa da sessão');}}
   return config.personalization?{...reply,text:toneReply(reply.text,config.p)}:reply;
  }
  private async respondCore(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]):Promise<{text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'}|null>{
@@ -203,7 +248,7 @@ export class WhatsappAiService implements OnModuleInit {
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
   if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
   const privacy=privacyCommand(text);
-  if(privacy==='FORGET'){await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1}});if(!d.pendingKey&&(d.stage==='memoryAddress'||d.memoryDerivedAddress)){d.stage=undefined;d.memoryOrderId=undefined;d.memoryAddressAsked=true;d.memoryDerivedAddress=undefined;d.address=undefined;d.addressPartial=undefined;d.quote=undefined;await this.save(c,d);}return {text:'Tudo bem. Não vou reutilizar seus pedidos e preferências anteriores. Os registros comerciais necessários continuam separados. Como posso ajudar?',source:'RULE'};}
+  if(privacy==='FORGET'){await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1}});if(!d.pendingKey&&(d.stage==='memoryAddress'||d.stage==='historyChoice'||d.memoryDerivedAddress)){d.stage=undefined;d.memoryOrderId=undefined;d.historyChoices=undefined;d.memoryAddressAsked=true;d.memoryDerivedAddress=undefined;d.address=undefined;d.addressPartial=undefined;d.quote=undefined;await this.save(c,d);}return {text:'Tudo bem. Não vou reutilizar seus pedidos e preferências anteriores. Os registros comerciais necessários continuam separados. Como posso ajudar?',source:'RULE'};}
   if(privacy==='ALLOW'){if(!memory)return {text:'A memória de pedidos não está disponível nesta loja.',source:'RULE'};await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryAllowedAt:new Date()}});return {text:'Combinado! Posso consultar seus pedidos concluídos nesta loja para facilitar o atendimento. Você pode pedir para esquecer essas preferências a qualquer momento. O que gostaria de pedir?',source:'RULE'};}
   if(pilot&&d.stage==='offer'&&!d.pendingKey){
    const offerId=d.offerId,offerPrice=d.offerPrice;const nums=choiceNumbers(text);
@@ -227,15 +272,35 @@ export class WhatsappAiService implements OnModuleInit {
    if(decline(text)||affirmative(text)||nums?.[0]===1||nums?.[0]===2||/^(?:novo endereco|outro endereco|informar outro endereco)$/.test(command))return {text:await this.prepare(c,d,store),source:'RULE'};
    d.stage='address';await this.save(c,d);
   }
-  if(pilot&&memory&&pref.repeat&&!d.pendingKey&&!d.items.length&&/\b(?:mesmo de ontem|pedido de sempre|pedido de ontem|pedido da semana passada)\b/.test(command))return {text:'Posso consultar seu último pedido concluído. Quer repetir o último ou escolher os produtos de hoje?'+menuHint(botData.menuUrl),source:'RULE'};
+  if(d.stage==='historyChoice'&&!d.pendingKey){
+   const choices=d.historyChoices||[];const nums=choiceNumbers(text);
+   if(memory&&pref.repeat&&consent.memoryAllowedAt&&nums){
+    if(nums.length!==1||nums[0]<1||nums[0]>choices.length)return {text:`Escolha um número de 1 a ${choices.length}.`,source:'RULE'};
+    const rows=await this.recentHistory(consent,pref.retentionDays);const row=rows.find(r=>String(r._id)===choices[nums[0]-1]);
+    d.historyChoices=undefined;d.stage=undefined;await this.save(c,d);
+    if(row)return this.restoreHistory(c,row,store,botData.menuUrl,'Encontrei o pedido escolhido. Confira os itens:');
+    return {text:'Esse pedido não está mais disponível para repetir. O que gostaria de pedir?',source:'RULE'};
+   }
+   d.historyChoices=undefined;d.stage=undefined;await this.save(c,d);
+  }
+  const timezone=botData.timezone||'America/Belem';const historicalRef=historyReference(text,timezone);
+  const asksHistory=!!historicalRef||repeatRequest(text)||(/\b(?:mesmo|igual|repete|repetir)\b/.test(command)&&/\b(?:ontem|semana passada|mes passado|penultimo|de sempre|segunda|terca|quarta|quinta|sexta|sabado|domingo|dia \d)\b/.test(command));
+  if(pilot&&asksHistory&&!d.pendingKey&&(!memory||!pref.repeat||!consent.memoryAllowedAt))return {text:'Não tenho acesso ao histórico de compras para repetir esse pedido. Podemos montar um novo por aqui.'+menuHint(botData.menuUrl),source:'RULE'};
+  if(pilot&&asksHistory&&!d.pendingKey&&d.items.length)return {text:'Você já tem itens no carrinho. Quer continuar esse pedido ou começar de novo para repetir outro?',source:'RULE'};
+  if(pilot&&memory&&pref.repeat&&!d.pendingKey&&!d.items.length&&historicalRef){
+   const rows=await this.recentHistory(consent,pref.retentionDays);const matches=matchHistory(rows,historicalRef,timezone);
+   if(!matches.length)return {text:'Não encontrei um pedido concluído correspondente no histórico autorizado. O que você gostaria de pedir hoje?'+menuHint(botData.menuUrl),source:'RULE'};
+   if(matches.length===1)return this.restoreHistory(c,matches[0],store,botData.menuUrl,'Encontrei seu pedido anterior. Confira os itens:');
+   const shown=matches.slice(0,5);d.historyChoices=shown.map(r=>String(r._id));d.stage='historyChoice';d.quote=undefined;await this.save(c,d);
+   const labels=shown.map((r,i)=>`${i+1}. ${r.completedAt?civilDay(r.completedAt,timezone).split('-').reverse().join('/'):''} — ${r.items.slice(0,4).map(item=>`${item.quantity}× ${String(item.productName||'Produto').slice(0,60)}`).join(', ')}${r.items.length>4?' e outros':''}`);
+   return {text:'Encontrei alguns pedidos anteriores. Qual quer repetir?\n'+labels.join('\n')+(matches.length>5?'\nMostrei os cinco mais recentes; você pode indicar uma data mais específica.':''),source:'RULE'};
+  }
   if(pilot&&memory&&pref.repeat&&!d.pendingKey&&!d.items.length&&repeatRequest(text)){
    const row=await this.previousOrder(consent,pref.retentionDays);
    if(!row)return {text:'Não encontrei um pedido concluído disponível para repetir. Me diga o que gostaria de pedir hoje.'+menuHint(botData.menuUrl),source:'RULE'};
-   const saved:CheckoutItem[]=row.items.map((i:Order['items'][number])=>({productId:String(i.productId||''),quantity:i.quantity,addons:(i.addons||[]).map((a:Order['items'][number]['addons'][number])=>({groupId:String(a.groupId),addonId:String(a.addonId)}))}));
-   const products=await this.catalog(c.restaurantId,'',saved);const items=parseAiItems(saved,products);
-   if(!items)return {text:'Alguns itens do pedido anterior mudaram. Vamos montar um novo com as opções disponíveis?'+menuHint(botData.menuUrl),source:'RULE'};
-   d={items,suggestionDone:false};await this.save(c,d);return {text:'Encontrei seu último pedido concluído. Confira os itens:\n'+await this.prepare(c,d,store),source:'RULE'};
+   return this.restoreHistory(c,row,store,botData.menuUrl,'Encontrei seu último pedido concluído. Confira os itens:');
   }
+  if(pilot&&memory&&pref.repeat&&!d.pendingKey&&!d.items.length&&asksHistory)return {text:'Posso ajudar a repetir um pedido. Primeiro escolha o pedido anterior; depois podemos alterar os itens.',source:'RULE'};
   if(config.personalization&&!d.stage&&!d.items.length&&!d.pendingKey){const faq=faqReply(text,pref);if(faq&&!isFixedBotCommand(text))return {text:toneReply(faq,pref),source:'RULE'};}
   if(pilot&&d.items.length&&['fulfillment','payment'].includes(d.stage||'')&&d.checkoutChoices?.length&&!d.pendingKey){
    const nums=choiceNumbers(text);
@@ -298,6 +363,7 @@ export class WhatsappAiService implements OnModuleInit {
     if(!await this.enabled(c.restaurantId))return {text:'O atendimento automático foi alterado. Peça um atendente.',human:true};
     const live=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true},'aiDraft.pendingKey':key}).lean();if(!live)return {text:'A loja assumiu seu atendimento.',human:true};
     const order=await this.checkout.create(String(c.restaurantId),this.checkoutInput(c,d),undefined,key,'AI');
+    if(c.aiMilestones instanceof Set)c.aiMilestones.add('CONFIRMED');
     await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$addToSet:{activeOrderKeys:key}});
     // Keep an acknowledgement keyed to the quote; repeated CONFIRMAR never creates another order.
     const response=`Prontinho! 😊 Pedido #${order.orderNumber} enviado à loja. Total: ${aiMoney(order.totalCents??d.quote!.pricing.totalCents)}. Aguarde o aceite da equipe.
@@ -419,13 +485,15 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
   try{await this.messages.updateOne({restaurantId:c.restaurantId,conversationId:c._id,key:c.aiMessageKey,direction:'IN',aiSaleEvent:{$exists:false}},{$set:{aiSaleEvent:event,aiSaleProductId:productId}});}catch{this.logger.warn('IA: falha ao registrar indicador comercial');}
  }
  async salesStats(rid:Types.ObjectId){
-  const start=new Date(Date.now()-30*86400000);const [events,orders]=await Promise.all([
+  const start=new Date(Date.now()-30*86400000);const [events,orders,sessions,simulation]=await Promise.all([
    this.messages.aggregate([{$match:{restaurantId:rid,direction:'IN',createdAt:{$gte:start},aiSaleEvent:{$in:['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE']}}},{$group:{_id:'$aiSaleEvent',count:{$sum:1}}}]),
-   this.orders.aggregate([{$match:{restaurantId:rid,checkoutSource:'AI',createdAt:{$gte:start}}},{$project:{status:1,totalCents:1,hasSuggestion:{$ne:[{$ifNull:['$aiSuggestedProductId',null]},null]},suggestionValue:{$sum:{$map:{input:{$slice:[{$filter:{input:'$items',as:'i',cond:{$eq:[{$toString:'$$i.productId'},'$aiSuggestedProductId']}}},1]},as:'i',in:'$$i.unitPriceCents'}}}}},{$group:{_id:null,orders:{$sum:1},completed:{$sum:{$cond:[{$eq:['$status','COMPLETED']},1,0]}},cancelled:{$sum:{$cond:[{$in:['$status',['CANCELLED','REJECTED']]},1,0]}},completedTotalCents:{$sum:{$cond:[{$eq:['$status','COMPLETED']},'$totalCents',0]}},suggestedCompleted:{$sum:{$cond:[{$and:[{$eq:['$status','COMPLETED']},'$hasSuggestion']},1,0]}},suggestedGrossCents:{$sum:{$cond:[{$and:[{$eq:['$status','COMPLETED']},'$hasSuggestion']},'$suggestionValue',0]}}}}])
-  ]);const counts=Object.fromEntries(events.map((x:{_id:string;count:number})=>[x._id,x.count]));const o=orders[0]||{};return {days:30,offered:counts.OFFERED||0,accepted:counts.ACCEPTED||0,declined:counts.DECLINED||0,unavailable:counts.UNAVAILABLE||0,orders:o.orders||0,completed:o.completed||0,cancelled:o.cancelled||0,ticketCents:o.completed?Math.round(o.completedTotalCents/o.completed):null,suggestedCompleted:o.suggestedCompleted||0,suggestedGrossCents:o.suggestedGrossCents||0};
+   this.orders.aggregate([{$match:{restaurantId:rid,checkoutSource:'AI',createdAt:{$gte:start}}},{$project:{status:1,totalCents:1,hasSuggestion:{$ne:[{$ifNull:['$aiSuggestedProductId',null]},null]},suggestionValue:{$sum:{$map:{input:{$slice:[{$filter:{input:'$items',as:'i',cond:{$eq:[{$toString:'$$i.productId'},'$aiSuggestedProductId']}}},1]},as:'i',in:'$$i.unitPriceCents'}}}}},{$group:{_id:null,orders:{$sum:1},completed:{$sum:{$cond:[{$eq:['$status','COMPLETED']},1,0]}},cancelled:{$sum:{$cond:[{$in:['$status',['CANCELLED','REJECTED']]},1,0]}},completedTotalCents:{$sum:{$cond:[{$eq:['$status','COMPLETED']},'$totalCents',0]}},suggestedCompleted:{$sum:{$cond:[{$and:[{$eq:['$status','COMPLETED']},'$hasSuggestion']},1,0]}},suggestedGrossCents:{$sum:{$cond:[{$and:[{$eq:['$status','COMPLETED']},'$hasSuggestion']},'$suggestionValue',0]}}}}]),
+   this.messages.aggregate([{$match:{restaurantId:rid,direction:'IN',aiSessionStartedAt:{$gte:start}}},{$group:{_id:{conversation:'$conversationId',started:'$aiSessionStartedAt'},cart:{$max:{$cond:[{$in:['CART',{$ifNull:['$aiMilestones',[]]}]},1,0]}},checkout:{$max:{$cond:[{$in:['CHECKOUT',{$ifNull:['$aiMilestones',[]]}]},1,0]}},confirmed:{$max:{$cond:[{$in:['CONFIRMED',{$ifNull:['$aiMilestones',[]]}]},1,0]}},abandoned:{$max:{$cond:[{$in:['ABANDONED',{$ifNull:['$aiMilestones',[]]}]},1,0]}}}},{$group:{_id:'$_id.conversation',sessions:{$sum:1},cart:{$sum:'$cart'},checkout:{$sum:'$checkout'},confirmed:{$sum:'$confirmed'},abandoned:{$sum:{$cond:[{$and:[{$eq:['$abandoned',1]},{$eq:['$confirmed',0]}]},1,0]}}}},{$group:{_id:null,clients:{$sum:1},sessions:{$sum:'$sessions'},cart:{$sum:'$cart'},checkout:{$sum:'$checkout'},confirmed:{$sum:'$confirmed'},abandoned:{$sum:'$abandoned'}}}]),
+   this.usage.aggregate([{$match:{restaurantId:rid,kind:'SIMULATION',createdAt:{$gte:start}}},{$group:{_id:null,requests:{$sum:1},tokens:{$sum:{$add:['$inputTokens','$outputTokens']}},cost:{$sum:'$estimatedCostBrl'},unknown:{$sum:{$cond:[{$or:[{$ne:['$status','OK']},{$eq:['$estimatedCostBrl',null]}]},1,0]}}}}])
+  ]);const counts=Object.fromEntries(events.map((x:{_id:string;count:number})=>[x._id,x.count]));const o=orders[0]||{};const f=sessions[0]||{};const sim=simulation[0]||{};return {days:30,funnel:{sessions:f.sessions||0,clients:f.clients||0,cart:f.cart||0,checkout:f.checkout||0,confirmed:f.confirmed||0,abandoned:f.abandoned||0,conversion:f.sessions?f.confirmed/f.sessions:null},simulation:{requests:sim.requests||0,tokens:sim.tokens||0,estimatedCostBrl:sim.unknown?null:sim.cost||0},offered:counts.OFFERED||0,accepted:counts.ACCEPTED||0,declined:counts.DECLINED||0,unavailable:counts.UNAVAILABLE||0,orders:o.orders||0,completed:o.completed||0,cancelled:o.cancelled||0,ticketCents:o.completed?Math.round(o.completedTotalCents/o.completed):null,suggestedCompleted:o.suggestedCompleted||0,suggestedGrossCents:o.suggestedGrossCents||0};
  }
  async stats(rid?:string){
-  const month=dateKey().slice(0,7),start=new Date(`${month}-01T03:00:00.000Z`);const match:any={month};if(rid)match.restaurantId=new Types.ObjectId(rid);
+  const month=dateKey().slice(0,7),start=new Date(`${month}-01T03:00:00.000Z`);const match:any={month,kind:{$ne:'SIMULATION'}};if(rid)match.restaurantId=new Types.ObjectId(rid);
   const [usage,orders]=await Promise.all([
    this.usage.aggregate([{$match:match},{$group:{_id:{restaurant:'$restaurantId',conversation:'$conversationId'},requests:{$sum:1},audioRequests:{$sum:{$cond:[{$eq:['$kind','AUDIO']},1,0]}},audioSeconds:{$sum:'$audioSeconds'},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:{$cond:[{$eq:['$status','OK']},0,1]}},unpriced:{$sum:{$cond:[{$eq:['$estimatedCostBrl',null]},1,0]}}}},{$group:{_id:'$_id.restaurant',conversations:{$sum:1},requests:{$sum:'$requests'},audioRequests:{$sum:'$audioRequests'},audioSeconds:{$sum:'$audioSeconds'},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:'$unconfirmed'},unpriced:{$sum:'$unpriced'}}},{$lookup:{from:'restaurants',localField:'_id',foreignField:'_id',as:'store'}},{$project:{requests:1,audioRequests:1,audioSeconds:1,conversations:1,inputTokens:1,outputTokens:1,estimatedCostBrl:1,unconfirmed:1,unpriced:1,restaurantName:{$arrayElemAt:['$store.name',0]}}},{$sort:{requests:-1}},{$limit:200}]),
    this.orders.aggregate([{$match:{checkoutSource:'AI',createdAt:{$gte:start},...(rid?{restaurantId:new Types.ObjectId(rid)}:{})}},{$group:{_id:'$restaurantId',orders:{$sum:1},completed:{$sum:{$cond:[{$eq:['$status','COMPLETED']},1,0]}},receivedFeeCents:{$sum:{$cond:[{$and:[{$ne:[{$ifNull:['$developmentFeeReceivedAt',null]},null]},{$eq:[{$ifNull:['$developmentFeeRefundedAt',null]},null]}]},'$developmentFeeCents',0]}}}}])

@@ -4,12 +4,13 @@ import { Types } from 'mongoose';
 export class WeeklyFeeEntry {
   @Prop({ type: Types.ObjectId, required: true }) orderId!: Types.ObjectId;
   @Prop({ required: true }) orderNumber!: string;
-  @Prop({ enum: ['RECEIPT', 'REFUND'], required: true }) kind!: string;
+  @Prop({ enum: ['RECEIPT', 'REFUND', 'ACCRUAL'], required: true }) kind!: string;
   @Prop({ required: true, validate: Number.isSafeInteger }) amountCents!: number;
   @Prop({ required: true }) orderTotalCents!: number;
   @Prop({ required: true }) fulfillment!: string;
   @Prop({ required: true }) recordedAt!: Date;
-  @Prop({ type: Types.ObjectId, required: true }) actorId!: Types.ObjectId;
+  @Prop({ type: Types.ObjectId }) actorId?: Types.ObjectId;
+  @Prop() completedAt?: Date;
   @Prop({ default: '' }) note!: string;
 }
 const EntrySchema = SchemaFactory.createForClass(WeeklyFeeEntry);

@@ -299,6 +299,17 @@ export class NotificationsService implements OnModuleInit {
     }), true, false);
   }
 
+  async notifyMerchantOperationalAlert(restaurantId: string, stock: number, due: number, day: string, campaigns = 0) {
+    const rid = this.objectId(restaurantId);
+    const users = await this.users.find({ restaurantId: rid, role: Role.RESTAURANT_ADMIN, active: true, deletedAt: null }).lean();
+    return this.sendToUsers(users, 'orderStatus', () => ({
+      title: 'Menu Flow — Pendências da operação',
+      body: `${stock} insumos no mínimo ou abaixo; ${due} contas a vencer hoje ou vencidas; ${campaigns} campanhas planejadas pendentes. Confira a central.`,
+      tag: `merchant-alert-${restaurantId}-${day}`,
+      url: '/empresa/alertas',
+    }), true, false);
+  }
+
   private async notificationRecipients(restaurantId: string) {
     const rid = this.objectId(restaurantId);
     return this.users.find({

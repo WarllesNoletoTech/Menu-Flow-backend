@@ -65,11 +65,18 @@ export class WhatsappAiService implements OnModuleInit {
  }
  async diagnose(){
   const model=process.env.WHATSAPP_AI_MODEL?.trim()||'';const started=Date.now();
-  if(!this.ready())return {ok:false,model,elapsedMs:0,code:'configuration_missing'};
-  try{const result=await requestIntent(model,process.env.OPENAI_API_KEY!.trim(),JSON.stringify({request:'Quais produtos tem?',recent:[],products:[{id:'000000000000000000000001',name:'Hambúrguer teste',description:'',priceCents:1500,groups:[]}],currentCart:[]}));
-   if(result.intent.intent!=='SEARCH'||!result.intent.productIds.includes('000000000000000000000001'))throw new AiRequestError('unexpected_test_intent');
-   return {ok:true,model,elapsedMs:Date.now()-started,intent:result.intent.intent,inputTokens:result.inputTokens,outputTokens:result.outputTokens};
-  }catch(e){const failure=safeAiFailure(e);this.logger.warn(`IA diagnóstico: ${JSON.stringify(failure)}`);return {ok:false,model,elapsedMs:Date.now()-started,...failure};}
+  if(!this.ready())return {ok:false,structuredResponse:false,model,elapsedMs:0,code:'configuration_missing'};
+  // A specific price question removes the ambiguity between MENU and SEARCH.
+  const expectedProductId='000000000000000000000001';
+  try{
+   const result=await requestIntent(model,process.env.OPENAI_API_KEY!.trim(),JSON.stringify({request:'Quanto custa o Hambúrguer teste?',recent:[],products:[{id:expectedProductId,name:'Hambúrguer teste',description:'',priceCents:1500,groups:[]},{id:'000000000000000000000002',name:'Suco teste',description:'',priceCents:700,groups:[]}],currentCart:[]}));
+   const received=result.intent;
+   const productMatched=received.productIds.length===1&&received.productIds[0]===expectedProductId;
+   const ok=received.intent==='SEARCH'&&productMatched&&received.items.length===0;
+   const detail={ok,structuredResponse:true,model,elapsedMs:Date.now()-started,intent:received.intent,expectedIntent:'SEARCH',productMatched,inputTokens:result.inputTokens,outputTokens:result.outputTokens};
+   if(!ok){this.logger.warn(`IA diagnóstico: intenção=${received.intent} produtoCorreto=${productMatched}`);return {...detail,code:'unexpected_test_intent'};}
+   return detail;
+  }catch(e){const failure=safeAiFailure(e);this.logger.warn(`IA diagnóstico: ${JSON.stringify(failure)}`);return {ok:false,structuredResponse:false,model,elapsedMs:Date.now()-started,...failure};}
  }
  private async cartProducts(c:any,d:Draft){return this.catalog(c.restaurantId,'',d.items);}
  private summary(items:CheckoutItem[],products:AiProduct[]){return items.map(i=>{const p=products.find(x=>x.id===i.productId);return `${i.quantity}× ${p?.name||'Produto indisponível'}${i.addons?.length?' ('+i.addons.map(a=>p?.groups.find(g=>g.id===a.groupId)?.addons.find(x=>x.id===a.addonId)?.name||'adicional indisponível').join(', ')+')':''}${i.observation?' — '+i.observation:''}`;}).join('\n');}

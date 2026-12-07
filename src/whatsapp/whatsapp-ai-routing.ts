@@ -1,3 +1,4 @@
+import { commerceLanguage } from './whatsapp-language';
 import { estimatedAiCost } from './whatsapp-ai.logic';
 
 export const AI_MODELS = { luna:'gpt-6-luna', sol:'gpt-6.2-sol', astra:'gpt-6.2-astra' } as const;
@@ -12,7 +13,7 @@ export type RoutingContext={request:string;recent?:string[];cartSize?:number;can
 export type ModelUsage={total:number;sol:number;astra:number};
 // Classification is local, deterministic and uses no extra paid model call.
 export function complexity(ctx:RoutingContext):'SIMPLE'|'COMPLEX'|'EXCEPTIONAL' {
- const text=ctx.request.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+ const text=commerceLanguage(ctx.request);
  const edit=/\b(troc[aeor]|trocar|substitu\w*|retir[aeor]|remov\w*|corrig\w*|muda\w*|altera\w*|cancela\w*|em vez de|no lugar)\b/.test(text);
  const split=/\b(metade|meia|dois sabores|tres sabores|quatro sabores|1\/2|2 sabores)\b/.test(text);
  const conjunction=(text.match(/\b(e|mais|tambem|alem|com|sem)\b/g)||[]).length;

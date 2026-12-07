@@ -1,3 +1,4 @@
+import { coordinatesMap } from '../common/delivery-map';
 import { closeReason, isIdle, SESSION_IDLE_MS } from './whatsapp-session';
 import { safeVoiceError } from './whatsapp-audio';
 import { privacyCommand } from './whatsapp-personalization';
@@ -152,7 +153,8 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   async receive(payload: any) {
     if (payload?.object !== 'whatsapp_business_account' || !Array.isArray(payload.entry)) return;
-    for (const entry of payload.entry) for (const change of Array.isArray(entry.changes) ? entry.changes : []) {
+    for (const entry of payload.entry) for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+      if (!change || typeof change !== 'object') continue;
       if (!['messages', 'smb_message_echoes'].includes(change.field)) continue;
       const value = change.value; const phoneNumberId = value?.metadata?.phone_number_id;
       if (typeof phoneNumberId !== 'string') continue;
@@ -165,16 +167,17 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
       for (const status of Array.isArray(value.statuses) ? value.statuses : []) {
-        if (typeof status.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
+        if (typeof status?.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
         const previous = status.status === 'read' ? ['sending','sent','delivered','unknown'] : status.status === 'delivered' ? ['sending','sent','unknown'] : status.status === 'sent' ? ['sending','unknown'] : ['sending','sent','unknown'];
         await this.messages.updateOne({ restaurantId: connection.restaurantId, metaId: status.id, status: { $in: previous } }, { $set: { status: status.status, ...(status.status === 'failed' ? { error: `Falha de entrega Meta (${Number(status.errors?.[0]?.code) || 'sem código'}).` } : {}) } });
       }
       for (const message of Array.isArray(value.messages) ? value.messages : []) {
-        if (typeof message.id !== 'string' || message.id.length > 500 || !/^\d{8,15}$/.test(message.from || '')) continue;
+        if (typeof message?.id !== 'string' || !message.id || message.id.length > 500 || !/^\d{8,15}$/.test(message.from || '')) continue;
         const at = new Date(Number(message.timestamp) * 1000);
         if (!withinWindow(at) || !Number.isFinite(at.getTime())) continue;
         const mediaId = message.type === 'audio' && typeof message.audio?.id === 'string' && /^\d{1,40}$/.test(message.audio.id) ? message.audio.id : undefined;
-        const text = (mediaId ? '[Áudio recebido]' : message.type === 'text' ? message.text?.body : message.interactive?.button_reply?.id || message.interactive?.list_reply?.id) || '[Mensagem não textual: consulte o atendimento humano]';
+        const location = message.type === 'location' ? coordinatesMap(message.location?.latitude,message.location?.longitude) : undefined;
+        const text = (location || (mediaId ? '[Áudio recebido]' : message.type === 'text' ? message.text?.body : message.interactive?.button_reply?.id || message.interactive?.list_reply?.id)) || '[Mensagem não textual: consulte o atendimento humano]';
         if (typeof text !== 'string') continue;
         let c;
         const filter = { restaurantId: connection.restaurantId, phoneNumberId, customerPhone: message.from };
@@ -183,7 +186,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (!c) throw new ServiceUnavailableException();
         try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(mediaId?{mediaId,mediaKind:'audio'}:{}) }); }
         catch (error: any) { if (error.code !== 11000) throw error; await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at } }); continue; }
-        const name = value.contacts?.find((item: any) => item.wa_id === message.from)?.profile?.name;
+        const name = (Array.isArray(value.contacts) ? value.contacts : []).find((item: any) => item?.wa_id === message.from)?.profile?.name;
         await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at }, $set: { lastText: text.slice(0,300), ...(typeof name === 'string' ? { customerName: name.slice(0,100) } : {}) } });
         await this.connections.updateOne({ _id: connection._id }, { $set: { lastReceivedAt: new Date() } });
       }
@@ -191,7 +194,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async receiveEchoes(connection: any, value: any) {
     for (const echo of Array.isArray(value.message_echoes) ? value.message_echoes : []) {
-      if (typeof echo.id !== 'string' || !echo.id || echo.id.length > 500 || !/^\d{8,15}$/.test(echo.to || '')) continue;
+      if (typeof echo?.id !== 'string' || !echo.id || echo.id.length > 500 || !/^\d{8,15}$/.test(echo.to || '')) continue;
       const at = new Date(Number(echo.timestamp) * 1000);
       if (!Number.isFinite(at.getTime()) || !withinWindow(at)) continue;
       const text = echo.type === 'text' && typeof echo.text?.body === 'string' ? echo.text.body : '[Mensagem enviada pelo WhatsApp Business]';
@@ -334,7 +337,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if (track && !numericCheckout) reply = {text:await this.ai.track(c),source:'RULE'};
       else if (!audioFailure && !(stop || (fixed.human && !numericCheckout) || message.text.startsWith('[Mensagem não textual'))) {
         try { const aiReply=await this.ai.respond(c,message,store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'}; }
-        catch { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId}`);reply=numericCheckout?{text:'Não consegui confirmar essa opção agora. Pode escrever o nome do que escolheu? 😊',source:'FALLBACK'}:{...fixed,source:'FALLBACK'}; }
+        catch (error) { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId} tipo=${error instanceof Error?error.name:'unknown'}`);reply=numericCheckout?{text:'Não consegui confirmar essa opção agora. Pode escrever o nome do que escolheu? 😊',source:'FALLBACK'}:{text:'Não consegui processar sua mensagem agora. Pode repetir? Se preferir, diga “atendente” para falar com a equipe.',source:'FALLBACK'}; }
       }
       // Recheck after AI calls: a human takeover must suppress bot replies.
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();

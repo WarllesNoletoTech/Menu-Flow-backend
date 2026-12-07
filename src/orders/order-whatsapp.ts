@@ -1,3 +1,4 @@
+import { safeDeliveryMap } from '../common/delivery-map';
 import { BadRequestException } from "@nestjs/common";
 
 export type WhatsAppOrder = {
@@ -98,6 +99,7 @@ export function buildOrderWhatsAppMessage(
       `CEP ${address.zipCode ?? ""}`,
     );
     if (address.reference) lines.push(`Referência: ${address.reference}`);
+    const map = safeDeliveryMap(address.mapUrl); if(map) lines.push(`Localização: ${map}`);
   } else {
     lines.push("Modalidade: Retirada no estabelecimento");
     if (restaurant.address)

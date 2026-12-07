@@ -1,9 +1,22 @@
-import { AiProduct, aiMoney, checkoutCommand, variantOptions, expandCatalogAliases } from './whatsapp-ai.logic';
+import { AiProduct, aiMoney, checkoutCommand, variantOptions, expandCatalogAliases, productVariant, hasVariantChoices } from './whatsapp-ai.logic';
 export type ShownChoice={productId:string;label:string;groupId?:string;addonId?:string};
+// The catalog query is already bounded to 20 products. Keep the same list for display and numeric resolution.
+export function displayedProducts(products:AiProduct[]):AiProduct[]{
+ const variants=products.some(p=>!!productVariant(p));
+ const pizzas=products.length>0&&products.every(p=>/pizza/i.test(p.name)||/pizza/i.test(p.category||''));
+ return variantOptions(products).slice(0,variants||pizzas?20:4);
+}
+export function productChoiceQuestion(products:AiProduct[]):string{
+ const variants=hasVariantChoices(products);
+ if(variants&&products.every(p=>productVariant(p)?.includes(':')))return 'Qual volume ou peso você prefere?';
+ if(variants)return 'Qual tamanho você prefere?';
+ if(products.length>1&&products.every(p=>/pizza/i.test(p.name)||/pizza/i.test(p.category||'')))return 'Qual dessas pizzas você prefere?';
+ return 'Qual você prefere?';
+}
 // The numbers refer only to the exact options in the last visible reply.
 export function numberedOptions(products:AiProduct[],group?:AiProduct['groups'][number]):ShownChoice[]{
  if(group&&products.length===1)return group.addons.slice(0,5).map(a=>({productId:products[0].id,groupId:group.id,addonId:a.id,label:a.name}));
- return variantOptions(products).slice(0,4).map(p=>({productId:p.id,label:p.name}));
+ return displayedProducts(products).map(p=>({productId:p.id,label:p.name}));
 }
 export function choiceNumbers(text:string):number[]|null{
  const v=checkoutCommand(text).replace(/^(?:(?:quero|prefiro|escolho|pode ser|vai ser)\s+)?(?:a[s]?\s+|o[s]?\s+)?(?:(?:opcao|opcoes|numero|numeros)\s+)?/,'').replace(/\b(?:um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove)\b/g,w=>digits[w]||w);
@@ -18,12 +31,12 @@ export function resolveChoices(text:string,shown:ShownChoice[]){
  if(selected.length>1&&(!selected[0].groupId||selected.some(x=>x.groupId!==selected[0].groupId||x.productId!==selected[0].productId)))return [];
  return selected;
 }
-export function renderProductChoices(products:AiProduct[]){return variantOptions(products).slice(0,4).map((p,i)=>`${i+1}. ${p.name} — ${aiMoney(p.priceCents)}`).join('\n');}
+export function renderProductChoices(products:AiProduct[]){return displayedProducts(products).map((p,i)=>`${i+1}. ${p.name} — ${aiMoney(p.priceCents)}`).join('\n');}
 export function renderAddonChoices(group:AiProduct['groups'][number]){return group.addons.slice(0,5).map((a,i)=>`${i+1}. ${a.name}${a.priceCents?` (+${aiMoney(a.priceCents)})`:''}`).join('\n');}
 export function voiceRecoveryMessage(code:string){
  if(code==='audio_too_long'||code==='audio_too_large')return 'Esse áudio ficou grande demais. 😊 Pode mandar em partes de até 2 minutos ou escrever sua mensagem?';
- if(code==='audio_quota'||/^openai_audio_(401|403|404|429)$/.test(code)||code==='audio_disabled')return 'O reconhecimento de voz está indisponível agora. Pode me mandar por texto? Continuamos de onde paramos. 😊';
- return 'Não consegui ler esse áudio agora. 😊 Pode mandar outro áudio mais claro ou escrever? Continuamos seu atendimento por aqui.';
+ if(code==='audio_quota'||/^openai_audio_/.test(code)||/^meta_(?:media|download)_/.test(code)||code==='audio_disabled'||code==='transcription_unavailable')return 'O reconhecimento de voz está indisponível agora. Pode me mandar por texto? Continuamos de onde paramos. 😊';
+ return 'Não consegui ler esse áudio agora. 😊 Pode tentar enviar novamente ou escrever? Continuamos seu atendimento por aqui.';
 }
 
 // The explicit count before a product (not its weight, volume, or number of flavors).

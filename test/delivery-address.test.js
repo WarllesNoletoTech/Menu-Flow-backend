@@ -28,3 +28,5 @@ test('localidade retornada para CEP de outra cidade é recusada', () => {
   assert.equal(addressBelongsToRestaurant({ city:'Marabá', state:'PA' }, restaurant), false);
   assert.equal(addressBelongsToRestaurant({ city:'Redenção', state:'PA' }, restaurant), true);
 });
+
+test('delivery snapshot preserves approved map link without replacing textual address',()=>{const mapUrl='https://maps.app.goo.gl/ABC123';const input={zipCode:'68554-130',street:'Rua A',number:'1',neighborhood:'Centro',mapUrl};assert.equal(deliveryAddressSnapshot(input,restaurant).mapUrl,mapUrl);assert.equal(deliveryAddressSnapshot({...input,mapUrl:'https://evil.test'},restaurant).mapUrl,undefined);});

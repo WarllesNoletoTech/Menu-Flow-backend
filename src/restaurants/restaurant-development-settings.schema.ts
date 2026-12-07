@@ -28,6 +28,9 @@ export class RestaurantDevelopmentSettings {
 
   @Prop({ type: Object, default: undefined })
   aiBudget?: Record<string, unknown>;
+
+  @Prop({ type: String, enum: ['CONFIGURED','HYBRID','ECONOMY','ADVANCED','PREMIUM'], default: undefined })
+  aiModelMode?: string;
 }
 
 export const RestaurantDevelopmentSettingsSchema = SchemaFactory.createForClass(RestaurantDevelopmentSettings);

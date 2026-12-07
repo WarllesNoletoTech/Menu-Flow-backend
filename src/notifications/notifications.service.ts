@@ -395,6 +395,8 @@ export class NotificationsService implements OnModuleInit {
     if (!subscriptionIds.length) return 0;
     const response = await fetch('https://api.onesignal.com/notifications?c=push', {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
       headers: {
         Authorization: `Key ${this.oneSignalApiKey}`,
         'Content-Type': 'application/json',
@@ -408,7 +410,7 @@ export class NotificationsService implements OnModuleInit {
 
     const data = await response.json().catch(() => ({})) as OneSignalResponse;
     if (!response.ok) {
-      throw new Error(`OneSignal respondeu ${response.status}: ${JSON.stringify(data.errors || data)}`);
+      throw new Error(`OneSignal respondeu HTTP ${response.status}.`);
     }
     if (!data.id) {
       this.logger.warn(`OneSignal aceitou a requisição, mas não criou mensagem para os Subscription IDs informados.`);
@@ -422,6 +424,8 @@ export class NotificationsService implements OnModuleInit {
     if (!externalIds.length) return 0;
     const response = await fetch('https://api.onesignal.com/notifications?c=push', {
       method: 'POST',
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
       headers: {
         Authorization: `Key ${this.oneSignalApiKey}`,
         'Content-Type': 'application/json',
@@ -436,7 +440,7 @@ export class NotificationsService implements OnModuleInit {
 
     const data = await response.json().catch(() => ({})) as OneSignalResponse;
     if (!response.ok) {
-      throw new Error(`OneSignal respondeu ${response.status}: ${JSON.stringify(data.errors || data)}`);
+      throw new Error(`OneSignal respondeu HTTP ${response.status}.`);
     }
     if (!data.id) {
       this.logger.warn(`OneSignal aceitou a requisição por alias, mas não criou mensagem. Nenhuma inscrição válida foi encontrada.`);

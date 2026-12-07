@@ -1,3 +1,4 @@
+import { safeDeliveryMap } from '../common/delivery-map';
 import {
   BadRequestException,
   ConflictException,
@@ -140,6 +141,7 @@ export function deliveryAddressSnapshot(
       .trim()
       .toUpperCase(),
     reference: clean("reference", 160),
+    ...(safeDeliveryMap(address.mapUrl) ? { mapUrl: safeDeliveryMap(address.mapUrl)! } : {}),
   };
 }
 
@@ -482,6 +484,7 @@ export class OrdersService {
       });
 
     const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
+    const customerAddress = deliveryAddress && Object.fromEntries(Object.entries(deliveryAddress).filter(([key]) => key !== "mapUrl"));
     const needsChange =
       input.paymentMethod === "CASH" && Boolean(input.needsChange);
     const calculatedChangeCents = expectedChangeCents(
@@ -563,8 +566,8 @@ export class OrdersService {
         { restaurantId: rid, phone: input.phone.trim() },
         {
           $set: { name: input.customerName.trim(), lastOrderAt: new Date() },
-          ...(deliveryAddress
-            ? { $addToSet: { addresses: deliveryAddress } }
+          ...(customerAddress
+            ? { $addToSet: { addresses: customerAddress } }
             : {}),
           $inc: { orderCount: 1, totalSpent: totalCents / 100 },
         },

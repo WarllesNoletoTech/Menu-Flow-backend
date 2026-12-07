@@ -8,6 +8,8 @@ import { OrdersService, CheckoutInput, CheckoutItem } from '../orders/orders.ser
 import { WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { WhatsappAiUsage } from './whatsapp-ai.schema';
 import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redactAI, estimatedAiCost, aiLimit, AiProduct, checkoutCommand, parseCheckoutAddress, aiOid, affirmative, naturalName, categoryMatch, splitCategoryCorrection, nextAddressField, addressAnswer, variantKey, shortVariantReply, productVariant, variantOptions, hasVariantChoices, variantSearchTerm, isProductQuestion, expandCatalogAliases, catalogRelevance } from './whatsapp-ai.logic';
+import { AUDIO_MODEL, downloadVoice, transcribeVoice, voiceCost, VoiceError } from './whatsapp-audio';
+import { SESSION_IDLE_MS } from './whatsapp-session';
 import { requestIntent, AiRequestError, safeAiFailure } from './whatsapp-ai.provider';
 import { botReply, isFixedBotCommand, isGreeting, isMenuRequest, greetingReply, menuHint, publicMenuBase } from './whatsapp.logic';
 
@@ -25,8 +27,20 @@ export class WhatsappAiService implements OnModuleInit {
  async enabled(rid:Types.ObjectId){return Boolean((await this.settings.findById(rid).select('aiEnabled').lean())?.aiEnabled);}
  ready(){return !!process.env.OPENAI_API_KEY?.trim()&&!!process.env.WHATSAPP_AI_MODEL?.trim();}
  orderPilot(){return process.env.WHATSAPP_AI_ORDER_PILOT==='true';}
- async expectsNumber(c:any){if(!this.orderPilot()||!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&!!d.items?.length&&(!d.updatedAt||Date.now()-d.updatedAt<24*3600000)&&(d.stage==='change'||(d.stage==='address'&&nextAddressField(d.addressPartial)==='number'));}
+ async expectsNumber(c:any){if(!this.orderPilot()||!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&!!d.items?.length&&(!d.updatedAt||Date.now()-d.updatedAt<SESSION_IDLE_MS)&&(d.stage==='change'||(d.stage==='address'&&nextAddressField(d.addressPartial)==='number'));}
  private async save(c:any,draft:Draft|null,confirmedKey?:string){const filter={_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true}};if(draft)await this.conversations.updateOne({...filter,'aiDraft.pendingKey':{$exists:false}},{$set:{aiDraft:{...draft,updatedAt:Date.now()}}});else await this.conversations.updateOne({...filter,'aiDraft.pendingKey':confirmedKey||{$exists:false}},{$unset:{aiDraft:1}});}
+ async linkedOrders(c:any){
+  // Older deployments already used a tenant-scoped idempotency key with the conversation ID.
+  const prefix=`wa-ai:${String(c._id)}:`;
+  const keys=(Array.isArray(c.activeOrderKeys)?c.activeOrderKeys:[]).filter((k:unknown):k is string=>typeof k==='string'&&k.startsWith(prefix));
+  if(keys.length){const orders=await this.orders.find({restaurantId:c.restaurantId,checkoutSource:'AI',idempotencyKey:{$in:keys}}).select('idempotencyKey status').lean();return keys.map(k=>orders.find(o=>o.idempotencyKey===k)?.status||'UNKNOWN');}
+  if(c.sessionClosedAt||c.sessionCheckedAt)return [];
+  // One-time discovery of in-flight legacy AI orders (not old completed purchases).
+  const orders=await this.orders.find({restaurantId:c.restaurantId,checkoutSource:'AI',idempotencyKey:{$regex:`^${prefix}`},status:{$nin:['COMPLETED','CANCELLED','REJECTED']}}).select('idempotencyKey status').limit(100).lean();
+  const found=orders.map(o=>o.idempotencyKey).filter((k):k is string=>!!k);
+  if(found.length)await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$addToSet:{activeOrderKeys:{$each:found}}},{timestamps:false});
+  return orders.map(o=>o.status);
+ }
  async track(c:any){const row=await this.orders.findOne({restaurantId:c.restaurantId,phone:c.customerPhone}).sort({_id:-1}).select('orderNumber status').lean();return row?`Encontrei seu pedido! 😊 #${row.orderNumber} — ${statusLabel[row.status]||'Consulte a loja'}.`:'Não encontrei um pedido associado a este número nesta loja. Confira o link de acompanhamento do pedido ou peça um atendente.';}
  private async catalog(rid:Types.ObjectId,text:string,old:CheckoutItem[]=[],candidateIds:string[]=[]):Promise<AiProduct[]>{
   const cats=await this.categories.find({restaurantId:rid,active:true,archivedAt:{$exists:false}}).select('_id name').lean();const ids=[...new Set(old.map(i=>i.productId))];const correction=splitCategoryCorrection(text);const matching=catalogPattern([...new Set([...aiWords(correction.positive),...aiWords(expandCatalogAliases(correction.positive))])].slice(0,20));const scoped=cats.filter(x=>categoryMatch(correction.positive,x.name)&&!categoryMatch(correction.negative,x.name));
@@ -43,6 +57,20 @@ export class WhatsappAiService implements OnModuleInit {
   const context=!scoped.length&&remaining>found.length&&candidates.length?await this.products.find({...filter,_id:{$in:candidates}}).select(fields).sort({_id:1}).limit(remaining-found.length).lean():[];
   const docs=[...existing,...found,...context];
   return docs.map(p=>({id:String(p._id),name:p.name.slice(0,100),category:cats.find(x=>String(x._id)===String(p.categoryId))?.name||'',description:(p.description||'').slice(0,160),priceCents:price(p),groups:(p.addonGroups||[]).slice(0,10).map(g=>({id:String(g._id),name:g.name.slice(0,80),min:g.required?Math.max(1,g.min||0):g.min||0,max:g.max??1,mode:g.pricingMode,addons:g.addons.slice(0,30).map(a=>({id:String(a._id),name:a.name.slice(0,80),priceCents:a.priceCents??Math.round(a.price*100)}))}))}));
+ }
+ async transcribe(c:any,message:any,connection:any,token:string){
+  if(!this.ready()||!await this.enabled(c.restaurantId))throw new VoiceError('audio_disabled');
+  const day=dateKey(),month=day.slice(0,7),rid=c.restaurantId,key=`audio:${message.key}`;
+  const [daily,monthly,perChat]=await Promise.all([this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.countDocuments({restaurantId:rid,conversationId:c._id,day})]);
+  if(daily>=aiLimit(process.env.WHATSAPP_AI_DAILY_CALLS,200,10000)||monthly>=aiLimit(process.env.WHATSAPP_AI_MONTHLY_CALLS,3000,200000)||perChat>=aiLimit(process.env.WHATSAPP_AI_CONVERSATION_CALLS,20,100))throw new VoiceError('audio_quota');
+  const {bytes,seconds}=await downloadVoice(message.mediaId,connection.phoneNumberId,process.env.WHATSAPP_GRAPH_VERSION!,token);
+  // Reserve before a paid request. An uncertain/crashed request is not automatically repeated.
+  await this.usage.create({restaurantId:rid,conversationId:c._id,key,day,month,model:AUDIO_MODEL,kind:'AUDIO',audioSeconds:seconds});
+  try{
+   const text=await transcribeVoice(bytes,process.env.OPENAI_API_KEY!.trim());
+   await this.usage.updateOne({key},{$set:{status:'OK',estimatedCostBrl:voiceCost(seconds,Number(process.env.WHATSAPP_AI_USD_BRL))}});
+   return {text,seconds};
+  }catch(e){await this.usage.updateOne({key},{$set:{status:'UNCONFIRMED'}});throw e;}
  }
  private async infer(c:any,message:any,products:AiProduct[],old:CheckoutItem[],draft:Draft,selectedVariant?:string):Promise<any|null>{
   const model=process.env.WHATSAPP_AI_MODEL?.trim();if(!this.ready()||!model){this.logger.warn('IA: configuração ausente');return null;}const day=dateKey(),month=day.slice(0,7);const rid=c.restaurantId;
@@ -103,7 +131,7 @@ export class WhatsappAiService implements OnModuleInit {
   if(typeof message.text !== 'string')return null;
   const text: string = message.text.trim();
   const command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
-  if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>24*3600000){await this.save(c,null);d={items:[]};}
+  if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
   if(!this.ready() && !d.pendingKey && !d.items.length){if(isFixedBotCommand(text))return botReply(text,botData);this.logger.warn(`IA: configuração ausente loja=${c.restaurantId}`);return {text:`O atendimento inteligente está indisponível agora. Consulte o cardápio: ${botData.menuUrl} ou peça um atendente.`,source:'FALLBACK'};}
   if(pilot&&['novo pedido','quero fazer outro pedido','comecar de novo','reiniciar pedido'].includes(command)&&!d.pendingKey){await this.save(c,null);return {text:`Vamos começar um novo pedido! 😊 O que gostaria de pedir?${menuHint(botData.menuUrl)}`,source:'RULE'};}
   if(pilot&&['cancelar carrinho','cancelar meu carrinho','desistir','nao quero mais','cancelar o pedido','cancela o pedido'].includes(command)&&!d.pendingKey&&d.items.length){if(d.pendingKey)return {text:'Já existe uma confirmação em processamento. Peça um atendente antes de iniciar outro pedido.',human:true};await this.save(c,null);return {text:'Carrinho descartado. Nenhum novo pedido foi criado.'};}
@@ -116,6 +144,7 @@ export class WhatsappAiService implements OnModuleInit {
     if(!await this.enabled(c.restaurantId))return {text:'O atendimento automático foi alterado. Peça um atendente.',human:true};
     const live=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true},'aiDraft.pendingKey':key}).lean();if(!live)return {text:'A loja assumiu seu atendimento.',human:true};
     const order=await this.checkout.create(String(c.restaurantId),this.checkoutInput(c,d),undefined,key,'AI');
+    await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$addToSet:{activeOrderKeys:key}});
     // Keep an acknowledgement keyed to the quote; repeated CONFIRMAR never creates another order.
     const response=`Prontinho! 😊 Pedido #${order.orderNumber} enviado à loja. Total: ${aiMoney(order.totalCents??d.quote!.pricing.totalCents)}. Aguarde o aceite da equipe.
 Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
@@ -217,7 +246,7 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
  async stats(rid?:string){
   const month=dateKey().slice(0,7),start=new Date(`${month}-01T03:00:00.000Z`);const match:any={month};if(rid)match.restaurantId=new Types.ObjectId(rid);
   const [usage,orders]=await Promise.all([
-   this.usage.aggregate([{$match:match},{$group:{_id:{restaurant:'$restaurantId',conversation:'$conversationId'},requests:{$sum:1},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:{$cond:[{$eq:['$status','OK']},0,1]}},unpriced:{$sum:{$cond:[{$eq:['$estimatedCostBrl',null]},1,0]}}}},{$group:{_id:'$_id.restaurant',conversations:{$sum:1},requests:{$sum:'$requests'},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:'$unconfirmed'},unpriced:{$sum:'$unpriced'}}},{$lookup:{from:'restaurants',localField:'_id',foreignField:'_id',as:'store'}},{$project:{requests:1,conversations:1,inputTokens:1,outputTokens:1,estimatedCostBrl:1,unconfirmed:1,unpriced:1,restaurantName:{$arrayElemAt:['$store.name',0]}}},{$sort:{requests:-1}},{$limit:200}]),
+   this.usage.aggregate([{$match:match},{$group:{_id:{restaurant:'$restaurantId',conversation:'$conversationId'},requests:{$sum:1},audioRequests:{$sum:{$cond:[{$eq:['$kind','AUDIO']},1,0]}},audioSeconds:{$sum:'$audioSeconds'},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:{$cond:[{$eq:['$status','OK']},0,1]}},unpriced:{$sum:{$cond:[{$eq:['$estimatedCostBrl',null]},1,0]}}}},{$group:{_id:'$_id.restaurant',conversations:{$sum:1},requests:{$sum:'$requests'},audioRequests:{$sum:'$audioRequests'},audioSeconds:{$sum:'$audioSeconds'},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},estimatedCostBrl:{$sum:'$estimatedCostBrl'},unconfirmed:{$sum:'$unconfirmed'},unpriced:{$sum:'$unpriced'}}},{$lookup:{from:'restaurants',localField:'_id',foreignField:'_id',as:'store'}},{$project:{requests:1,audioRequests:1,audioSeconds:1,conversations:1,inputTokens:1,outputTokens:1,estimatedCostBrl:1,unconfirmed:1,unpriced:1,restaurantName:{$arrayElemAt:['$store.name',0]}}},{$sort:{requests:-1}},{$limit:200}]),
    this.orders.aggregate([{$match:{checkoutSource:'AI',createdAt:{$gte:start},...(rid?{restaurantId:new Types.ObjectId(rid)}:{})}},{$group:{_id:'$restaurantId',orders:{$sum:1},completed:{$sum:{$cond:[{$eq:['$status','COMPLETED']},1,0]}},receivedFeeCents:{$sum:{$cond:[{$and:[{$ne:[{$ifNull:['$developmentFeeReceivedAt',null]},null]},{$eq:[{$ifNull:['$developmentFeeRefundedAt',null]},null]}]},'$developmentFeeCents',0]}}}}])
   ]);
   const map=new Map(orders.map((o:any)=>[String(o._id),o]));return usage.map((u:any)=>{const o=map.get(String(u._id))||{};const complete=o.completed||0;return {...u,orders:o.orders||0,completed:complete,receivedFeeCents:o.receivedFeeCents||0,averageCostBrl:complete>0&&!u.unconfirmed&&!u.unpriced?u.estimatedCostBrl/complete:null,estimatedMarginBrl:!u.unconfirmed&&!u.unpriced?(o.receivedFeeCents||0)/100-u.estimatedCostBrl:null};});

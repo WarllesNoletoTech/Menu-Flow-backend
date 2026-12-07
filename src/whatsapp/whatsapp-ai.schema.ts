@@ -9,6 +9,8 @@ export class WhatsappAiUsage {
  @Prop({required:true}) month!:string;
  @Prop({required:true}) model!:string;
  @Prop({default:'RESERVED'}) status!:string;
+ @Prop({enum:['TEXT','AUDIO'],default:'TEXT'}) kind?:string;
+ @Prop({default:0}) audioSeconds?:number;
  @Prop({default:0}) inputTokens!:number;
  @Prop({default:0}) outputTokens!:number;
  @Prop({type:Number,default:null}) estimatedCostBrl!:number|null;

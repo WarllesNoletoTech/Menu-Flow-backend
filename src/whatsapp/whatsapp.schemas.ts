@@ -32,12 +32,18 @@ export class WhatsappConversation {
   @Prop() handoffRequestedAt?: Date;
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;
+  @Prop() lastProcessedIncomingAt?: Date;
+  @Prop() sessionClosedAt?: Date;
+  @Prop({ enum: ['INACTIVITY','ORDER_COMPLETED','ORDER_ENDED'] }) sessionClosedReason?: string;
+  @Prop({ type: [String], default: undefined }) activeOrderKeys?: string[];
+  @Prop() sessionCheckedAt?: Date;
   @Prop({ default: '' }) lastText!: string;
   @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
 WhatsappConversationSchema.index({ restaurantId: 1, phoneNumberId: 1, customerPhone: 1 }, { unique: true });
 WhatsappConversationSchema.index({ restaurantId: 1, updatedAt: -1 });
+WhatsappConversationSchema.index({ sessionClosedAt: 1, sessionCheckedAt: 1, restaurantId: 1 });
 WhatsappConversationSchema.index({ restaurantId: 1, human: 1, optedOut: 1, handoffRequestedAt: -1 });
 
 @Schema({ timestamps: true })
@@ -48,6 +54,10 @@ export class WhatsappMessage {
   @Prop({ enum: ['IN', 'OUT'], required: true }) direction!: string;
   @Prop({ required: true }) text!: string;
   @Prop() metaId?: string;
+  @Prop({ enum: ['audio'] }) mediaKind?: string;
+  @Prop({ select: false }) mediaId?: string;
+  @Prop() audioSeconds?: number;
+  @Prop({ enum: ['TRANSCRIBED','UNAVAILABLE'] }) transcriptionStatus?: string;
   @Prop({ default: 'pending' }) status!: string;
   @Prop({ default: '' }) controlReply!: string;
   @Prop({ enum: ['AI','RULE','FALLBACK','MANUAL'] }) source?: string;

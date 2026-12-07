@@ -17,7 +17,21 @@ export function checkoutLanguage(text:string):string {
  // Only unambiguous edits; preserve all other original lexical information.
  return v.replace(/^(?:qro|kero)\b/,'quero').replace(/^troca\b/,'trocar').replace(/^tira\b/,'tirar').replace(/^remove\b/,'remover').replace(/^muda\b/,'mudar');
 }
-export function casualGreeting(text:string):boolean {return /^(?:oi+|oie+|ola+|opa+|e ai|eae|eai|fala|salve|bom dia|boa tarde|boa noite)(?:[,! ]+(?:td bem|tudo bem|blz|beleza|tudo certo))?[!?., ]*$/.test(foldLanguage(text));}
+// Recognize entire social-only messages, including combined greetings. Do not swallow a request.
+const greetingWord = /^(?:oi+|oi+e+|ola+|opa+|e ai|eae|eai|fala|salve|bom dia|boa tarde|boa noite)(?= |$)/;
+const socialWord = /^(?:td bem|tudo bem|blz|beleza|tudo certo|como vai|como voce esta|como voces estao)(?= |$)/;
+export function casualGreeting(text:string):boolean {
+ let rest=foldLanguage(text).replace(/[👋😊🙂😁😄😀☺\uFE0F]/gu,' ').replace(/[!?.,;:]+/g,' ').replace(/\s+/g,' ').trim();
+ if(!rest||rest.length>160)return false;
+ let greeted=false;
+ while(rest){
+  const match=greetingWord.exec(rest)||(greeted?socialWord.exec(rest):null);
+  if(!match)return false;
+  if(greetingWord.test(rest))greeted=true;
+  rest=rest.slice(match[0].length).trim();
+ }
+ return greeted;
+}
 export function casualThanks(text:string):boolean {return /^(?:vlw|valeu|obg|obrigado|obrigada|brigado|brigada|agradecido|agradecida)(?:[, ]+(?:pela ajuda|pela atencao|viu))?[!?., ]*$/.test(foldLanguage(text));}
 export function casualHuman(text:string):boolean {return /^(?:chama|chame|me chama|me passa|passa|quero falar com|qro falar com|preciso falar com) (?:um |uma |o |a )?(?:atendente|responsavel|gerente|pessoa|humano|alguem da loja)(?: (?:pfv|pfvr|por favor))?[!?., ]*$/.test(foldLanguage(text));}
 // Product aliases are spelling/usage hints, not authorization to substitute products.

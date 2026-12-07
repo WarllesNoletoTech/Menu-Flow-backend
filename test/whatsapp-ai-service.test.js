@@ -40,7 +40,7 @@ test('pizza request never selects esfiha with same flavor, and size clarificatio
  const f={fetcher:async(url,opts)=>{calls.push(JSON.parse(JSON.parse(opts.body).input));return new Response(JSON.stringify({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(intent)}]}],usage:{input_tokens:10,output_tokens:5}}));}};
  await run(f,async()=>{process.env.WHATSAPP_AI_ORDER_PILOT='true';const ask=async(text)=>svc.respond({_id:'d'.repeat(24),restaurantId:rid},{key:'m'+calls.length,text},{},botData);
  const r=await ask('pizza calabresa');assert.match(r.text,/Média/);assert.match(r.text,/Grande/);assert.doesNotMatch(r.text,/R\$\s*10,00|Esfiha/);assert.ok(r.text.length<400);assert.equal(draft.items.length,0);
- intent={intent:'ASK',productIds:[medium],items:[]};const sized=await ask('média');assert.match(sized.text,/Qual sabor/);assert.doesNotMatch(sized.text,/Sabor 9|Grande/);assert.ok(sized.text.length<400);assert.match(calls.at(-1).recent[0],/pizza calabresa/);
+ intent={intent:'ASK',productIds:[medium],items:[]};const sized=await ask('média');assert.match(sized.text,/Qual sabor/);assert.match(sized.text,/Sabor 9/);assert.doesNotMatch(sized.text,/Grande/);assert.ok(sized.text.length<400);assert.match(calls.at(-1).recent[0],/pizza calabresa/);
  intent={intent:'CART',productIds:[medium],items:[{productId:medium,quantity:1,addons:[{groupId:gid,addonId:aid}],observation:''}]};const cart=await ask('calabresa');assert.match(cart.text,/entrega ou retirada/);assert.equal(draft.items[0].productId,medium);assert.equal(draft.items[0].addons[0].addonId,aid);
  });
 });

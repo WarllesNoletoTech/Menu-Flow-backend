@@ -1,0 +1,8 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {casualGreeting}=require('../dist/whatsapp/whatsapp-language');
+const {botReply,isGreeting,isFixedBotCommand}=require('../dist/whatsapp/whatsapp.logic');
+const bot={name:'Sabor da Praça Teste',menuUrl:'https://example.test/sabor',openingHours:[],open:true,deliveryEnabled:true,pickupEnabled:true};
+for(const message of ['Oie, boa noite!','Oie boa noite','Oiii, bom dia!!','Olá! Boa tarde, tudo bem?','Oiê, boa noite 😊','Opa, boa noite, blz?','E aí, bom dia!','Salve, boa tarde','Oi, como vai?','👋 Oie!','boa noite, oi','Oieee, tudo certo?','Oi, boa noite, tudo bem?'])test('greeting: '+message,()=>{assert.ok(casualGreeting(message));assert.ok(isGreeting(message));assert.ok(isFixedBotCommand(message));const result=botReply(message,bot);assert.match(result.text,/Como posso ajudar/);assert.match(result.text,/Sabor da Praça Teste/);assert.doesNotMatch(result.text,/Não encontrei/);});
+for(const message of ['Oie, boa noite! Quero uma pizza','Oi, vocês entregam?','Boa noite, quanto custa a pizza?','Olá, pix','Oi, cancelar pedido','Oi, confirmar','Boa noite, Rua A 12','Oi, sem troco','Bom dia, quero falar com atendente','Boa noite, 2','Oie, boa noite, manda uma coca','Oi, tudo bem? Quero um açaí','Boa noite, não quero mais','oi não','123','pix','boa noite pizza','oi 👎'])test('not a pure greeting: '+message,()=>{assert.equal(casualGreeting(message),false);assert.equal(isGreeting(message),false);});
+test('closed shop does not promise service',()=>assert.match(botReply('Oie, boa noite!',{...bot,open:false}).text,/sem receber pedidos/));

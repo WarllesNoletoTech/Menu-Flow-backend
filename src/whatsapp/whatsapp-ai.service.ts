@@ -12,7 +12,7 @@ import { effectiveLimits, installationLimits, parseBudget, quotaReached, summari
 import { AI_MODELS, effectiveAiMode, parseAiMode, routeModel, modelCost, type RoutingContext, type AiMode } from './whatsapp-ai-routing';
 import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redactAI, AiProduct, checkoutCommand, parseCheckoutAddress, aiOid, affirmative, naturalName, categoryMatch, splitCategoryCorrection, nextAddressField, addressAnswer, variantKey, shortVariantReply, productVariant, variantOptions, hasVariantChoices, variantSearchTerm, isProductQuestion, expandCatalogAliases, catalogRelevance, approximateCatalogScore, addonSignature } from './whatsapp-ai.logic';
 import { commerceLanguage, casualThanks } from './whatsapp-language';
-import { collectAddress, addressQuestions, locationQuestion, skipLocation } from './whatsapp-address';
+import { collectAddress, addressQuestions, locationQuestion, skipLocation, explicitAddressFragment } from './whatsapp-address';
 import { incomingMap } from '../common/delivery-map';
 import { AUDIO_MODEL, downloadVoice, transcribeVoice, voiceCost, VoiceError, safeVoiceError, opusDuration } from './whatsapp-audio';
 import { ShownChoice, choiceNumbers, numberedOptions, resolveChoices, renderProductChoices, displayedProducts, productChoiceQuestion, renderAddonChoices, quantityHint, exactAddonChoices, spokenDigits, splitOrderRequest } from './whatsapp-choice';
@@ -121,7 +121,7 @@ export class WhatsappAiService implements OnModuleInit {
  async enabled(rid:Types.ObjectId){return Boolean((await this.settings.findById(rid).select('aiEnabled').lean())?.aiEnabled);}
  ready(){return !!process.env.OPENAI_API_KEY?.trim()&&!!process.env.WHATSAPP_AI_MODEL?.trim();}
  orderPilot(){return process.env.WHATSAPP_AI_ORDER_PILOT==='true';}
- async expectsNumber(c:any){if(!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&(!d.updatedAt||Date.now()-d.updatedAt<SESSION_IDLE_MS)&&((['offer','memoryAddress','historyChoice'].includes(d.stage||''))||(d.stage==='choice'&&!!d.shownChoices?.length)||(this.orderPilot()&&!!d.items?.length&&((['fulfillment','payment'].includes(d.stage||'')&&!!d.checkoutChoices?.length)||d.stage==='change'||(d.stage==='address'&&['number','zipCode'].includes(nextAddressField(d.addressPartial)||'')))));}
+ async expectsNumber(c:any){if(!await this.enabled(c.restaurantId))return false;const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft').lean();const d=current?.aiDraft as unknown as Draft|undefined;return !!d&&!d.pendingKey&&(!d.updatedAt||Date.now()-d.updatedAt<SESSION_IDLE_MS)&&((['offer','memoryAddress','historyChoice'].includes(d.stage||''))||(d.stage==='choice'&&!!d.shownChoices?.length)||(this.orderPilot()&&!!d.items?.length&&((['fulfillment','payment'].includes(d.stage||'')&&!!d.checkoutChoices?.length)||d.stage==='change'||d.stage==='address')));}
  private usageScope(c:any,day:string){return {restaurantId:c.restaurantId,conversationId:c._id,...(c.sessionStartedAt?{createdAt:{$gte:new Date(c.sessionStartedAt)}}:{day})};}
 
  private async save(c:any,draft:Draft|null,confirmedKey?:string){const filter={_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true}};if(draft){const saved=await this.conversations.updateOne({...filter,'aiDraft.pendingKey':{$exists:false}},{$set:{aiDraft:{...draft,updatedAt:Date.now()}}});if((saved.matchedCount||saved.modifiedCount)&&c.aiMilestones instanceof Set){if(draft.items.length)c.aiMilestones.add('CART');if(draft.stage==='confirm'&&draft.quote)c.aiMilestones.add('CHECKOUT');}}else await this.conversations.updateOne({...filter,'aiDraft.pendingKey':confirmedKey||{$exists:false}},{$unset:{aiDraft:1}});}
@@ -311,7 +311,7 @@ export class WhatsappAiService implements OnModuleInit {
   if(pilot&&d.stage==='memoryAddress'&&!d.pendingKey){
    const nums=choiceNumbers(text);if(memory&&nums&&(nums.length!==1||![1,2].includes(nums[0])))return {text:'Escolha 1 para o endereço anterior ou 2 para informar outro.',source:'RULE'};
    const id=d.memoryOrderId;d.memoryOrderId=undefined;d.stage=undefined;d.memoryAddressAsked=true;await this.save(c,d);
-   if(memory&&id&&(acceptOffer(text)||nums?.[0]===1||/^(?:mesmo endereco|endereco anterior|usar o anterior|usar endereco anterior)$/.test(command))){const row=await this.previousOrder(consent,pref.retentionDays,true);const a=row?.address;if(row&&String(row._id)===id&&a&&a.city===store.city&&a.state===store.state){d.address=parseCheckoutAddress([a.zipCode,a.street,a.number,a.neighborhood,a.complement||''].join('|'),store.city||'',store.state||'')||undefined;d.memoryDerivedAddress=!!d.address;await this.save(c,d);}return {text:await this.prepare(c,d,store),source:'RULE'};}
+   if(memory&&id&&(acceptOffer(text)||nums?.[0]===1||/^(?:mesmo endereco|endereco anterior|usar o anterior|usar endereco anterior)$/.test(command))){const row=await this.previousOrder(consent,pref.retentionDays,true);const a=row?.address;if(row&&String(row._id)===id&&a&&a.city===store.city&&a.state===store.state){d.address=parseCheckoutAddress([a.zipCode||'',a.street,a.number,a.neighborhood,a.complement||''].join('|'),store.city||'',store.state||'')||undefined;d.memoryDerivedAddress=!!d.address;await this.save(c,d);}return {text:await this.prepare(c,d,store),source:'RULE'};}
    if(decline(text)||affirmative(text)||nums?.[0]===1||nums?.[0]===2||/^(?:novo endereco|outro endereco|informar outro endereco)$/.test(command))return {text:await this.prepare(c,d,store),source:'RULE'};
    d.stage='address';await this.save(c,d);
   }
@@ -429,22 +429,32 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
     const map=incomingMap(text);if(map){d.address.mapUrl=map;d.addressPartial={...d.address};}d.locationAsked=true;changed=true;
    }
    else if(d.fulfillment==='DELIVERY'&&/^(?:trocar|mudar|corrigir|alterar) (?:o )?endereco$/.test(command)){d.address=undefined;d.addressPartial=undefined;d.locationAsked=undefined;d.memoryAddressAsked=true;d.memoryDerivedAddress=undefined;changed=true;}
-   else if(d.fulfillment==='DELIVERY'&&(d.stage==='address'||/^endere[cç]o(?:\s|:)/i.test(text)||text.includes('|'))&&!isGreeting(text)&&!command.startsWith('pagamento ')&&!command.startsWith('nome ')&&!command.startsWith('troco ')&&command!=='sem troco'&&!['resumo','meu carrinho','ver carrinho','ver pedido','finalizar pedido','finalizar'].includes(command)){
+   else if(d.fulfillment==='DELIVERY'&&(d.stage==='address'||explicitAddressFragment(text)||text.includes('|'))&&!isGreeting(text)&&(!isFixedBotCommand(text)||!!choiceNumbers(text)||explicitAddressFragment(text))&&!command.startsWith('pagamento ')&&!command.startsWith('nome ')&&!command.startsWith('troco ')&&command!=='sem troco'&&!['resumo','meu carrinho','ver carrinho','ver pedido','finalizar pedido','finalizar'].includes(command)){
     const newAddress=!!d.address&&/^endere[cç]o(?:\s|:)/i.test(text);
     const collected=collectAddress(text,newAddress?{}:(d.addressPartial||d.address||{}),store.city||'',store.state||'');
     if(collected.error)return {text:collected.error+' '+(addressQuestions[nextAddressField(d.addressPartial)||'street']),source:'RULE'};
-    d.addressPartial=collected.partial;d.address=collected.address;d.locationAsked=undefined;
+    const addressChanged=['street','number','neighborhood'].some(k=>d.address?.[k]!==collected.partial[k]);
+    d.addressPartial=collected.partial;d.address=collected.address;if(addressChanged||newAddress)d.locationAsked=undefined;
     if(newAddress){d.memoryDerivedAddress=undefined;d.memoryAddressAsked=true;}
     // Collect fields without another catalog lookup or a paid model call; the final quote still revalidates the cart.
     const missing=nextAddressField(collected.partial);
     if(!d.address&&missing)return {text:await this.ask(c,d,'address',addressQuestions[missing]),source:'RULE'};
-    if(!d.address)return {text:await this.ask(c,d,'address','Não consegui validar o endereço completo. Confira rua, número, bairro e CEP ou peça um atendente.'),source:'RULE'};
-    if(!d.address.mapUrl)return {text:await this.ask(c,d,'location',locationQuestion),source:'RULE'};
+    if(!d.address)return {text:await this.ask(c,d,'address','Não consegui conferir o endereço. Podemos revisar a rua, o número e o bairro?'),source:'RULE'};
+    if(!d.address.mapUrl&&!d.locationAsked)return {text:await this.ask(c,d,'location',locationQuestion),source:'RULE'};
     changed=true;
    }
-   else if(d.stage==='location'&&d.fulfillment==='DELIVERY'&&!isFixedBotCommand(text)&&!command.startsWith('pagamento '))return {text:locationQuestion,source:'RULE'};
+   else if(d.stage==='location'&&d.fulfillment==='DELIVERY'&&!isFixedBotCommand(text)&&!command.startsWith('pagamento ')&&!command.startsWith('nome ')){
+    // Preserve the checkout state instead of looking up products for an acknowledgement.
+    if(affirmative(text))return {text:'Pode enviar por aqui mesmo, em Localização no menu de anexos. 📍 Se preferir, podemos seguir sem ela.',source:'RULE'};
+    return {text:locationQuestion,source:'RULE'};
+   }
    else if(command.startsWith('nome ')||d.stage==='name'&&!isFixedBotCommand(text)&&naturalName(text)){const name=naturalName(text);if(!name)return {text:'Qual é seu nome, por favor?'};d.customerName=name;changed=true;}
-   else if(command.startsWith('pagamento ')){const method=command.slice(10).toUpperCase();if(!Object.hasOwn(paymentLabel,method)||!await this.payments.exists({restaurantId:c.restaurantId,active:true,method}))return {text:'Essa forma de pagamento não está disponível. Qual outra forma de pagamento você prefere?'};d.paymentMethod=method;d.needsChange=method==='CASH'?undefined:false;d.changeForCents=undefined;changed=true;}
+   else if(d.stage==='payment'&&/^(?:cartao|no cartao|vou pagar no cartao|pago no cartao|maquininha)$/.test(command)){
+    const available=(await this.payments.find({restaurantId:c.restaurantId,active:true}).select('method').lean()).map(p=>p.method).filter(m=>m==='CREDIT_CARD'||m==='DEBIT_CARD');
+    if(!available.length)return {text:'A loja não aceita cartão no momento. Qual outra forma de pagamento prefere?',source:'RULE'};
+    return {text:await this.ask(c,d,'payment','Qual tipo de cartão?\n'+available.map((m,i)=>`${i+1}. ${paymentLabel[m]}`).join('\n'),available.map(m=>'pagamento '+m)),source:'RULE'};
+   }
+   else if(command.startsWith('pagamento ')){const method=command.slice(10).toUpperCase();if(!Object.hasOwn(paymentLabel,method)||!await this.payments.exists({restaurantId:c.restaurantId,active:true,method}))return {text:'Essa forma de pagamento não está disponível. Qual outra forma de pagamento você prefere?'};if(d.stage==='location')d.locationAsked=true;d.paymentMethod=method;d.needsChange=method==='CASH'?undefined:false;d.changeForCents=undefined;changed=true;}
    else if(command==='sem troco'||/^troco \d{1,6}([,.]\d{1,2})?$/.test(command)){if(d.paymentMethod!=='CASH')return {text:'Troco só se aplica ao pagamento em dinheiro.'};d.needsChange=command!=='sem troco';d.changeForCents=d.needsChange?Math.round(Number(command.slice(6).replace(',','.'))*100):undefined;changed=true;}
    else if(d.stage==='change'&&/^\d{1,6}([,.]\d{1,2})?$/.test(command)){d.needsChange=true;d.changeForCents=Math.round(Number(command.replace(',','.'))*100);changed=true;}
    else if(d.stage==='change'&&command==='nao'){d.needsChange=false;d.changeForCents=undefined;changed=true;}

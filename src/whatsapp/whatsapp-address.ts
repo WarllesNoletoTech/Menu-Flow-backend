@@ -1,34 +1,66 @@
 import { addressAnswer, nextAddressField, parseCheckoutAddress, checkoutCommand } from './whatsapp-ai.logic';
 import { spokenDigits } from './whatsapp-choice';
 import { incomingMap } from '../common/delivery-map';
-export const addressQuestions={street:'Qual é a rua ou avenida da entrega? Pode mandar o endereço completo de uma vez.',number:'Qual é o número? Se não tiver, pode dizer “sem número”.',neighborhood:'Qual é o bairro da entrega?',zipCode:'Qual é o CEP da entrega?'};
-export const locationQuestion='Agora, pode enviar a localização atual pelo WhatsApp (clipe → Localização) ou o link do Google Maps? Se não conseguir, diga “sem localização” para continuar.';
-export const skipLocation=(text:string)=>/^(?:nao|nao tenho|nao sei|nao consigo|sem localizacao|sem mapa|pular|continuar|nao consigo enviar|nao quero enviar|nao obrigado|nao obrigada|nao tenho localizacao|nao sei mandar|nao sei enviar)$/.test(checkoutCommand(text));
+export const addressQuestions={street:'Qual é a rua da entrega?',number:'Qual é o número da casa? Se não tiver, pode dizer “sem número”.',neighborhood:'Qual é o bairro?'};
+export const locationQuestion='Pode me enviar a localização da entrega aqui pelo WhatsApp? 📍 Toque em anexar (+ ou clipe) e em Localização. Se não conseguir, tudo bem, é só me avisar.';
+export const skipLocation=(text:string)=>/^(?:nao|nao tenho|nao sei|nao consigo|sem localizacao|sem mapa|pular|continuar|nao consigo enviar(?: a localizacao)?|nao quero enviar(?: a localizacao)?|nao obrigado|nao obrigada|nao tenho localizacao|nao sei mandar|nao sei enviar|nao consigo mandar(?: a localizacao)?|nao sei mandar localizacao|nao sei enviar localizacao|pode continuar|segue sem localizacao)$/.test(checkoutCommand(text));
 const fold=(s:string)=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
-/** Extract explicit fields, or consume a plain answer to the exact pending question. No fabricated CEP, city, or neighborhood. */
+const streetPrefix=/^(?:rua|r\.|avenida|av\.?|travessa|tv\.|alameda|rodovia|estrada)\s+/i;
+const label=/\b(bairro|n[uú]mero|n[º°]|nro\.?|complemento|ponto de refer[êe]ncia|refer[êe]ncia)\s*:?\s*/gi;
+const referencePrefix=/^(?:perto d[aeo]|ao lado d[aeo]|em frente|atr[aá]s d[aeo]|pr[oó]ximo|esquina|casa (?:azul|verde|branca|amarela|vermelha)|port[aã]o|bloco|apto|apartamento)\b/i;
+export const explicitAddressFragment=(text:string)=>streetPrefix.test(text.trim())||/^(?:endere[çc]o|bairro|n[uú]mero|n[º°]|complemento|refer[êe]ncia|ponto de refer[êe]ncia|cep)\b/i.test(text.trim())||referencePrefix.test(text.trim());
+/** Collect only supplied values; CEP is optional. Explicit fields can arrive in any order. */
 export function collectAddress(text:string,previous:Record<string,string>,city:string,state:string):{partial:Record<string,string>;address?:Record<string,string>;error?:string}{
- const partial={...previous};const field=nextAddressField(partial);const raw=text.trim();const map=incomingMap(raw);if(map)partial.mapUrl=map;
- const finish=()=>{const a=parseCheckoutAddress([partial.zipCode,partial.street,partial.number,partial.neighborhood,partial.complement||''].join('|'),city,state);return {partial,address:a?{...a,...(partial.reference?{reference:partial.reference}:{}),...(partial.mapUrl?{mapUrl:partial.mapUrl}:{})}:undefined};};
- const legacy=parseCheckoutAddress(raw.replace(/https?:\/\/[^\s<>]+/gi,'').trim(),city,state);if(legacy)return {partial:{...legacy,...(map?{mapUrl:map}:{})},address:{...legacy,...(map?{mapUrl:map}:{})}};
- if(raw.includes('|'))return {partial,error:'Não consegui identificar todos os campos. Pode mandar rua, número, bairro e CEP em texto normal.'};
- let s=raw.replace(/https?:\/\/[^\s<>]+/gi,'').replace(/^\s*(?:endere[çc]o|meu endere[çc]o)\s*:?\s*/i,'').trim();
+ const partial={...previous};const raw=text.trim();const map=incomingMap(raw);if(map)partial.mapUrl=map;
+ const finish=()=>{
+  // Reconfirm coordinates only if an already known street, number or neighborhood changes.
+  if(!map&&previous.mapUrl&&['street','number','neighborhood'].some(k=>previous[k]&&partial[k]!==previous[k]))delete partial.mapUrl;
+  const a=parseCheckoutAddress([partial.zipCode||'',partial.street,partial.number,partial.neighborhood,partial.complement||''].join('|'),city,state);
+  return {partial,address:a?{...a,...(partial.reference?{reference:partial.reference}:{}),...(partial.mapUrl?{mapUrl:partial.mapUrl}:{})}:undefined};
+ };
+ const legacy=parseCheckoutAddress(raw.replace(/https?:\/\/[^\s<>]+/gi,'').trim(),city,state);if(legacy){Object.assign(partial,legacy);return finish();}
+ if(raw.includes('|'))return {partial,error:'Não consegui entender esse trecho do endereço.'};
+ let s=raw.replace(/https?:\/\/[^\s<>]+/gi,'').replace(/^\s*(?:meu endere[çc]o|endere[çc]o)\s*:?\s*/i,'').replace(/^\s*(?:fica na|fica no|moro na|moro no|é na|e na|é no|e no)\s+/i,'').trim();
  if(!s)return finish();
- if(field==='number'&&/^(?:s\/?n|sem n[uú]mero)$/i.test(s)){partial.number='s/n';return finish();}
- s=s.replace(/\bsem n[uú]mero\b/gi,'s/n');
+ // A checkout question, uncertainty or acknowledgement is not an address.
+ const intent=checkoutCommand(s);
+ if(/^(?:nao sei|nao lembro|nao tenho certeza|vou ver|vou mandar|ja mando|pera(?: ai)?|aguarde|um momento|qual (?:o |a )?|quanto |como |onde |por que |cad[eê] |me diz |me fala )/.test(intent)||/\?$/.test(s))return finish();
+ s=s.replace(/\b(?:sem n[uú]mero|n[aã]o (?:tem|tenho) n[uú]mero|n[aã]o tem numera[çc][aã]o)\b/gi,'s/n').replace(/\bsem n[º°](?=\s|$|[,;])/gi,'s/n');
  const civilSuffix=s.match(/[,;\n]\s*([\p{L}][\p{L} .'-]+)\s*-\s*([A-Za-z]{2})(?=\s*[,;\n]|$)/u);if(civilSuffix){if(fold(civilSuffix[1])!==fold(city)||fold(civilSuffix[2])!==fold(state))return {partial:previous,error:`A loja entrega somente em ${city} - ${state}. Informe um endereço nessa cidade.`};s=s.replace(civilSuffix[0],'');}
  const explicitCity=s.match(/\b(?:cidade|munic[ií]pio)\s*:?\s*([^,;\n]+)(?=[,;\n]|$)/i);const explicitState=s.match(/\b(?:uf|estado)\s*:?\s*([a-z]{2})(?=[,;\n\s]|$)/i);
  if((explicitCity&&fold(explicitCity[1])!==fold(city))||(explicitState&&fold(explicitState[1])!==fold(state)))return {partial:previous,error:`A loja entrega somente em ${city} - ${state}. Informe um endereço nessa cidade.`};
  if(explicitCity)s=s.replace(explicitCity[0],'');if(explicitState)s=s.replace(explicitState[0],'');
  const cep=s.match(/\b(?:cep\s*:?\s*)?(\d{5}-?\d{3})\b/i);if(cep){partial.zipCode=cep[1];s=s.replace(cep[0],'');}
- // Explicit labelled fields can occur in any order, including in voice transcripts.
- const label=/\b(bairro|n[uú]mero|n[º°]|nro\.?|complemento|refer[êe]ncia|ponto de refer[êe]ncia)\s*:?\s*/gi;
- const matches=[...s.matchAll(label)];let leading=matches.length?s.slice(0,matches[0].index):s;
- for(let i=0;i<matches.length;i++){const m=matches[i],end=matches[i+1]?.index??s.length;const v=s.slice(m.index!+m[0].length,end).replace(/^[,;\s]+|[,;\s.]+$/g,'');const k=fold(m[1]);const key=k==='bairro'?'neighborhood':k.startsWith('n')?'number':k==='complemento'?'complement':'reference';const value=v.replace(/^(?:é|e)\s+/i,'');const accepted=key==='reference'||key==='complement'?value.slice(0,160):addressAnswer(key,value);if(accepted)partial[key]=accepted;}
- let parts=leading.split(/[,;\n]+/).map(x=>x.trim()).filter(Boolean);
- if(parts.length&& (parts.length>1||/^(?:rua|r\.|avenida|av\.|travessa|alameda|rodovia)\s+/i.test(parts[0]))){const m=parts[0].match(/^(.+?)\s+(\d+[a-z]?|s\/n|sem n[uú]mero)$/i);if(m&&!/^(?:rua|r\.|avenida|av\.|travessa|alameda|rodovia)$/i.test(m[1])&&!addressAnswer('number',parts[1]||''))parts=[m[1],m[2],...parts.slice(1)];}
- if(parts.length>=2){const n=addressAnswer('number',parts[1]);if(n&&addressAnswer('street',parts[0])){partial.street=parts[0];partial.number=n;if(parts[2]&&(!matches.some(m=>fold(m[1])==='bairro'))&&fold(parts[2])!==fold(city)&&fold(parts[2])!==fold(state)){const b=addressAnswer('neighborhood',parts[2]);if(b)partial.neighborhood=b;}}}
- else if(parts.length===1){const value=parts[0].replace(/^(?:rua|avenida)\s*:\s*/i,'').replace(/^(?:é|e)\s+/i,'');const expected=field;if(expected&&!(expected==='zipCode'&&cep)&&!(matches.length&&partial[expected]!==previous[expected])){const digits=expected==='number'||expected==='zipCode'?spokenDigits(value):null;const accepted=addressAnswer(expected,digits||value);if(accepted)partial[expected]=accepted;}}
- // Coordinates must be reconfirmed after edits to an already recorded textual address.
- if(!map&&previous.mapUrl&&['street','number','neighborhood','zipCode'].some(k=>previous[k]&&partial[k]!==previous[k]))delete partial.mapUrl;
+ const clean=(v:string)=>v.replace(/^[,;\s]+|[,;\s.]+$/g,'').replace(/^(?:é|e)\s+/i,'').trim();
+ const put=(key:string,value:string)=>{const v=clean(value);if(!v)return false;const accepted=key==='reference'||key==='complement'?v.slice(0,160):addressAnswer(key,key==='number'?(spokenDigits(v)||v):v);if(!accepted)return false;partial[key]=accepted;return true;};
+ // Segment explicit labels and leave any preceding unlabelled fields for contextual processing.
+ const matches=[...s.matchAll(label)];const leading=matches.length?s.slice(0,matches[0].index):s;
+ const remainder:string[]=[];
+ for(let i=0;i<matches.length;i++){
+  const m=matches[i],end=matches[i+1]?.index??s.length;const k=fold(m[1]);const key=k==='bairro'?'neighborhood':k.startsWith('n')?'number':k==='complemento'?'complement':'reference';
+  const values=s.slice(m.index!+m[0].length,end).split(/[,;\n]+/).map(clean).filter(Boolean);
+  if(key==='number'&&values[0]){const n=values[0].match(/^(\d+[a-z]?|s\/n)(?:\s+(.+))?$/i);if(n){put(key,n[1]);if(n[2])remainder.push(n[2]);}else put(key,values[0]);}
+  else if(values[0])put(key,values[0]);
+  remainder.push(...values.slice(1));
+ }
+ let parts=[...leading.split(/[,;\n]+/).map(clean).filter(Boolean),...remainder];
+ // A number followed by a neighborhood can be given in one reply without punctuation.
+ if(partial.street&&parts.length){const m=parts[0].match(/^(\d+[a-z]?|s\/n)\s+([\p{L}].+)$/iu);if(m&&!partial.neighborhood)parts=[m[1],m[2],...parts.slice(1)];}
+ // Recognize an explicitly named street followed by a number and neighborhood; avoid numbered street names.
+ if(parts.length===1&&streetPrefix.test(parts[0])){const m=parts[0].match(/^((?:rua|r\.|avenida|av\.?|travessa|tv\.|alameda|rodovia|estrada)\s+[\p{L}][\p{L} .'-]*?)\s+(\d+[a-z]?|s\/n)\s+([\p{L}].+)$/iu);if(m&&!/^(?:de|do|da|dos|das)\b/i.test(m[3]))parts=[m[1],m[2],m[3]];}
+ // Detect street + house number, but not a street called “Rua 7”.
+ if(parts.length){const m=parts[0].match(/^(.+?)\s+(\d+[a-z]?|s\/n)$/i);if(m&&!/^(?:rua|r\.|avenida|av\.?|travessa|tv\.|alameda|rodovia|estrada)$/i.test(m[1])&&!addressAnswer('number',parts[1]||'')&&(streetPrefix.test(parts[0])||!partial.street)&&!referencePrefix.test(parts[0]))parts=[m[1],m[2],...parts.slice(1)];}
+ for(const value of parts){
+  if(fold(value)===fold(city)||fold(value)===fold(state))continue;
+  if(referencePrefix.test(value)){put(/^(?:casa |port[aã]o|bloco|apto|apartamento)/i.test(value)?'complement':'reference',value);continue;}
+  if(streetPrefix.test(value)){put('street',value);continue;}
+  const digits=spokenDigits(value);if(digits&&/^\d{8}$/.test(digits)){partial.zipCode=digits;continue;}
+  if(put('number',value))continue;
+  const expected=nextAddressField(partial);
+  if(expected==='street'){put('street',value);continue;}
+  // With a known street, a nonnumeric fragment can supply the neighborhood even before the number.
+  if(!partial.neighborhood){put('neighborhood',value);continue;}
+  // Never overwrite known fields from an unlabelled, ambiguous fragment.
+ }
  return finish();
 }

@@ -471,7 +471,7 @@ export class OrdersService {
     }
     if (!input.customerName?.trim() || !input.phone?.trim())
       throw new BadRequestException("Nome e telefone são obrigatórios.");
-    if (input.fulfillment === "DELIVERY") this.validateAddress(input.address);
+    if (input.fulfillment === "DELIVERY") this.validateAddress(input.address, source);
 
     const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source);
     const { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents } = pricing;
@@ -942,8 +942,9 @@ export class OrdersService {
     );
   }
 
-  private validateAddress(address?: Record<string, string>) {
-    for (const field of ["zipCode", "street", "number", "neighborhood"])
+  private validateAddress(address: Record<string, string> | undefined, source: CheckoutSource) {
+    const requiredFields = source === "AI" ? ["street", "number", "neighborhood"] : ["zipCode", "street", "number", "neighborhood"];
+    for (const field of requiredFields)
       if (typeof address?.[field] !== "string" || !address[field].trim())
         throw new BadRequestException(
           "Preencha o endereço completo para entrega.",

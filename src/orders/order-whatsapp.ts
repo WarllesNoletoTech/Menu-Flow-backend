@@ -96,8 +96,8 @@ export function buildOrderWhatsAppMessage(
     if (address.complement) lines.push(`Complemento: ${address.complement}`);
     lines.push(
       `${address.city ?? ""} - ${address.state ?? ""}`,
-      `CEP ${address.zipCode ?? ""}`,
     );
+    if (address.zipCode) lines.push(`CEP ${address.zipCode}`);
     if (address.reference) lines.push(`Referência: ${address.reference}`);
     const map = safeDeliveryMap(address.mapUrl); if(map) lines.push(`Localização: ${map}`);
   } else {

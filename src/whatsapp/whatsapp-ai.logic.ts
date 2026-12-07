@@ -29,7 +29,7 @@ export function catalogPattern(words:string[]):RegExp|undefined {
 
 // Deterministic checkout replies: do not ask the model to guess personal/payment data.
 export function checkoutCommand(text:string){
- const v=checkoutLanguage(text);
+ const v=checkoutLanguage(text).replace(/\s+(?:por favor|pfv|pfvr|pff)$/,'').trim();
  if(/^(?:(?:quero|prefiro|pode ser|vai ser) (?:a |uma )?)?(?:entrega|delivery|entregar|para entrega|pra entrega|entregar em casa|entrega em casa|manda em casa|manda aqui|entrega aqui|entregar aqui|receber em casa)$/.test(v))return 'entrega';
  if(/^(?:(?:quero|prefiro|vou|pode ser) (?:a |uma )?)?(?:retirada|retirar|buscar|retirar na loja|buscar na loja|retirada no local|passar ai|buscar ai|vou buscar ai|pegar ai|retirar ai|buscar no local)$/.test(v))return 'retirada';
  const pay=v.replace(/^(?:vou pagar|quero pagar|pagar|pagamento|pode ser|vai ser)\s+(?:(?:no|na|com|em|por)\s+)?/,'').replace(/^(?:no|na|em|com)\s+/,'');
@@ -43,7 +43,7 @@ export function checkoutCommand(text:string){
 export function parseCheckoutAddress(text:string,city:string,state:string):Record<string,string>|null{
  const raw=text.trim().replace(/^endere[çc]o\s*:?\s*/i,'');
  const parts=raw.split('|').map(p=>p.trim());
- if(parts.length<4||parts.length>5||!/^\d{5}-?\d{3}$/.test(parts[0])||parts.slice(1,4).some(p=>!p||p.length>100)||!city.trim()||!state.trim()||(parts[4]||'').length>160)return null;
+ if(parts.length<4||parts.length>5||(parts[0]!==''&&!/^\d{5}-?\d{3}$/.test(parts[0]))||parts.slice(1,4).some(p=>!p||p.length>100)||!city.trim()||!state.trim()||(parts[4]||'').length>160)return null;
  return {zipCode:parts[0],street:parts[1],number:parts[2],neighborhood:parts[3],complement:parts[4]||'',city,state};
 }
 export function addonChoices(product:AiProduct){
@@ -61,7 +61,7 @@ export function naturalName(text:string){
 export function categoryWords(name:string){return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=4).map(w=>w.endsWith('ueres')?w.slice(0,-2):w.endsWith('s')?w.slice(0,-1):w);}
 export function categoryMatch(text:string,name:string){const words=new Set(categoryWords(expandCatalogAliases(text)));return categoryWords(expandCatalogAliases(name)).some(w=>words.has(w));}
 export function splitCategoryCorrection(text:string){const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();const m=v.match(/^(.*?)\s+(?:e\s+)?(?:nao|em vez de|ao inves de)\s+(.*)$/);return m?{positive:m[1],negative:m[2]}:{positive:v,negative:''};}
-export function nextAddressField(address:Record<string,string>={}){return (['street','number','neighborhood','zipCode'] as const).find(k=>!address[k]);}
+export function nextAddressField(address:Record<string,string>={}){return (['street','number','neighborhood'] as const).find(k=>!address[k]);}
 export function addressAnswer(field:string,text:string){const v=text.trim().replace(/[.!?]+$/g,'');if(!v||v.length>100)return null;if(field==='zipCode')return /^\d{5}-?\d{3}$/.test(v.replace(/^cep\s*:?\s*/i,''))?v.replace(/^cep\s*:?\s*/i,''):null;if(field==='number')return /^(?:n[º°o.]?\s*)?(?:\d+[a-zA-Z]?(?:[ /-]\d+)?|s\/?n|sem n[uú]mero)$/i.test(v)?v.replace(/^n[º°o.]?\s*/i,''):null;if(!/\p{L}/u.test(v)||casualThanks(v)||affirmative(v)||/^(?:nao|quero|cancelar|trocar|adicionar|pix|dinheiro|menu|oi|ola)\b/.test(checkoutCommand(v)))return null;return v.replace(field==='neighborhood'?/^bairro\s*:?\s*/i:/^endere[çc]o\s*:?\s*/i,'').trim()||null;}
 
 // Variant aliases are grounded in the catalog and only resolved when a product context exists.

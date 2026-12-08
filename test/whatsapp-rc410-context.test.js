@@ -1,3 +1,5 @@
+// Legacy routing regression: the RC3 AI-first route has dedicated tests.
+process.env.WHATSAPP_AI_FIRST='false';
 const test=require('node:test'),assert=require('node:assert/strict');
 const {burstWindow,burstStage,burstText,selectBurst,joinBurst,turnSnapshot,readTurnMemory,appendTurnMemory,MAX_BURST_MESSAGES}=require('../dist/whatsapp/whatsapp-turn-context');
 const {WhatsappService}=require('../dist/whatsapp/whatsapp.service');

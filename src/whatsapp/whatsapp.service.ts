@@ -401,7 +401,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (await this.messages.exists({key:`bot:${message.key}`,restaurantId:connection.restaurantId})) {
-      if(message.mediaKind==='audio'&&c.audioPromptKey&&connection.enabled&&!c.human&&!c.optedOut){const queued=await this.messages.findOne({key:`bot:${message.key}`,restaurantId:connection.restaurantId,conversationId:c._id,controlReply:'handoff'}).lean();if(queued)await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});}
+      if(connection.enabled&&!c.human&&!c.optedOut){const queued=await this.messages.findOne({key:`bot:${message.key}`,restaurantId:connection.restaurantId,conversationId:c._id,controlReply:'handoff'}).lean();if(queued)await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});}
       await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
     // Reopen only on a new customer message; explicit opt-out remains respected.
     const sentMs=new Date(message.sentAt).getTime();
@@ -456,13 +456,27 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const staleConfirmation=confirming&&arrivedBeforePrompt(message,prompt);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
       let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
-      if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo'},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
+      if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
       else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
-      else if (track && !numericCheckout) reply = {text:await this.ai.track(c),source:'RULE'};
+      else if (track && !numericCheckout && (command==='5' || process.env.WHATSAPP_AI_FIRST==='false' || !await this.ai.enabled(c.restaurantId))) reply = {text:await this.ai.track(c),source:'RULE'};
       else if (!(stop || (fixed.human && !numericCheckout) || message.text.startsWith('[Mensagem não textual'))) {
-        try { const aiReply=await this.ai.respond(c,message,store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'}; }
-        catch (error) { this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId} tipo=${error instanceof Error?error.name:'unknown'}`);reply=numericCheckout?{text:'Não consegui confirmar essa opção agora. Pode escrever o nome do que escolheu? 😊',source:'FALLBACK'}:{text:'Não consegui processar sua mensagem agora. Pode repetir? Se preferir, diga “atendente” para falar com a equipe.',source:'FALLBACK'}; }
+        try {
+          // Only a standalone first greeting in this session may send the configured attachments.
+          let aiInitialGreeting: boolean|undefined;
+          if(process.env.WHATSAPP_AI_FIRST!=='false'&&isGreeting(effectiveText)&&await this.ai.enabled(c.restaurantId)){
+            const prior=await this.messages.exists({restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT',key:{$regex:'^bot:'},createdAt:{$gte:c.sessionStartedAt},status:{$nin:['cancelled','failed']}});
+            aiInitialGreeting=!prior;
+          }
+          const aiReply=await this.ai.respond(c,{...message,aiInitialGreeting},store,botData); if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'};
+        }
+        catch (error) {
+          // Never replay a failed turn: it may already have persisted a cart or an order.
+          const code=(error as {code?:unknown}|null)?.code;
+          this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId} tipo=${error instanceof Error?error.name:'unknown'}${typeof code==='number'&&Number.isSafeInteger(code)?` codigo=${code}`:''}`);
+          // One handoff, using the existing persistent human takeover flow.
+          reply={text:'Vou encaminhar seu atendimento à equipe da loja para continuar por aqui.',human:true,source:'FALLBACK'};
+        }
       }
       // Recheck after AI calls: a human takeover must suppress bot replies.
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();

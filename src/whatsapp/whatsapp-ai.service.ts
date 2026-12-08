@@ -27,7 +27,7 @@ import { SESSION_IDLE_MS } from './whatsapp-session';
 import { requestIntent, AiRequestError, safeAiFailure } from './whatsapp-ai.provider';
 import { AGENT_MAX_STEPS, requestAgentStep, runAgent, validateConfiguration, mergePartialGroup, safeAgentAck, type AgentPlan, type AgentInput } from './whatsapp-agent';
 import { effectiveConfig, preferences, flags, privacyCommand, repeatRequest, decline, acceptOffer, historyAllowed, canRememberHistory, chooseSuggestion, faqReply, greetingPrefix, toneReply } from './whatsapp-personalization';
-import { botReply, isFixedBotCommand, isGreeting, isMenuRequest, greetingReply, menuHint, publicMenuBase } from './whatsapp.logic';
+import { botReply, isFixedBotCommand, isGreeting, isMenuRequest, greetingReply, menuHint, publicMenuBase, wantsHuman } from './whatsapp.logic';
 
 type HistoryOrder={_id:Types.ObjectId;completedAt?:Date;items:Order['items']};
 type PendingLine={productId:string;quantity:number;addons:NonNullable<CheckoutItem['addons']>;doneGroups:string[];groupId?:string;observation?:string};
@@ -232,8 +232,19 @@ export class WhatsappAiService implements OnModuleInit {
   d.pendingLine={productId:product.id,quantity,addons:[],doneGroups:[]};
   return this.advanceLine(c,d,product,store,botData.menuUrl);
  }
+ // Compatibility switch: only explicit false restores the former rules-first route.
+ aiFirstEnabled(){return process.env.WHATSAPP_AI_FIRST!=='false';}
  private agentEnabled(){return process.env.WHATSAPP_AI_AGENT_ENABLED!=='false';}
  private async infer(c:any,message:any,products:AiProduct[],old:CheckoutItem[],draft:Draft,selectedVariant?:string,semanticCatalogSample=false):Promise<AgentPlan|null>{
+  // A semantic pass is local to this turn; do not reserve/pay for the same input twice.
+  const cached=c.aiFirstPlan as {key:string;plan:AgentPlan}|undefined;
+  if(cached&&cached.key===message.key){
+   const plan=cached.plan;const allowed=new Set([...products.map(p=>p.id),...(plan.discoveredProducts||[]).map(p=>p.id)]);
+   const refs=[...plan.productIds,...plan.items.map(i=>(i as {productId?:string}|null)?.productId).filter(Boolean)];
+   if(refs.every(id=>typeof id==='string'&&allowed.has(id)))return plan;
+   // A broad first pass must never override the narrower backend choice scope.
+   return {intent:'CLARIFY',productIds:[],items:[]};
+  }
   const configured=process.env.WHATSAPP_AI_MODEL?.trim();const key=process.env.OPENAI_API_KEY?.trim();if(!this.ready()||!configured||!key){this.logger.warn('IA: configuração ausente');return null;}
   const rid=c.restaurantId;const context={request:message.text,cartSize:old.length,candidateCount:products.length};
   let firstModel:string|undefined;
@@ -393,8 +404,12 @@ export class WhatsappAiService implements OnModuleInit {
  async respond(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]){
   const config=await this.config(c.restaurantId);
   if(!config.enabled)return null;
-  const milestones=new Set<string>();const events=new Set<QualityCode>();const reply=await this.respondCore({...c,aiMessageKey:message.key,aiConfig:config,aiMilestones:milestones,aiQualityEvents:events,aiBotData:botData},message,store,botData);
+  const milestones=new Set<string>();const events=new Set<QualityCode>();const turn={...c,aiMessageKey:message.key,aiConfig:config,aiMilestones:milestones,aiQualityEvents:events,aiBotData:botData};
+  let reply=await this.respondCore(turn,message,store,botData);
   if(!reply)return reply;
+  // AI indicates a successful semantic interpretation; authoritative text/prices may still be rendered locally.
+  if(turn.aiFirstPlan&&reply.source!=='FALLBACK')reply={...reply,source:'AI',sendGreetingMenu:false};
+  else if(this.aiFirstEnabled()&&message.aiInitialGreeting===false&&reply.sendGreetingMenu)reply={...reply,sendGreetingMenu:false};
   if(reply.source==='FALLBACK')events.add('FALLBACK');
   if(message.key&&events.size){try{await this.messages.updateOne({restaurantId:c.restaurantId,conversationId:c._id,key:message.key,direction:'IN'},{$addToSet:{aiQualityEvents:{$each:[...events]}}});}catch{this.logger.warn('IA: falha ao registrar qualidade');}}
   if(c.sessionStartedAt&&message.key){try{await this.messages.updateOne({restaurantId:c.restaurantId,conversationId:c._id,key:message.key,direction:'IN'},{$set:{aiSessionStartedAt:new Date(c.sessionStartedAt)},$addToSet:{aiMilestones:{$each:[...milestones]}}});}catch{this.logger.warn('IA: falha ao registrar etapa da sessão');}}
@@ -409,6 +424,42 @@ export class WhatsappAiService implements OnModuleInit {
   const privacy=privacyCommand(text);
   if(privacy==='FORGET'){c.aiTurnMemory=undefined;c.aiTurnMemoryDisabled=true;await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1,aiTurnMemory:1}});if(!d.pendingKey&&(d.stage==='memoryAddress'||d.stage==='historyChoice'||d.memoryDerivedAddress)){d.stage=undefined;d.memoryOrderId=undefined;d.historyChoices=undefined;d.memoryAddressAsked=true;d.memoryDerivedAddress=undefined;d.address=undefined;d.addressPartial=undefined;d.locationAsked=undefined;d.quote=undefined;await this.save(c,d);}return {text:'Tudo bem. Não vou reutilizar seus pedidos e preferências anteriores. Os registros comerciais necessários continuam separados. Como posso ajudar?',source:'RULE'};}
   if(privacy==='ALLOW'){if(!memory)return {text:'A memória de pedidos não está disponível nesta loja.',source:'RULE'};await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryAllowedAt:new Date()}});return {text:'Combinado! Posso consultar seus pedidos concluídos nesta loja para facilitar o atendimento. Você pode pedir para esquecer essas preferências a qualquer momento. O que gostaria de pedir?',source:'RULE'};}
+  // Keep mandatory controls and sensitive checkout data local. The model never authorizes a purchase.
+  // A first standalone greeting (or explicit resume) is the sole commercial greeting shortcut.
+  const initialGreeting=isGreeting(text)&&!d.stage&&!d.items.length&&message.aiInitialGreeting!==false;
+  const explicitControl=wantsHuman(text)&&!choiceNumbers(text)||['sair','parar','stop','menu','inicio'].includes(command);
+  const localCheckout=message.aiSafetyReview===true||!!d.pendingKey||!!choiceNumbers(text)||!!incomingMap(text)||explicitAddressFragment(text)||/^(?:nome\b|meu nome\b|endere[cç]o\b)/i.test(text)||!!checkoutFacts(text)&&!!d.items.length||
+   !!d.items.length&&(['name','address','location','payment','change'].includes(d.stage||'')&&!operationalQuestion(text)&&!conversationalQuestion(text)||['entrega','retirada','sem troco'].includes(command)||/^(?:pagamento |troco )/.test(command)||d.stage==='confirm'&&(orderAuthorization(text)||/^confirmar\s+[a-f0-9]{8}$/.test(command))||!!d.cartEditProposal&&affirmative(text)||!!d.agentProposal&&affirmative(text));
+  if(this.aiFirstEnabled()&&!initialGreeting&&!explicitControl&&!localCheckout){
+   if(!this.ready())return {text:'Vou encaminhar seu atendimento à equipe da loja para continuar por aqui.',human:true,source:'FALLBACK'};
+   // Resolve the actual store catalog before interpretation, retaining cart and pending choice IDs.
+   // The explicit checkout suffix is processed locally, not sent as payment data to the model.
+   const orderPart=orderWithCheckout(text)?.order||text;
+   const query=d.stage==='choice'&&d.pendingRequest?`${d.pendingRequest} ${orderPart}`:orderPart;
+   const exact=await this.namedProducts(c.restaurantId,catalogMentions(orderPart));
+   const live=await this.catalog(c.restaurantId,query,d.items,[...(d.candidateIds||[]),...(d.pendingLine?[d.pendingLine.productId]:[])]);
+   const products=[...new Map([...live,...exact.map(x=>x.product)].map(p=>[p.id,p])).values()];
+   let semanticSample=false;
+   if(!products.length&&!d.stage&&!d.items.length){products.push(...await this.catalog(c.restaurantId,'quais produtos tem?',[],[]));semanticSample=!!products.length;}
+   const plan=await this.infer(c,{...message,text:orderPart},products,d.items,d,undefined,semanticSample);
+   if(!plan)return {text:'Vou encaminhar seu atendimento à equipe da loja para continuar por aqui.',human:true,source:'FALLBACK'};
+   c.aiFirstPlan={key:message.key,plan};
+   // Give the model priority for social and informational messages. Explicit purchase/edit evidence
+   // still protects the cart from a misclassification; the original validators remain authoritative.
+   const request=catalogMentions(orderPart);
+   const commercial=request.some(m=>m.purpose==='purchase')||isCartEdit(text)||!!orderWithCheckout(text)||!!explicitOrderClauses(text)||!!d.pendingLine;
+   const safeInfo=['GREETING','THANKS','WAIT','HOURS','DELIVERY','PAYMENT_INFO','TRACK'].includes(plan.intent);
+   const infoIntent=operationalQuestion(text);
+   const clearInfo=infoIntent===plan.intent||casualGreeting(text)&&plan.intent==='GREETING'||casualThanks(text)&&plan.intent==='THANKS'||casualWait(text)&&plan.intent==='WAIT';
+   if(safeInfo&&(!commercial&&!request.length&&!d.stage&&!d.items.length&&!infoIntent||clearInfo)){
+    if(plan.intent==='GREETING'&&!d.stage&&!d.items.length)return {text:plan.social||conversationalReply('GREETING',d)!,source:'AI',sendGreetingMenu:false};
+    const answer=await this.informationalReply(plan.intent,c,d,botData,text,'AI',plan.question,plan.social);
+    if(answer)return {...answer,sendGreetingMenu:false};
+   }
+   if(plan.intent==='HUMAN'&&!commercial)return {...botReply('atendente',botData),source:'AI'};
+   if(plan.intent==='MENU'&&!commercial&&!d.items.length&&!d.stage)return {...botReply('1',botData),source:'AI',sendGreetingMenu:false};
+  }
+  if(c.aiFirstPlan&&['acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command))return {text:await this.track(c),source:'AI'};
   // Handle complete, explicit combined checkout statements before address/name capture or AI inference.
   // No model call and no order creation here; all changes require a fresh quote and confirmation.
   if(pilot&&d.items.length&&!d.pendingKey&&!d.pendingLine&&!d.cartEditProposal&&!d.agentProposal&&!d.reviewingCart&&d.stage!=='historyChoice'&&process.env.WHATSAPP_AI_CONTEXTUAL_CHECKOUT!=='false'){

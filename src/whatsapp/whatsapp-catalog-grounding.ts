@@ -38,7 +38,8 @@ const escape=(v:string)=>v.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 /** Anchored, bounded literal-name lookup, independent of category, featured order or first page. */
 export function exactCatalogPattern(mentions:readonly CatalogMention[]):RegExp|undefined {
  if(!mentions.length)return undefined;
- const alternatives=mentions.slice(0,3).map(m=>Array.from(m.key).map(ch=>accents[ch]||(ch==='.'?'[.,]':escape(ch))).join('[\\s_\\-\\u2010-\\u2015]*'));
+ // Use literal Unicode range: MongoDB PCRE2 rejects JavaScript \u escapes. Hyphen last is literal.
+ const alternatives=mentions.slice(0,3).map(m=>Array.from(m.key).map(ch=>accents[ch]||(ch==='.'?'[.,]':escape(ch))).join('[\\s_‐-―-]*'));
  return new RegExp('^\\s*(?:'+alternatives.join('|')+')\\s*$','i');
 }
 export function exactCatalogMatches<T extends {id:string;name:string}>(mentions:readonly CatalogMention[],products:readonly T[]){

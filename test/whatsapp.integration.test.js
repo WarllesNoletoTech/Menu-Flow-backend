@@ -1,3 +1,5 @@
+// Legacy routing regression: the RC3 AI-first route has dedicated tests.
+process.env.WHATSAPP_AI_FIRST='false';
 // Run against a disposable database: WHATSAPP_TEST_MONGODB_URI=mongodb://... npm test
 const test=require('node:test');const assert=require('node:assert/strict');const crypto=require('node:crypto');
 const {Module,ValidationPipe}=require('@nestjs/common');const {NestFactory}=require('@nestjs/core');const {ConfigModule}=require('@nestjs/config');const {MongooseModule,getModelToken}=require('@nestjs/mongoose');const {JwtService}=require('@nestjs/jwt');

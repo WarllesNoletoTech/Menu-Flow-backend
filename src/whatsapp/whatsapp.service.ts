@@ -1,3 +1,5 @@
+import { configuredGreetingMenu, parseGreetingMenu, greetingMenuKey, greetingMenuLabel, greetingMenuPayload, greetingDelivered, GreetingMenuType, GreetingAttachment, GreetingUpload, UploadedGreetingMenu, greetingLimit, validateGreetingLimit, listGreetingMenus, activeGreetingMenus, attachmentId, sameAttachment, isUploaded, uploadedTotal, ensureGreetingCapacity, validateGreetingUpload, uploadedGreetingPayload, MAX_GREETING_TOTAL_BYTES } from './whatsapp-greeting-menu';
+import { randomUUID } from 'node:crypto';
 import { burstWindow, burstStage, burstText, selectBurst, joinBurst, arrivedBeforePrompt, MAX_BURST_MESSAGES } from './whatsapp-turn-context';
 import { coordinatesMap } from '../common/delivery-map';
 import { closeReason, isIdle, SESSION_IDLE_MS } from './whatsapp-session';
@@ -10,7 +12,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
-import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES } from './whatsapp.logic';
+import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES, isGreeting } from './whatsapp.logic';
 import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
 
 class MetaRecipientNotAllowedException extends BadRequestException {}
@@ -49,7 +51,41 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private ensureReady() { if (!this.readiness().ready) throw new ServiceUnavailableException('O administrador precisa concluir a configuração do WhatsApp no servidor.'); }
   private publicConnection(c: any) {
-    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), coexistence: c?.coexistence === true, connectionSource: c?.connectionSource || 'manual', wabaId: c?.wabaId || '', phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, ...messageTemplates(c), defaultMessages: DEFAULT_MESSAGES, verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
+    return { connected: Boolean(c?.phoneNumberId && c?.verifiedAt), coexistence: c?.coexistence === true, connectionSource: c?.connectionSource || 'manual', wabaId: c?.wabaId || '', phoneNumberId: c?.phoneNumberId || '', displayPhone: c?.displayPhone || '', enabled: c?.enabled === true, ...messageTemplates(c), greetingMenuType:configuredGreetingMenu(c)?.type||'none', greetingMenuUrl:configuredGreetingMenu(c)?.url||'', ...this.greetingConfig(c), defaultMessages: DEFAULT_MESSAGES, verifiedAt: c?.verifiedAt, lastReceivedAt: c?.lastReceivedAt, lastError: c?.lastError || '' };
+  }
+  private greetingConfig(c:any){return {greetingMenuLimit:greetingLimit(c?.greetingMenuLimit),greetingMenus:listGreetingMenus(c),greetingMenuBytes:uploadedTotal(listGreetingMenus(c)),greetingMenuTotalLimit:MAX_GREETING_TOTAL_BYTES};}
+  private greetingRevision(c:any){return c.greetingMenuRevision===undefined?{greetingMenuRevision:{$exists:false}}:{greetingMenuRevision:c.greetingMenuRevision};}
+  async setGreetingLimit(id:string,value:unknown){
+    const rid=this.oid(id);if(!await this.restaurants.exists({_id:rid}))throw new NotFoundException('Loja não encontrada.');
+    let limit:number;try{limit=validateGreetingLimit(value);}catch(error){throw new BadRequestException((error as Error).message);}
+    await this.connections.updateOne({restaurantId:rid},{$set:{greetingMenuLimit:limit},$inc:{greetingMenuRevision:1},$setOnInsert:{restaurantId:rid,enabled:false}},{upsert:true,setDefaultsOnInsert:false});
+    return this.greetingConfig(await this.connections.findOne({restaurantId:rid}).lean());
+  }
+  async uploadGreetingFile(id:string,file:GreetingUpload){
+    const rid=this.oid(id);const c=await this.connections.findOne({restaurantId:rid}).lean();if(!c?.verifiedAt)throw new BadRequestException('Conecte o WhatsApp primeiro.');
+    const menus=listGreetingMenus(c);let menu:UploadedGreetingMenu;
+    try{menu=validateGreetingUpload(file,randomUUID().replace(/-/g,''));ensureGreetingCapacity(menus,greetingLimit(c.greetingMenuLimit),menu);}catch(error){throw new BadRequestException((error as Error).message);}
+    const result=await this.connections.updateOne({_id:c._id,restaurantId:rid,...this.greetingRevision(c)},{$set:{greetingMenus:[...menus,menu],[`greetingMenuBlobs.${menu.fileId}`]:file.buffer.toString('base64')},$inc:{greetingMenuRevision:1}});
+    if(!result.modifiedCount)throw new ConflictException('Configuração alterada. Atualize a página e tente novamente.');
+    return this.greetingConfig(await this.connections.findOne({restaurantId:rid}).lean());
+  }
+  async removeGreetingFile(id:string,fileId:string){
+    const rid=this.oid(id);if(!/^(?:legacy|[a-f0-9]{32})$/.test(fileId))throw new BadRequestException('Arquivo inválido.');
+    const c=await this.connections.findOne({restaurantId:rid}).lean();if(!c)throw new NotFoundException('Loja não encontrada.');
+    const menus=listGreetingMenus(c);if(!menus.some(m=>attachmentId(m)===fileId))throw new NotFoundException('Arquivo não encontrado.');
+    const result=await this.connections.updateOne({_id:c._id,restaurantId:rid,...this.greetingRevision(c)},{$set:{greetingMenus:menus.filter(m=>attachmentId(m)!==fileId),...(fileId==='legacy'?{greetingMenuType:'none',greetingMenuUrl:''}:{})},$inc:{greetingMenuRevision:1},...(fileId==='legacy'?{}:{$unset:{[`greetingMenuBlobs.${fileId}`]:1}})});
+    if(!result.modifiedCount)throw new ConflictException('Configuração alterada. Atualize a página e tente novamente.');
+    return this.greetingConfig(await this.connections.findOne({restaurantId:rid}).lean());
+  }
+  private async uploadGreetingToMeta(connection:any,menu:UploadedGreetingMenu,token:string){
+    // Recheck tenant/number/current quota and file membership before accessing private bytes.
+    const current=await this.connections.findOne({_id:connection._id,restaurantId:connection.restaurantId,phoneNumberId:connection.phoneNumberId}).select('+greetingMenuBlobs').lean();
+    if(!current?.enabled||!activeGreetingMenus(current).some(m=>sameAttachment(m,menu)))throw new BadRequestException('Cardápio alterado ou desativado.');
+    const encoded=current.greetingMenuBlobs?.[menu.fileId];if(typeof encoded!=='string')throw new BadRequestException('Arquivo não encontrado.');
+    const bytes=Buffer.from(encoded,'base64');if(bytes.length!==menu.size)throw new BadRequestException('Arquivo inválido.');
+    const body=new FormData();body.set('messaging_product','whatsapp');body.set('type',menu.mime);body.set('file',new Blob([new Uint8Array(bytes)],{type:menu.mime}),menu.name);
+    let response:Response;try{response=await fetch(`https://graph.facebook.com/${process.env.WHATSAPP_GRAPH_VERSION}/${connection.phoneNumberId}/media`,{method:'POST',headers:{Authorization:`Bearer ${token}`},body,signal:AbortSignal.timeout(20000),redirect:'error'});}catch{throw new BadRequestException('Não foi possível carregar o cardápio na Meta.');}
+    const result=await response.json().catch(()=>({})) as {id?:unknown};if(!response.ok||typeof result.id!=='string'||!/^\d{1,40}$/.test(result.id))throw new BadRequestException('A Meta recusou o arquivo de cardápio.');return result.id;
   }
   async getSettings(id: string) {
     const rid = this.oid(id); const [c, store] = await Promise.all([this.connections.findOne({ restaurantId: rid }).lean(), this.restaurants.findById(rid).lean()]);
@@ -57,16 +93,23 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     return { ...this.publicConnection(c), serverReady: this.readiness().ready, aiEnabled: await this.ai.enabled(rid), aiReady: this.ai.ready(), aiOrderPilot: this.ai.orderPilot(), menuUrl: this.menuUrl(store.slug) };
   }
   private menuUrl(slug: string) { return publicMenuUrl(slug); }
-  async updateSettings(id: string, input: { enabled?: boolean; greeting?: string; deliveryText?: string; handoffText?: string }) {
+  async updateSettings(id: string, input: { enabled?: boolean; greeting?: string; deliveryText?: string; handoffText?: string; greetingMenuType?: GreetingMenuType; greetingMenuUrl?: string }) {
     const rid = this.oid(id); const c = await this.connections.findOne({ restaurantId: rid }).lean();
     if (!c) throw new BadRequestException('Solicite a conexão do número ao administrador.');
     if (input.enabled) { this.ensureReady(); if (!c.verifiedAt || !c.phoneNumberId) throw new BadRequestException('Conecte um número primeiro.'); }
     const next: Record<string,unknown> = {...input};
+    if(input.greetingMenuType!==undefined||input.greetingMenuUrl!==undefined){
+      if(Array.isArray(c.greetingMenus))throw new ConflictException('Atualize a página para gerenciar os arquivos do cardápio.');
+      try { const menu=parseGreetingMenu(input.greetingMenuType??c.greetingMenuType??'none',input.greetingMenuUrl??c.greetingMenuUrl); next.greetingMenuType=menu?.type||'none';next.greetingMenuUrl=menu?.url||''; }
+      catch(error){throw new BadRequestException(error instanceof Error?error.message:'Cardápio inválido.');}
+    }
     if (input.greeting !== undefined || input.deliveryText !== undefined || input.handoffText !== undefined) {
       const defaults = messageTemplates(c);
       Object.assign(next, {messageStyleVersion:MESSAGE_STYLE_VERSION, greeting:shortMessage(input.greeting ?? defaults.greeting,DEFAULT_MESSAGES.greeting), deliveryText:shortMessage(input.deliveryText ?? defaults.deliveryText,DEFAULT_MESSAGES.deliveryText), handoffText:shortMessage(input.handoffText ?? defaults.handoffText,DEFAULT_MESSAGES.handoffText)});
     }
-    await this.connections.updateOne({ restaurantId: rid }, { $set: next }); return this.getSettings(id);
+    const legacyEdit=input.greetingMenuType!==undefined||input.greetingMenuUrl!==undefined;
+    const result=await this.connections.updateOne({restaurantId:rid,...(legacyEdit?this.greetingRevision(c):{})},{$set:next,...(legacyEdit?{$inc:{greetingMenuRevision:1}}:{})});
+    if(legacyEdit&&!result.matchedCount)throw new ConflictException('Configuração alterada. Atualize a página.');return this.getSettings(id);
   }
   async aiPreview(id:string,text:string,input:unknown,simulation?:Record<string,unknown>){const rid=this.oid(id);const store=await this.restaurants.findById(rid).lean();if(!store)throw new NotFoundException('Loja não encontrada.');return this.ai.preview(rid,text,input,store,this.menuUrl(store.slug),simulation);}
   async salesStats(id:string){return this.ai.salesStats(this.oid(id));}
@@ -250,7 +293,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (!connection) continue;
         try {
           if(sweep&&sweepIds.some(id=>String(id)===String(rid)))await this.sweepSessions(rid);
-          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId +batchMemberKeys +batchedInto').sort({ createdAt: 1, _id: 1 }).lean();
+          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey').sort({ createdAt: 1, _id: 1 }).lean();
           if (!message) continue;
           try { const turn=await this.prepareBurst(connection,message); if(turn)await this.process(connection,turn); }
           catch (error) {
@@ -308,20 +351,54 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled', error: 'Conversa indisponível, loja bloqueada ou janela encerrada.' } }); return;
     }
     if (message.direction === 'OUT') {
-      if (c.sessionClosedAt || (c.optedOut && message.controlReply !== 'stop') || (message.key.startsWith('bot:') && (!connection.enabled || (c.human && !message.controlReply)))) { await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled' } }); return; }
+      if (c.sessionClosedAt || (c.optedOut && message.controlReply !== 'stop') || ((message.key.startsWith('bot:') || message.greetingMenuParentKey) && (!connection.enabled || (c.human && !message.controlReply)))) { await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled' } }); return; }
+      // Media is its own durable outbound row. It is sent only after Meta accepted the greeting.
+      const scope={restaurantId:connection.restaurantId,conversationId:c._id};
+      const menus=activeGreetingMenus(connection);
+      const attachment=message.greetingMenu as GreetingAttachment|undefined;
+      const followupKeys:string[]=[];
+      if(message.greetingMenuParentKey){
+        const parent=await this.messages.findOne({...scope,key:message.greetingMenuParentKey,direction:'OUT'}).lean();
+        if(!parent||!greetingDelivered(parent.status)||!attachment||!menus.some(m=>sameAttachment(m,attachment))){
+          await this.messages.updateOne({_id:message._id},{$set:{status:'cancelled',error:'Saudação não confirmada ou cardápio alterado.'}});return;
+        }
+      }else if(message.key.startsWith('bot:')){
+        const snapshots:GreetingAttachment[]=Array.isArray(message.greetingMenus)?message.greetingMenus:attachment?[attachment]:[];
+        for(const [index,item] of snapshots.entries()){
+          if(!menus.some(m=>sameAttachment(m,item)))continue;
+          const key=greetingMenuKey(message.key)+(index?`:${index}`:'');
+          try{await this.messages.updateOne({...scope,key},{$setOnInsert:{...scope,key,direction:'OUT',text:isUploaded(item)?`📎 Cardápio: ${item.name}`:greetingMenuLabel(item),source:'RULE',status:'pending',greetingMenu:item,greetingMenuParentKey:message.key}},{upsert:true});followupKeys.push(key);}
+          catch{this.logger.warn('WhatsApp: não foi possível enfileirar um arquivo do cardápio.');}
+        }
+      }
       const claim = await this.messages.updateOne({ _id: message._id, status: 'pending' }, { $set: { status: 'sending' } });
       if (!claim.modifiedCount) return;
       const token = decryptToken(connection.encryptedToken, process.env.WHATSAPP_ENCRYPTION_KEY!);
+      const mediaPayload=message.greetingMenuParentKey&&attachment?(isUploaded(attachment)?uploadedGreetingPayload(attachment,await this.uploadGreetingToMeta(connection,attachment,token)):greetingMenuPayload(attachment)):undefined;
       const data = await sendWithTestRecipientFallback(
         connection.phoneNumberId, c.customerPhone,
         testSenderIds(process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS, process.env.WHATSAPP_TEST_BR_RECIPIENTS),
-        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, type: 'text', text: { preview_url: false, body: message.text } }),
+        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, ...(mediaPayload || {type:'text',text:{preview_url:false,body:message.text}}) }),
         (error) => error instanceof MetaRecipientNotAllowedException,
         () => this.logger.log('WhatsApp: erro 131030; tentando uma vez o formato brasileiro alternativo no remetente de teste.'),
       );
       if (!data.messages?.[0]?.id) throw new ServiceUnavailableException('Meta não confirmou o identificador da mensagem.');
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'sent', metaId: data.messages[0].id, sentAt: new Date() } });
-      await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: '' } }); return;
+      await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: '' } });
+      const followupStart=Date.now();
+      for(const followupKey of followupKeys){
+        if(Date.now()-followupStart>25000)break;
+        // Try immediately, preserving ordering; the durable pending row survives a restart.
+        // A media failure must never relabel the already accepted greeting as failed.
+        try {
+          const child=await this.messages.findOne({...scope,key:followupKey,status:'pending'}).select('+greetingMenu +greetingMenus +greetingMenuParentKey').lean();
+          if(child){try{await this.process(connection,child);}catch(error){
+            const reason=error instanceof BadRequestException||error instanceof ServiceUnavailableException?error.message:'Não foi possível enviar o cardápio da saudação.';
+            await this.messages.updateOne({...scope,_id:child._id},{$set:{status:error instanceof ServiceUnavailableException?'unknown':'failed',error:reason}});
+          }}
+        }catch{this.logger.warn('WhatsApp: falha no envio do cardápio; consulte o histórico.');}
+      }
+      return;
     }
     if (await this.messages.exists({key:`bot:${message.key}`,restaurantId:connection.restaurantId})) {
       if(message.mediaKind==='audio'&&c.audioPromptKey&&connection.enabled&&!c.human&&!c.optedOut){const queued=await this.messages.findOne({key:`bot:${message.key}`,restaurantId:connection.restaurantId,conversationId:c._id,controlReply:'handoff'}).lean();if(queued)await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});}
@@ -378,7 +455,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const staleNumber = numericCheckout && arrivedBeforePrompt(message,prompt);
       const staleConfirmation=confirming&&arrivedBeforePrompt(message,prompt);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
-      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'} = {...fixed,source:'RULE'};
+      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
       if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo'},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
       else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
@@ -391,7 +468,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();
       if (!live || (live.optedOut && !stop) || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
       // Deterministic key prevents duplicate replies after a worker restart.
-      await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending' } }, { upsert: true });
+      const greetingMenus=reply.sendGreetingMenu&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
+      const greetingMenu=greetingMenus.length===1&&!isUploaded(greetingMenus[0])?greetingMenus[0]:undefined;
+      await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending', ...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{}) } }, { upsert: true });
       if (reply.human || (message.text.startsWith('[Mensagem não textual'))) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
     }
     if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1, aiTurnMemory:1 } });

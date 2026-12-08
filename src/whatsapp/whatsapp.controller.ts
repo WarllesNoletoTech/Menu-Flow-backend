@@ -1,17 +1,22 @@
-import { Body, Controller, Delete, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
-import { IsBoolean, IsObject, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
+import { Body, Controller, Delete, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UnauthorizedException, UseGuards, UseInterceptors, UploadedFile } from '@nestjs/common';
+import { IsBoolean, IsInt, Min, Max, IsIn, IsObject, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
 import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
 import { WhatsappService } from './whatsapp.service';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { GreetingUpload, MAX_GREETING_FILE_BYTES, MAX_GREETING_MENU_FILES } from './whatsapp-greeting-menu';
 import { validSignature } from './whatsapp.logic';
 class SettingsDto {
   @IsOptional() @IsBoolean() enabled?: boolean;
   @IsOptional() @IsString() @MaxLength(700) greeting?: string;
+  @IsOptional() @IsIn(['none','image','document']) greetingMenuType?: 'none'|'image'|'document';
+  @IsOptional() @IsString() @MaxLength(2000) greetingMenuUrl?: string;
   @IsOptional() @IsString() @MaxLength(700) deliveryText?: string;
   @IsOptional() @IsString() @MaxLength(700) handoffText?: string;
 }
+class GreetingMenuLimitDto { @IsInt() @Min(0) @Max(MAX_GREETING_MENU_FILES) limit!:number; }
 class ConnectionDto {
   @IsString() @Matches(/^\d{5,30}$/) phoneNumberId!: string;
   @IsString() @MinLength(20) @MaxLength(4096) accessToken!: string;
@@ -42,6 +47,9 @@ export class WhatsappController {
   @Patch('admin/stores/:id/ai-features') @Roles(Role.SUPER_ADMIN) aiFeaturesUpdate(@Param('id') id:string,@Body() dto:AiConfigDto){return this.service.aiFeaturesUpdate(id,dto.config);}
   @Get('settings') @Header('Cache-Control', 'no-store, private') settings(@Req() r: ActorRequest) { return this.service.getSettings(r.user.restaurantId); }
   @Patch('settings') update(@Req() r: ActorRequest, @Body() dto: SettingsDto) { return this.service.updateSettings(r.user.restaurantId, dto); }
+  @Post('greeting-menu/files') @UseInterceptors(FileInterceptor('file',{limits:{fileSize:MAX_GREETING_FILE_BYTES,files:1,fields:0,parts:2}})) @Throttle({default:{limit:20,ttl:60000}}) uploadGreeting(@Req() r:ActorRequest,@UploadedFile() file:GreetingUpload){return this.service.uploadGreetingFile(r.user.restaurantId,file);}
+  @Delete('greeting-menu/files/:fileId') removeGreeting(@Req() r:ActorRequest,@Param('fileId') fileId:string){return this.service.removeGreetingFile(r.user.restaurantId,fileId);}
+  @Patch('admin/stores/:id/greeting-menu-limit') @Roles(Role.SUPER_ADMIN) greetingLimit(@Param('id') id:string,@Body() dto:GreetingMenuLimitDto){return this.service.setGreetingLimit(id,dto.limit);}
   @Get('conversations') @Header('Cache-Control', 'no-store, private') inbox(@Req() r: ActorRequest) { return this.service.inbox(r.user.restaurantId); }
   @Get('handoffs/pending') @Header('Cache-Control', 'no-store, private') pendingHandoffs(@Req() r: ActorRequest) { return this.service.pendingHandoffs(r.user.restaurantId); }
   @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string) { return this.service.history(r.user.restaurantId, id); }

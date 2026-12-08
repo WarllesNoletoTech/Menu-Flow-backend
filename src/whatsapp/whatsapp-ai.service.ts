@@ -338,7 +338,7 @@ export class WhatsappAiService implements OnModuleInit {
   if(c.sessionStartedAt&&message.key){try{await this.messages.updateOne({restaurantId:c.restaurantId,conversationId:c._id,key:message.key,direction:'IN'},{$set:{aiSessionStartedAt:new Date(c.sessionStartedAt)},$addToSet:{aiMilestones:{$each:[...milestones]}}});}catch{this.logger.warn('IA: falha ao registrar etapa da sessão');}}
   return config.personalization?{...reply,text:toneReply(reply.text,config.p)}:reply;
  }
- private async respondCore(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]):Promise<{text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK'}|null>{
+ private async respondCore(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]):Promise<{text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean}|null>{
   if(typeof message.text !== 'string')return null;
   let text: string = message.text.trim();
   let command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft +memoryAllowedAt +memoryForgotAt +aiTurnMemory').lean();c.aiTurnMemory=current?.aiTurnMemory;let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
@@ -675,8 +675,8 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
   if(!numbered&&isFixedBotCommand(text)){
    if(isGreeting(text)){
     if(d.items.length&&pilot)return {text:await this.prepare(c,d,store),source:'RULE'};
-    if(config.personalization||memory){const old=memory?await this.previousOrder(consent,pref.retentionDays):null;const first=old?.customerName?.trim().split(/\s+/)[0];const prefix=config.personalization?greetingPrefix(pref,botData.name):`Oi! Sou a IA de atendimento de ${botData.name}.`;const welcome=first?`Que bom ter você de volta, ${first}! `:'';const repeat='';return {text:toneReply(`${prefix} ${welcome}${botData.open&&openingStatus(botData.openingHours,botData.timezone||'America/Belem').isOpen!==false?'Como posso ajudar?':'Estamos sem receber pedidos no momento.'}${repeat}${menuHint(botData.menuUrl)}\nSe preferir, é só pedir um atendente.`,pref),source:'RULE'};}
-    return {text:greetingReply(botData,true,pilot),source:'RULE'};
+    if(config.personalization||memory){const old=memory?await this.previousOrder(consent,pref.retentionDays):null;const first=old?.customerName?.trim().split(/\s+/)[0];const prefix=config.personalization?greetingPrefix(pref,botData.name):`Oi! Sou a IA de atendimento de ${botData.name}.`;const welcome=first?`Que bom ter você de volta, ${first}! `:'';const repeat='';return {text:toneReply(`${prefix} ${welcome}${botData.open&&openingStatus(botData.openingHours,botData.timezone||'America/Belem').isOpen!==false?'Como posso ajudar?':'Estamos sem receber pedidos no momento.'}${repeat}${menuHint(botData.menuUrl)}\nSe preferir, é só pedir um atendente.`,pref),source:'RULE',sendGreetingMenu:true};}
+    return {text:greetingReply(botData,true,pilot),source:'RULE',sendGreetingMenu:true};
    }
    return botReply(text,botData);
   }
@@ -797,7 +797,7 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
  private async informationalReply(intent:string,c:any,d:Draft,botData:Parameters<typeof botReply>[1],text:string,source:'AI'|'RULE',question?:string,generatedSocial?:string){
   if(intent==='CLARIFY')this.quality(c,'CLARIFICATION');
   const idle=!d.stage&&!d.items.length;if(intent==='WAIT'&&!explicitWait(text)&&!idle)return {text:d.stage==='confirm'?'Posso enviar o pedido como está?':'O que você gostaria de ajustar ou acrescentar?',source};const social=intent==='CLARIFY'&&question?question:(idle||intent==='THANKS'||intent==='WAIT')&&['GREETING','THANKS','WAIT'].includes(intent)&&generatedSocial?generatedSocial:conversationalReply(intent,d);
-  if(social)return {text:social+(intent==='GREETING'&&!d.stage&&!d.items.length?menuHint(botData.menuUrl):''),source};
+  if(social)return {text:social+(intent==='GREETING'&&idle?menuHint(botData.menuUrl):''),source,...(intent==='GREETING'&&idle?{sendGreetingMenu:true}:{})};
   if(intent==='HOURS')return {...botReply('2',botData),source};
   if(intent==='DELIVERY'){
    const r=botReply('3',botData);const status=openingStatus(botData.openingHours,botData.timezone||'America/Belem');

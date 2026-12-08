@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
+import { GreetingAttachment } from './whatsapp-greeting-menu';
 
 @Schema({ timestamps: true })
 export class WhatsappConnection {
@@ -13,6 +14,12 @@ export class WhatsappConnection {
   @Prop({ default: false }) enabled!: boolean;
   @Prop() messageStyleVersion?: number;
   @Prop({ default: '' }) greeting!: string;
+  @Prop({ enum: ['none','image','document'], default: 'none' }) greetingMenuType?: string;
+  @Prop({ default: '' }) greetingMenuUrl?: string;
+  @Prop({ min:0,max:10,default:3 }) greetingMenuLimit?: number;
+  @Prop({ type:[Object],default:undefined }) greetingMenus?: GreetingAttachment[];
+  @Prop({ type:Object,select:false,default:undefined }) greetingMenuBlobs?: Record<string,string>;
+  @Prop() greetingMenuRevision?: number;
   @Prop({ default: '' }) deliveryText!: string;
   @Prop({ default: '' }) handoffText!: string;
   @Prop() verifiedAt?: Date;
@@ -63,6 +70,9 @@ export class WhatsappMessage {
   @Prop({ type: [String], default: undefined, select: false }) batchMemberKeys?: string[];
   @Prop({ select: false }) batchedInto?: string;
   @Prop({ enum: ['audio'] }) mediaKind?: string;
+  @Prop({ type: Object, select:false }) greetingMenu?: GreetingAttachment;
+  @Prop({ type:[Object],default:undefined,select:false }) greetingMenus?: GreetingAttachment[];
+  @Prop({ select:false }) greetingMenuParentKey?: string;
   @Prop({ select: false }) mediaId?: string;
   @Prop() audioSeconds?: number;
   @Prop({ enum: ['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE'], select:false }) aiSaleEvent?: string;

@@ -21,7 +21,7 @@ import { casualWait, conversationalQuestion, conversationalReply, currentConvers
 import { commerceLanguage, casualThanks, casualGreeting } from './whatsapp-language';
 import { collectAddress, addressQuestions, locationQuestion, skipLocation, explicitAddressFragment } from './whatsapp-address';
 import { incomingMap } from '../common/delivery-map';
-import { ShownChoice, choiceNumbers, numberedOptions, resolveChoices, renderProductChoices, displayedProducts, productChoiceQuestion, renderAddonChoices, quantityHint, exactAddonChoices, spokenDigits, splitOrderRequest, compactGroup, compactAddonText, addonListRequest, flavorQuestion, orderOpening, pizzaSliceReply, sliceCount, productSlices, isPizza, compactProductChoices, pizzaTypeReply, productPizzaType, requestedPizzaFlavors } from './whatsapp-choice';
+import { ShownChoice, choiceNumbers, numberedOptions, resolveChoices, renderProductChoices, displayedProducts, productChoiceQuestion, renderAddonChoices, quantityHint, exactAddonChoices, spokenDigits, splitOrderRequest, compactGroup, compactAddonText, addonListRequest, flavorQuestion, orderOpening, pizzaSliceReply, sliceCount, productSlices, isPizza, compactProductChoices, pizzaTypeReply, productPizzaType, requestedPizzaFlavors, pizzaVariantReply, matchingPizzaRequest, pizzaChoiceText } from './whatsapp-choice';
 import { openingStatus } from '../restaurants/business-hours';
 import { civilDay, historyReference, matchHistory, rankFavorites } from './whatsapp-history';
 import { SESSION_IDLE_MS } from './whatsapp-session';
@@ -455,7 +455,8 @@ export class WhatsappAiService implements OnModuleInit {
   // A first standalone greeting (or explicit resume) is the sole commercial greeting shortcut.
   const initialGreeting=isGreeting(text)&&!d.stage&&!d.items.length&&message.aiInitialGreeting!==false;
   const explicitControl=wantsHuman(text)&&!choiceNumbers(text)||['sair','parar','stop','menu','inicio'].includes(command);
-  const localCheckout=message.aiSafetyReview===true||!!d.pendingKey||!!choiceNumbers(text)||!!incomingMap(text)||explicitAddressFragment(text)||/^(?:nome\b|meu nome\b|endere[cç]o\b)/i.test(text)||!!checkoutFacts(text)&&!!d.items.length||
+  const pendingPizzaReply=pilot&&d.stage==='choice'&&!d.pendingLine&&!d.pendingOfferId&&!!d.candidateIds?.length&&!!pizzaVariantReply(text)&&(/\bpizza\b/i.test(d.pendingRequest||'')||!!d.shownChoices?.length&&d.shownChoices.every(x=>/\bpizza\b/i.test(x.label)));
+  const localCheckout=pendingPizzaReply||message.aiSafetyReview===true||!!d.pendingKey||!!choiceNumbers(text)||!!incomingMap(text)||explicitAddressFragment(text)||/^(?:nome\b|meu nome\b|endere[cç]o\b)/i.test(text)||!!checkoutFacts(text)&&!!d.items.length||
    !!d.items.length&&(['name','address','location','payment','change'].includes(d.stage||'')&&!operationalQuestion(text)&&!conversationalQuestion(text)||['entrega','retirada','sem troco'].includes(command)||/^(?:pagamento |troco )/.test(command)||d.stage==='confirm'&&(orderAuthorization(text)||/^confirmar\s+[a-f0-9]{8}$/.test(command))||!!d.cartEditProposal&&affirmative(text)||!!d.agentProposal&&affirmative(text));
   const contextualTurn=contextualCheckoutEnabled()&&!message.aiSafetyReview&&!d.pendingKey;
   if(this.aiFirstEnabled()&&!initialGreeting&&!explicitControl&&(!localCheckout||contextualTurn)){
@@ -493,6 +494,36 @@ export class WhatsappAiService implements OnModuleInit {
    }
    if(plan.intent==='HUMAN'&&!commercial&&!localCheckout)return {...botReply('atendente',botData),source:'AI'};
    if(plan.intent==='MENU'&&!commercial&&!d.items.length&&!d.stage)return {...botReply('1',botData),source:'AI',sendGreetingMenu:false,sendRequestedMenu:!choiceNumbers(text)&&!['pedido','pedir','fazer pedido','quero fazer um pedido'].includes(command)};
+   }
+  }
+  // RC5.2: explicit pizza selection is grounded before a generic model clarification can discard it.
+  // The AI-first pass above still runs; only exact, scoped catalog choices are applied here.
+  if(pilot&&this.aiFirstEnabled()&&!d.pendingKey&&!d.pendingLine&&!d.pendingOfferId&&!d.cartEditProposal&&!d.agentProposal&&!d.reviewingCart){
+   const choice= d.stage==='choice'&&d.choicePurpose==='purchase'&&d.pendingRequest&&d.candidateIds?.length?pizzaVariantReply(text):undefined;
+   const fresh=!d.stage&&/\bpizza\b/.test(commerceLanguage(text))&&/\b(?:metade|meia|1\/2)\b/.test(commerceLanguage(text))&&!conversationalQuestion(text)&&!isProductQuestion(text)&&!isCartEdit(text);
+   if(choice||fresh){
+    const prior=choice?d.pendingRequest!:text;
+    const live=choice?(await this.catalog(c.restaurantId,'',d.items,d.candidateIds)).filter(p=>d.candidateIds!.includes(p.id)):await this.catalog(c.restaurantId,text,d.items,[]);
+    const pizzas=live.filter(isPizza);
+    // For fresh requests, require every requested flavor in a single live group. For legacy
+    // pending choices, only enter this path if the visible candidates are pizza products.
+    const matches=matchingPizzaRequest(prior,pizzas);
+    const compatible=[...new Map(matches.map(x=>[x.p.id,x.p])).values()];
+    const explicitSize=fresh?variantKey(text):choice?.size||(!choice?.slices?d.pendingVariant:undefined);
+    const explicitSlices=fresh?sliceCount(text):choice?.slices;
+    const explicitType=fresh?(/\bpizza\s+doce\b/.test(commerceLanguage(text))?'sweet':/\bpizza\s+(?:tradicional|salgada)\b/.test(commerceLanguage(text))?'traditional':undefined):choice?.type;
+    if((fresh&&compatible.length>0||choice&&pizzas.length>0&&pizzas.length===live.length&&pizzas.every(p=>!!productPizzaType(p))&&(compatible.length>0||! /\b(?:metade|meia|1\/2)\b/.test(commerceLanguage(prior))))){
+     const scope=compatible.length?compatible:pizzas;
+     const filtered=scope.filter(p=>(!explicitSize||productVariant(p)===explicitSize)&&(explicitSlices===undefined||productSlices(p)===explicitSlices)&&(!explicitType||productPizzaType(p)===explicitType));
+     if(filtered.length){
+      // Do not guess between duplicate catalog products or multiple possible flavor groups.
+      const flavors=matches.length&&matches.every(x=>x.chosen!.map(a=>a.name).join('|')===matches[0].chosen!.map(a=>a.name).join('|'))?matches[0].chosen!.map(a=>a.name):undefined;
+      d.stage='choice';d.choicePurpose='purchase';d.pendingRequest=redactAI(prior);d.pendingVariant=explicitSize||undefined;d.candidateIds=displayedProducts(filtered).map(p=>p.id);d.selectedChoiceId=undefined;d.shownChoices=numberedOptions(filtered);d.quote=undefined;
+      if(filtered.length===1){const p=filtered[0];const exact=matches.filter(x=>x.p.id===p.id);if(exact.length<=1){d.pendingLine={productId:p.id,quantity:quantityHint(prior),addons:exact.length?exact[0].chosen!.map(a=>({groupId:exact[0].g.id,addonId:a.id})):[],doneGroups:exact.length?[exact[0].g.id]:[]};return this.advanceLine(c,d,p,store,botData.menuUrl);}}
+      const answer=pizzaChoiceText(filtered,flavors);d.pendingQuestion=answer.slice(0,500);await this.save(c,d);return {text:answer,source:'RULE'};
+     }
+     if(choice){const answer='Essa combinação não está entre as opções disponíveis. '+pizzaChoiceText(scope);d.shownChoices=numberedOptions(scope);d.candidateIds=displayedProducts(scope).map(p=>p.id);d.pendingQuestion=answer.slice(0,500);d.selectedChoiceId=undefined;await this.save(c,d);return {text:answer,source:'RULE'};}
+    }
    }
   }
   if(c.aiFirstPlan&&!d.repeatActiveId&&['acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command))return {text:await this.track(c),source:'AI'};
@@ -1032,7 +1063,7 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
  private catalogReply(products:AiProduct[],url:string,intro='Temos estas opções! 😊',details=false,context=''){
   const display=displayedProducts(products);if(!display.length)return `Não encontrei essa opção. O que você gostaria de pedir?${menuHint(url)}`;
   if(details&&display.length===1){const p=display[0];const group=this.choiceGroup(p,context);if(group){const options=compactAddonText(group);const label=group.name.toLowerCase();const question=/sabores?|sabor/.test(label)?'Qual sabor você prefere?':/borda/.test(label)?'Qual borda você prefere?':`Qual opção de ${label} você prefere?`;return `${p.name} — ${aiMoney(p.priceCents)}\n${question} ${group.max>1?`Pode escolher até ${group.max}. `:''}\n${options}${menuHint(url)}`;}return `1. ${p.name} — ${aiMoney(p.priceCents)}\nQuer incluir no pedido?${menuHint(url)}`;}
-  return `${intro}\n${compactProductChoices(display)}\n${productChoiceQuestion(display)}${products.length>display.length?'\nHá outras opções no cardápio. Você também pode dizer o nome do produto.':''}${menuHint(url)}`;
+  return `${intro}\n${this.aiFirstEnabled()&&display.every(isPizza)?renderProductChoices(display):compactProductChoices(display)}\n${productChoiceQuestion(display)}${products.length>display.length?'\nHá outras opções no cardápio. Você também pode dizer o nome do produto.':''}${menuHint(url)}`;
  }
  private async saleEvent(c:any,event:'OFFERED'|'ACCEPTED'|'DECLINED'|'UNAVAILABLE',productId:string){
   if(!c.aiMessageKey)return;

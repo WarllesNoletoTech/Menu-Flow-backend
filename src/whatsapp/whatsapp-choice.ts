@@ -1,5 +1,5 @@
 import { commerceLanguage } from './whatsapp-language';
-import { AiProduct, aiMoney, checkoutCommand, variantOptions, expandCatalogAliases, productVariant, hasVariantChoices } from './whatsapp-ai.logic';
+import { AiProduct, aiMoney, checkoutCommand, variantOptions, expandCatalogAliases, productVariant, hasVariantChoices, variantKey } from './whatsapp-ai.logic';
 export type ShownChoice={productId:string;label:string;groupId?:string;addonId?:string};
 // The catalog query is already bounded to 20 products. Keep the same list for display and numeric resolution.
 export function displayedProducts(products:AiProduct[]):AiProduct[]{
@@ -145,4 +145,31 @@ export function pizzaTypeReply(text:string):'traditional'|'sweet'|undefined{
 export function productPizzaType(p:AiProduct):'traditional'|'sweet'|undefined{
  const m=/^Monte sua Pizza( Doce)?\s*[-–]\s*.+$/i.exec(p.name);
  return m?(m[1]?'sweet':'traditional'):undefined;
+}
+
+// A size/type answer is valid only against a pending pizza choice, never globally.
+export function pizzaVariantReply(text:string):{size?:string;type?:'traditional'|'sweet';slices?:number}|undefined{
+ if(/[?？]/u.test(text))return undefined;
+ const v=commerceLanguage(text).replace(/[.!]+$/g,'').replace(/^(?:(?:eu )?(?:vou querer|quero|queria|prefiro|pode ser|vai ser|escolho) )?(?:(?:a|uma|o|um) )?(?:pizza )?(?:tamanho )?/,'').replace(/ por favor$/,'').trim();
+ const type=/\b(tradicional|salgada|doce)\b/.exec(v)?.[1];
+ const rest=v.replace(/\b(?:tradicional|salgada|doce)\b/,'').trim();
+ const size=/^(?:pp|p|m|g|gg|xg|xgg|eg|pequen[ao]|medi[ao]|grande|gigante|extra grande|broto|individual|familia)$/.test(rest)?variantKey(rest):undefined;
+ const slices=pizzaSliceReply(rest);
+ if(rest&&!size&&slices===undefined||!type&&!size&&slices===undefined)return undefined;
+ return {size,type:type?(type==='doce'?'sweet':'traditional'):undefined,slices};
+}
+// Only use complete matches to narrow candidates; never infer sweetness from a food name.
+export function matchingPizzaRequest(text:string,products:AiProduct[]){
+ return products.filter(isPizza).flatMap(p=>p.groups.filter(g=>/sabor/i.test(g.name)).map(g=>{const hits=text.split(' / ').map(t=>requestedPizzaFlavors(t,g)).filter((x):x is NonNullable<typeof x>=>!!x);const keys=new Set(hits.map(x=>x.map(a=>a.id).sort().join('|')));return {p,g,chosen:keys.size===1?hits[0]:null};}).filter(x=>x.chosen&&x.chosen.length>=x.g.min&&x.chosen.length<=x.g.max));
+}
+export function pizzaChoiceText(products:AiProduct[],flavors?:string[]):string{
+ const shown=displayedProducts(products);
+ const aliases:Record<string,string>={pp:'PP',p:'P',m:'M',g:'G',gg:'GG',xgg:'XGG'};
+ const types=new Set(shown.map(productPizzaType));
+ const sizes=new Set(shown.map(productVariant));
+ const lines=shown.map((p,i)=>{
+  const size=productVariant(p);const type=productPizzaType(p);const name=p.name.replace(/^Monte sua Pizza(?: Doce)?\s*[-–]\s*/i,'');
+  return `${i+1}. ${size&&aliases[size]?aliases[size]+' — ':''}${name}${type&&(types.size>1||type==='sweet')?` (${type==='sweet'?'doce':'tradicional'})`:''}`;
+ });
+ return `${flavors?.length?'Perfeito! '+flavors.join(' e ')+'.\n':''}${sizes.size>1?'Qual tamanho você prefere?':types.size>1?'Você prefere tradicional ou doce?':'Qual dessas opções você prefere?'}\n${lines.join('\n')}\nPode responder pelo nome ou número.`;
 }

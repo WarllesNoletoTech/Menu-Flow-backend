@@ -32,7 +32,8 @@ export function normalizeBrazilianWhatsApp(value?: string) {
     );
   let digits = value.replace(/\D/g, "");
   if (digits.startsWith("0")) digits = digits.slice(1);
-  if (!digits.startsWith("55")) digits = `55${digits}`;
+  // A national number with DDD 55 is not an international prefix.
+  if (digits.length === 10 || digits.length === 11) digits = `55${digits}`;
   if (!/^55\d{10,11}$/.test(digits))
     throw new BadRequestException(
       "Informe um WhatsApp brasileiro válido com DDD.",

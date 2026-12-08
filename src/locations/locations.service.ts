@@ -1,35 +1,79 @@
 import { BadGatewayException, BadRequestException, Injectable } from '@nestjs/common';
+import { BRAZIL_STATES, State } from './brazil-states';
+import { PARA_CITIES } from './para-cities';
 
-type State = { id: number; name: string; uf: string };
 type City = { id: number; name: string };
-type CacheEntry<T> = { expiresAt: number; value: T };
+type CacheEntry = { expiresAt: number; value: City[] };
 const IBGE = 'https://servicodados.ibge.gov.br/api/v1/localidades';
+const BRASIL_API = 'https://brasilapi.com.br/api/ibge/municipios/v1';
 const CACHE_MS = 24 * 60 * 60 * 1000;
+const RETRY_MS = 60 * 1000;
+const REQUEST_MS = 4000;
+const collator = new Intl.Collator('pt-BR');
+
+export function normalizeCityName(value: string) {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function parseCities(payload: unknown, stateId: number, source: 'ibge' | 'brasilapi'): City[] {
+  if (!Array.isArray(payload) || !payload.length || payload.length > 1000) throw new Error('Invalid municipality list');
+  const cities = new Map<number, City>();
+  for (const row of payload) {
+    const rawId = source === 'ibge' ? row?.id : row?.codigo_ibge;
+    const rawName = row?.nome;
+    if ((typeof rawId !== 'number' && typeof rawId !== 'string') || !/^\d{7}$/.test(String(rawId)) || !String(rawId).startsWith(String(stateId)) || typeof rawName !== 'string' || !rawName.trim() || rawName.length > 120) throw new Error('Invalid municipality');
+    const id = Number(rawId);
+    const name = rawName.trim();
+    if (cities.has(id) && cities.get(id)!.name !== name) throw new Error('Conflicting municipality');
+    cities.set(id, { id, name });
+  }
+  return [...cities.values()].sort((a,b) => collator.compare(a.name,b.name));
+}
 
 @Injectable()
 export class LocationsService {
-  private statesCache?: CacheEntry<State[]>;
-  private readonly cityCache = new Map<string, CacheEntry<City[]>>();
+  private readonly cityCache = new Map<string, CacheEntry>();
+  private readonly pending = new Map<string, Promise<City[]>>();
 
-  states() { return this.cached(this.statesCache, async (value) => { this.statesCache = value; }, async () => {
-    const data = await this.request<Array<{ id: number; nome: string; sigla: string }>>(`${IBGE}/estados?orderBy=nome`);
-    return data.map(({ id, nome, sigla }) => ({ id, name: nome, uf: sigla }));
-  }); }
+  async states() { return BRAZIL_STATES.map(state => ({ ...state })); }
 
-  cities(ufInput: string) {
+  async cities(ufInput: string): Promise<City[]> {
     const uf = ufInput.trim().toUpperCase();
-    if (!/^[A-Z]{2}$/.test(uf)) throw new BadRequestException('UF must contain exactly two letters');
-    return this.cached(this.cityCache.get(uf), async (value) => { this.cityCache.set(uf, value); }, async () => {
-      const states = await this.states();
-      if (!states.some((state) => state.uf === uf)) throw new BadRequestException('Unknown Brazilian state');
-      const data = await this.request<Array<{ id: number; nome: string }>>(`${IBGE}/estados/${uf}/municipios?orderBy=nome`);
-      return data.map(({ id, nome }) => ({ id, name: nome }));
-    });
+    const state = BRAZIL_STATES.find(item => item.uf === uf);
+    if (!state) throw new BadRequestException('Estado brasileiro inválido.');
+    // Local reference for Pará: no external dependency or network delay.
+    if (uf === 'PA') return PARA_CITIES.map(city => ({ ...city })).sort((a,b) => collator.compare(a.name,b.name));
+    const cached = this.cityCache.get(uf);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    const running = this.pending.get(uf);
+    if (running) return running;
+    const task = this.loadCities(state, cached).finally(() => this.pending.delete(uf));
+    this.pending.set(uf, task);
+    return task;
   }
 
-  private async cached<T>(entry: CacheEntry<T> | undefined, save: (entry: CacheEntry<T>) => Promise<void>, load: () => Promise<T>) {
-    if (entry && entry.expiresAt > Date.now()) return entry.value;
-    const value = await load(); await save({ value, expiresAt: Date.now() + CACHE_MS }); return value;
+  private async loadCities(state: State, cached?: CacheEntry): Promise<City[]> {
+    const providers = [
+      { url: `${IBGE}/estados/${state.id}/municipios?orderBy=nome`, source: 'ibge' as const },
+      { url: `${BRASIL_API}/${state.uf}?providers=dados-abertos-br,gov,wikipedia`, source: 'brasilapi' as const },
+    ];
+    for (const { url, source } of providers) {
+      try {
+        const value = parseCities(await this.request(url), state.id, source);
+        this.cityCache.set(state.uf, { value, expiresAt: Date.now() + CACHE_MS });
+        return value;
+      } catch { /* Try the next provider, never cache malformed/empty data. */ }
+    }
+    if (cached) {
+      this.cityCache.set(state.uf, { ...cached, expiresAt: Date.now() + RETRY_MS });
+      return cached.value;
+    }
+    throw new BadGatewayException('Não foi possível consultar os municípios agora. Tente novamente.');
   }
-  private async request<T>(url: string): Promise<T> { try { const response = await fetch(url, { signal: AbortSignal.timeout(8000) }); if (!response.ok) throw new Error(String(response.status)); return await response.json() as T; } catch { throw new BadGatewayException('IBGE location service is temporarily unavailable'); } }
+
+  private async request(url: string): Promise<unknown> {
+    const response = await fetch(url, { signal: AbortSignal.timeout(REQUEST_MS), redirect: 'error', headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error(`Location provider HTTP ${response.status}`);
+    return response.json();
+  }
 }

@@ -6,6 +6,7 @@ import { AuditLog, BusinessDay, DeliveryZone, EstablishmentType, EstablishmentTy
 import { Role } from '../common/roles';
 import { AuthService } from '../auth/auth.service';
 import { LocationsService } from '../locations/locations.service';
+import { validatedLocation, validatedLocationEdit } from '../locations/location-validation';
 import { canAcceptOrdersNow, DEFAULT_TIMEZONE, openingStatus, validateBusinessHours } from './business-hours';
 import { normalizeBrazilianWhatsApp } from '../orders/order-whatsapp';
 import { normalizeReportWhatsapp } from '../users/report-whatsapp';
@@ -57,7 +58,7 @@ export class RestaurantsService {
     const email = owner.email.trim().toLowerCase();
     input.slug = normalizeRestaurantSlug(input.slug || input.name);
     if (!input.name.trim() || !input.establishmentTypeId) throw new BadRequestException('Nome e tipo do estabelecimento são obrigatórios.');
-    await this.validateLocation(input.state, input.city);
+    Object.assign(input, await validatedLocation(this.locations, input.state, input.city));
     if (await this.restaurants.exists({ slug: input.slug })) throw new ConflictException('Já existe um estabelecimento com este slug.');
     if (await this.users.exists({ email })) throw new ConflictException('Já existe um usuário cadastrado com este e-mail.');
     let restaurant: RestaurantDocument | undefined;
@@ -159,6 +160,10 @@ export class RestaurantsService {
     }
     const currentRestaurant = await this.restaurants.findById(restaurantId).lean();
     if (!currentRestaurant) throw new NotFoundException('Estabelecimento não encontrado.');
+    const locationChanges = await validatedLocationEdit(this.locations, currentRestaurant, establishment);
+    // Do not rewrite unchanged location fields from an older form during unrelated edits.
+    delete establishment.state; delete establishment.city;
+    Object.assign(establishment, locationChanges);
     if (establishment.slug !== undefined) {
       establishment.slug = normalizeRestaurantSlug(String(establishment.slug || establishment.name || currentRestaurant.name));
       if (!establishment.slug) throw new BadRequestException('Não foi possível gerar um endereço público válido para o estabelecimento.');
@@ -174,7 +179,7 @@ export class RestaurantsService {
         if (await this.users.exists({ email, _id: { $ne: currentOwner._id } })) throw new ConflictException('Já existe um usuário cadastrado com este e-mail.');
       }
     }
-    establishment.orderWhatsapp = normalizeBrazilianWhatsApp(establishment.orderWhatsapp);
+    if (establishment.orderWhatsapp !== undefined) establishment.orderWhatsapp = normalizeBrazilianWhatsApp(establishment.orderWhatsapp) ?? '';
     const restaurantChanges = updateDocument(establishment, ['name', 'slug', 'tradeName', 'cnpj', 'email', 'phone', 'whatsapp', 'orderWhatsapp', 'instagram', 'address', 'state', 'city', 'description', 'logoUrl', 'bannerUrl', 'bannerDesktopUrl', 'bannerMobileUrl', 'mapUrl', 'pickupInstructions']);
     try {
       const updatedRestaurant = await this.restaurants.findByIdAndUpdate(restaurantId, restaurantChanges, { new: true, runValidators: true });
@@ -357,7 +362,7 @@ export class RestaurantsService {
   }
   async ensureAcceptingOrders(restaurantId: string) { if (!Types.ObjectId.isValid(restaurantId)) throw new NotFoundException('Restaurant not found'); const restaurant = await this.restaurants.findOne({ _id: restaurantId, blocked: false }).lean(); if (!restaurant) throw new NotFoundException('Restaurant not found'); const settings = await this.settings.findOne({ restaurantId }).lean(); return { restaurant, settings }; }
   async update(id: string, input: RestaurantInput, actorRole: Role) {
-    input.orderWhatsapp = normalizeBrazilianWhatsApp(input.orderWhatsapp);
+    if (input.orderWhatsapp !== undefined) input.orderWhatsapp = normalizeBrazilianWhatsApp(input.orderWhatsapp) ?? '';
     if (actorRole !== Role.SUPER_ADMIN && (input.blocked !== undefined || input.establishmentTypeId !== undefined || input.establishmentType !== undefined || input.slug !== undefined)) throw new ForbiddenException('Somente administradores da plataforma podem alterar este campo.');
     if (input.establishmentTypeId) {
       input.establishmentTypeId = this.normalizeEstablishmentTypeId(input.establishmentTypeId);
@@ -367,6 +372,13 @@ export class RestaurantsService {
       input.slug = normalizeRestaurantSlug(String(input.slug || input.name || ''));
       if (!input.slug) throw new BadRequestException('Não foi possível gerar um endereço público válido para o estabelecimento.');
       if (await this.restaurants.exists({ slug: input.slug, _id: { $ne: id } })) throw new ConflictException('Já existe um estabelecimento com este slug.');
+    }
+    if (input.state !== undefined || input.city !== undefined) {
+      const current = await this.restaurants.findById(id).select('state city').lean();
+      if (!current) throw new NotFoundException('Estabelecimento não encontrado.');
+      const locationChanges = await validatedLocationEdit(this.locations, current, input);
+      delete input.state; delete input.city;
+      Object.assign(input, locationChanges);
     }
     const restaurant = await this.restaurants.findByIdAndUpdate(id, updateDocument(input, ['name', 'slug', 'tradeName', 'cnpj', 'email', 'phone', 'whatsapp', 'orderWhatsapp', 'instagram', 'address', 'state', 'city', 'description', 'logoUrl', 'bannerUrl', 'bannerDesktopUrl', 'bannerMobileUrl', 'mapUrl', 'pickupInstructions']), { new: true, runValidators: true });
     if (!restaurant) throw new NotFoundException('Establishment not found');
@@ -514,12 +526,6 @@ export class RestaurantsService {
   }
 
   private async requireActiveType(id: Types.ObjectId) { if (!(await this.establishmentTypes.exists({ _id: id, active: true }))) throw new BadRequestException('O tipo selecionado não existe ou está desativado.'); }
-
-  private async validateLocation(state?: string, city?: string) {
-    if (!state || !city) throw new BadRequestException('Estado e cidade válidos são obrigatórios.');
-    const cities = await this.locations.cities(state);
-    if (!cities.some((candidate) => candidate.name === city.trim())) throw new BadRequestException('A cidade não pertence ao estado selecionado.');
-  }
 
   private async ensureRestaurant(restaurantId: string) {
     if (!Types.ObjectId.isValid(restaurantId) || !(await this.restaurants.exists({ _id: new Types.ObjectId(restaurantId) }))) throw new NotFoundException('Estabelecimento não encontrado.');

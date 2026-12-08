@@ -35,7 +35,7 @@ export function conversationalReply(intent:string,d:Context):string|undefined {
   case 'GREETING':return active?'Oi! 😊 Podemos continuar de onde paramos. '+resumeQuestion(d):'Oi! 😊 Como posso ajudar hoje?';
   case 'THANKS':return active?'Por nada! Seu pedido continua por aqui. 😊':'Por nada! Se precisar, estou por aqui. 😊';
   case 'WAIT':return active?'Claro, sem pressa. Quando voltar, podemos continuar.':'Claro, estou por aqui quando precisar. 😊';
-  case 'CLARIFY':return active?'Só para eu entender direitinho: '+resumeQuestion(d):'Me conta um pouco mais do que você precisa? Posso ajudar com o cardápio, entrega, horários ou pedidos. 😊';
+  case 'CLARIFY':return active?resumeQuestion(d):'Me conta o que você precisa? 😊';
   default:return undefined;
  }
 }

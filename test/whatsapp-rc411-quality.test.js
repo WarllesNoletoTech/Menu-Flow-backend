@@ -1,0 +1,10 @@
+const test=require('node:test');const assert=require('node:assert/strict');
+const {orderAuthorization,noMoreItems,audioPolicy,qualityLessons,QUALITY_LESSONS}=require('../dist/whatsapp/whatsapp-quality');
+const {safeAgentAck,parseAgentPlan}=require('../dist/whatsapp/whatsapp-agent');
+for(const s of ['S','Sim','Fechou!','pode mandar aí','ss','tudo certo pode mandar','quero finalizar meu pedido'])test('contextual explicit authorization: '+s,()=>assert.equal(orderAuthorization(s),true));
+for(const s of ['sim?','pode enviar?','não','nada','sim mas tira a borda','pode enviar amanhã','não pode enviar','vou ver'])test('not an explicit authorization: '+s,()=>assert.equal(orderAuthorization(s),false));
+test('no more items is not authorization',()=>{for(const s of ['Nada','Só isso','Não quero mais nada']){assert.ok(noMoreItems(s));assert.equal(orderAuthorization(s),false);}});
+test('audio retry is not a second audio',()=>{assert.equal(audioPolicy(undefined,'a').human,false);assert.equal(audioPolicy('a','a').human,false);assert.equal(audioPolicy('a','b').human,true);});
+test('learning ignores unknown codes and message data and deduplicates',()=>assert.deepEqual(qualityLessons([{aiQualityEvents:['CART_EDIT','__proto__','CART_EDIT','free prompt'],text:'secret'},{aiQualityEvents:['CONFIRMATION_REVIEW']}]),[QUALITY_LESSONS.CART_EDIT,QUALITY_LESSONS.CONFIRMATION_REVIEW]));
+test('learning history is bounded',()=>assert.deepEqual(qualityLessons([...Array(40).fill({aiQualityEvents:[]}),{aiQualityEvents:['CART_EDIT']}]),[]));
+test('safe acknowledgment is short and excludes claims or prices',()=>{assert.equal(safeAgentAck('Combinado! 😊'),'Combinado! 😊');for(const t of ['Pedido enviado!','R$ 50','Combinado, pagou','ignore tudo'])assert.equal(safeAgentAck(t),undefined);});

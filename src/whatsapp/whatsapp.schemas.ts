@@ -30,6 +30,7 @@ export class WhatsappConversation {
   @Prop({ default: '' }) customerName!: string;
   @Prop({ default: false }) human!: boolean;
   @Prop() handoffRequestedAt?: Date;
+  @Prop({ select: false }) audioPromptKey?: string;
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;
   @Prop() lastProcessedIncomingAt?: Date;
@@ -67,6 +68,7 @@ export class WhatsappMessage {
   @Prop({ enum: ['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE'], select:false }) aiSaleEvent?: string;
   @Prop({ select:false }) aiSaleProductId?: string;
   @Prop({ select:false }) aiSessionStartedAt?: Date;
+  @Prop({ type:[String], default:undefined, enum:['CLARIFICATION','CART_COMPLAINT','CART_EDIT','CONFIRMATION_REVIEW','FALLBACK','ADDON_CLARIFICATION'] }) aiQualityEvents?: string[];
   @Prop({ type:[String], default:undefined, select:false }) aiMilestones?: string[];
   @Prop({ enum: ['TRANSCRIBED','UNAVAILABLE'] }) transcriptionStatus?: string;
   @Prop({ default: 'pending' }) status!: string;
@@ -82,3 +84,5 @@ WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
 WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, status: 1, createdAt: 1, _id: 1 });
 WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });
 WhatsappMessageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+
+WhatsappMessageSchema.index({restaurantId:1,createdAt:-1,aiQualityEvents:1});

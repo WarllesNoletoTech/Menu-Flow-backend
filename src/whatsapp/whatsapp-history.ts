@@ -9,7 +9,10 @@ const days=['domingo','segunda','terca','quarta','quinta','sexta','sabado'];
 const shift=(day:string,n:number)=>new Date(Date.parse(day+'T12:00:00Z')+n*86400000).toISOString().slice(0,10);
 export type HistoryReference={kind:'LAST'|'PREVIOUS'|'FAVORITE'|'RANGE';from?:string;through?:string};
 export function historyReference(text:string,timezone:string,now:Date=new Date()):HistoryReference|undefined{
- const s=norm(text);if(!/\b(?:repete|repetir|mesmo|igual|penultimo|quero (?:o |meu )?pedido|manda (?:o |meu )?pedido)\b/.test(s)||/\b(?:nao|sem|troca|trocar|tira|tirar|mas|so muda|cancelar|e|tambem|acrescenta|adiciona|coloca)\b/.test(s)||s.length>100)return;
+ const s=norm(text);
+ // An habitual order is a history reference, not a product name. Only standalone requests.
+ if(!/[?？]/u.test(text)&&/^(?:(?:me )?(?:manda|mande|envia|envie|ve|traz|pode mandar|pode enviar)|quero|qro|queria|repete|repetir|faz|faca) (?:o |meu |o meu )?(?:pedido )?(?:de sempre|habitual|favorito)$/.test(s))return {kind:'FAVORITE'};
+ if(!/\b(?:repete|repetir|mesmo|igual|penultimo|quero (?:o |meu )?pedido|manda (?:o |meu )?pedido)\b/.test(s)||/\b(?:nao|sem|troca|trocar|tira|tirar|mas|so muda|cancelar|e|tambem|acrescenta|adiciona|coloca)\b/.test(s)||s.length>100)return;
  if(/\b(?:de sempre|habitual|favorito)\b/.test(s))return {kind:'FAVORITE'};
  if(/\bpenultimo\b/.test(s))return {kind:'PREVIOUS'};
  const today=civilDay(now,timezone);

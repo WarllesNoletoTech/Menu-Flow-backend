@@ -24,7 +24,7 @@ export function canRememberHistory(c:{memoryAllowedAt?:unknown;memoryForgotAt?:u
  const allowed=c.memoryAllowedAt?(c.memoryAllowedAt instanceof Date?c.memoryAllowedAt:new Date(String(c.memoryAllowedAt))).getTime():NaN;
  return Number.isFinite(forgotten)&&Number.isFinite(allowed)&&allowed>forgotten;
 }
-export const repeatRequest=(s:string)=>/^(?:(?:repete|repetir|quero repetir|manda|mandar) (?:o )?(?:ultimo|mesmo)(?: pedido)?|(?:quero |manda )?igual (?:ao anterior|da outra vez))$/.test(norm(s));
+export const repeatRequest=(s:string)=>/^(?:(?:repete|repetir|quero repetir|(?:me )?(?:manda|mande|mandar|envia|envie|pode mandar)) (?:o |meu |o meu )?(?:ultimo|mesmo)(?: pedido)?|(?:quero |manda )?igual (?:ao anterior|da outra vez))$/.test(norm(s));
 export const decline=(s:string)=>/^(?:nao|agora nao|nao obrigado|nao obrigada|nao quero|nao precisa|so isso|so o pedido|somente isso|sem|dispenso|nada mais|2)$/.test(norm(s));
 export const acceptOffer=(s:string)=>/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim por favor|pode|pode sim|isso|isso mesmo|quero|quero sim|pode acrescentar|pode adicionar|pode incluir|pode colocar|sim pode incluir|sim pode colocar|sim coloca|coloca sim|inclui sim|bota sim|manda junto|pode mandar junto)$/.test(norm(s).replace(/[,;]+/g,'').replace(/\s+/g,' '));
 export const historyAllowed=(type:unknown)=>type==='RESTAURANT'||type==='CLOTHING';

@@ -20,6 +20,7 @@ import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redact
 import { casualWait, conversationalQuestion, conversationalReply, currentConversationContext, operationalQuestion, resumeQuestion } from './whatsapp-conversation';
 import { commerceLanguage, casualThanks, casualGreeting } from './whatsapp-language';
 import { collectAddress, addressQuestions, locationQuestion, skipLocation, explicitAddressFragment } from './whatsapp-address';
+import { awaitingFixedLocation, fixedLocationRecovery } from './whatsapp-location';
 import { incomingMap, safeDeliveryMap } from '../common/delivery-map';
 import { ShownChoice, choiceNumbers, numberedOptions, resolveChoices, renderProductChoices, displayedProducts, productChoiceQuestion, renderAddonChoices, quantityHint, exactAddonChoices, spokenDigits, splitOrderRequest, compactGroup, compactAddonText, addonListRequest, flavorQuestion, orderOpening, pizzaSliceReply, sliceCount, productSlices, isPizza, compactProductChoices, pizzaTypeReply, productPizzaType, requestedPizzaFlavors, pizzaVariantReply, matchingPizzaRequest, pizzaChoiceText, pizzaFlavorsFromContext } from './whatsapp-choice';
 import { openingStatus } from '../restaurants/business-hours';
@@ -463,6 +464,15 @@ export class WhatsappAiService implements OnModuleInit {
   let command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft +memoryAllowedAt +memoryForgotAt +aiTurnMemory').lean();c.aiTurnMemory=current?.aiTurnMemory;let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
   if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
+  // An explicit opt-out of this optional step is a local checkout operation.
+  // Do not allow a model interpretation to discard it, or to mistake it for a cart edit.
+  if(pilot&&awaitingFixedLocation(d)&&!d.pendingLine&&!d.cartEditProposal&&!d.agentProposal&&!d.operationProposal&&!d.reviewingCart&&(!d.memoryDerivedAddress||memory&&canRememberHistory(consent))){
+   if(skipLocation(text)&&!/[?？]/u.test(text)){
+    d.locationAsked=true;d.checkoutChoices=undefined;d.quote=undefined;d.pendingRequest=undefined;d.pendingQuestion=undefined;d.pendingVariant=undefined;
+    await this.save(c,d);return {text:await this.prepare(c,d,store),source:'RULE'};
+   }
+   if(/^(?:(?:eu )?(?:mandei|enviei|compartilhei) (?:a |minha )?)?localizacao em tempo real$/.test(command))return {text:fixedLocationRecovery(true),source:'RULE'};
+  }
   const privacy=privacyCommand(text);
   if(privacy==='FORGET'){if(d.operationProposal&&!d.pendingKey){d.operationProposal=undefined;d.quote=undefined;await this.save(c,d);}c.aiTurnMemory=undefined;c.aiTurnMemoryDisabled=true;await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1,aiTurnMemory:1}});if(!d.pendingKey&&(d.stage==='memoryAddress'||d.stage==='historyChoice'||d.memoryDerivedAddress)){d.stage=undefined;d.memoryOrderId=undefined;d.historyChoices=undefined;d.repeatActiveId=undefined;d.awaitingWebProof=undefined;d.memoryAddressAsked=true;d.memoryDerivedAddress=undefined;d.address=undefined;d.addressPartial=undefined;d.locationAsked=undefined;d.quote=undefined;await this.save(c,d);}return {text:'Tudo bem. Não vou reutilizar seus pedidos e preferências anteriores. Os registros comerciais necessários continuam separados. Como posso ajudar?',source:'RULE'};}
   if(privacy==='ALLOW'){if(!memory)return {text:'A memória de pedidos não está disponível nesta loja.',source:'RULE'};await this.conversations.updateOne({_id:c._id,restaurantId:c.restaurantId},{$set:{memoryAllowedAt:new Date()}});return {text:'Combinado! Posso consultar seus pedidos concluídos nesta loja para facilitar o atendimento. Você pode pedir para esquecer essas preferências a qualquer momento. O que gostaria de pedir?',source:'RULE'};}
@@ -973,7 +983,6 @@ Acompanhe seu pedido: ${publicMenuBase()}${order.trackingUrl}`;
    }
    else if(d.stage==='location'&&d.fulfillment==='DELIVERY'&&!isFixedBotCommand(text)&&!command.startsWith('pagamento ')&&!command.startsWith('nome ')){
     // Preserve the checkout state instead of looking up products for an acknowledgement.
-    if(affirmative(text))return {text:'Pode enviar por aqui mesmo, em Localização no menu de anexos. 📍 Se preferir, podemos seguir sem ela.',source:'RULE'};
     return {text:locationQuestion,source:'RULE'};
    }
    else if(command.startsWith('nome ')||d.stage==='name'&&!isFixedBotCommand(text)&&naturalName(text)){const name=naturalName(text);if(!name)return {text:'Qual é seu nome, por favor?'};d.customerName=name;changed=true;}

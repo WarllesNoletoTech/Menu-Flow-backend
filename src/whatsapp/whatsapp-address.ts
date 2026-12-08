@@ -2,8 +2,8 @@ import { addressAnswer, nextAddressField, parseCheckoutAddress, checkoutCommand 
 import { spokenDigits } from './whatsapp-choice';
 import { incomingMap } from '../common/delivery-map';
 export const addressQuestions={street:'Qual é a rua da entrega?',number:'Qual é o número da casa? Se não tiver, pode dizer “sem número”.',neighborhood:'Qual é o bairro?'};
-export const locationQuestion='Pode me enviar a localização da entrega aqui pelo WhatsApp? 📍 Toque em anexar (+ ou clipe) e em Localização. Se não conseguir, tudo bem, é só me avisar.';
-export const skipLocation=(text:string)=>/^(?:nao|nao tenho|nao sei|nao consigo|sem localizacao|sem mapa|pular|continuar|nao consigo enviar(?: a localizacao)?|nao quero enviar(?: a localizacao)?|nao obrigado|nao obrigada|nao tenho localizacao|nao sei mandar|nao sei enviar|nao consigo mandar(?: a localizacao)?|nao sei mandar localizacao|nao sei enviar localizacao|pode continuar|segue sem localizacao)$/.test(checkoutCommand(text));
+export { locationQuestion } from './whatsapp-location';
+export const skipLocation=(text:string)=>/^(?:nao|nao tenho|nao sei|nao consigo|sem localizacao|sem mapa|pular|continuar|nao consigo enviar(?: a localizacao)?|nao quero enviar(?: a localizacao)?|nao obrigado|nao obrigada|nao tenho localizacao|nao sei mandar|nao sei enviar|nao consigo mandar(?: a localizacao)?|nao sei mandar localizacao|nao sei enviar localizacao|pode continuar|segue sem localizacao|pode seguir sem localizacao|pode continuar sem localizacao|nao consigo (?:mandar|enviar) (?:a |minha )?localizacao|so (?:o )?endereco|apenas (?:o )?endereco|pode (?:seguir|continuar) (?:so |apenas )?com (?:o )?endereco)$/.test(checkoutCommand(text));
 const fold=(s:string)=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
 const streetPrefix=/^(?:rua|r\.|avenida|av\.?|travessa|tv\.|alameda|rodovia|estrada)\s+/i;
 const label=/\b(bairro|n[uú]mero|n[º°]|nro\.?|complemento|ponto de refer[êe]ncia|refer[êe]ncia)\s*:?\s*/gi;

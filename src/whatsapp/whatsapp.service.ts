@@ -1,7 +1,7 @@
 import { configuredGreetingMenu, parseGreetingMenu, greetingMenuKey, greetingMenuLabel, greetingMenuPayload, greetingDelivered, GreetingMenuType, GreetingAttachment, GreetingUpload, UploadedGreetingMenu, greetingLimit, validateGreetingLimit, listGreetingMenus, activeGreetingMenus, attachmentId, sameAttachment, isUploaded, uploadedTotal, ensureGreetingCapacity, validateGreetingUpload, uploadedGreetingPayload, MAX_GREETING_TOTAL_BYTES } from './whatsapp-greeting-menu';
 import { randomUUID } from 'node:crypto';
 import { burstWindow, burstStage, burstText, selectBurst, joinBurst, arrivedBeforePrompt, MAX_BURST_MESSAGES } from './whatsapp-turn-context';
-import { coordinatesMap } from '../common/delivery-map';
+import { incomingLocation, locationRecoveryReply } from './whatsapp-location';
 import { closeReason, isIdle, SESSION_IDLE_MS } from './whatsapp-session';
 import { audioPolicy, orderAuthorization } from './whatsapp-quality';
 import { privacyCommand } from './whatsapp-personalization';
@@ -220,15 +220,15 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         const at = new Date(Number(message.timestamp) * 1000);
         if (!withinWindow(at) || !Number.isFinite(at.getTime())) continue;
         const audio = message.type === 'audio';
-        const location = message.type === 'location' ? coordinatesMap(message.location?.latitude,message.location?.longitude) : undefined;
-        const text = (location || (audio ? '[Áudio recebido]' : message.type === 'text' ? message.text?.body : message.interactive?.button_reply?.id || message.interactive?.list_reply?.id)) || '[Mensagem não textual: consulte o atendimento humano]';
+        const location = incomingLocation(message);
+        const text = (location?.text || (audio ? '[Áudio recebido]' : message.type === 'text' ? message.text?.body : message.interactive?.button_reply?.id || message.interactive?.list_reply?.id)) || '[Mensagem não textual: consulte o atendimento humano]';
         if (typeof text !== 'string') continue;
         let c;
         const filter = { restaurantId: connection.restaurantId, phoneNumberId, customerPhone: message.from };
         try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }); }
         catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
         if (!c) throw new ServiceUnavailableException();
-        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(message.type==='text'?{incomingKind:'text'}:{}), ...(audio?{mediaKind:'audio'}:{}) }); }
+        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key: `in:${phoneNumberId}:${message.id}`, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(location?.incomingKind?{incomingKind:location.incomingKind}:message.type==='text'?{incomingKind:'text'}:text.startsWith('[Mensagem não textual')?{incomingKind:'non_text'}:{}), ...(audio?{mediaKind:'audio'}:{}) }); }
         catch (error: any) { if (error.code !== 11000) throw error; await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at } }); continue; }
         const name = (Array.isArray(value.contacts) ? value.contacts : []).find((item: any) => item?.wa_id === message.from)?.profile?.name;
         await this.conversations.updateOne({ _id: c._id }, { $max: { lastIncomingAt: at }, $set: { lastText: text.slice(0,300), ...(typeof name === 'string' ? { customerName: name.slice(0,100) } : {}) } });
@@ -445,7 +445,13 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if (eligible) {
       const setting = await this.settings.findOne({ restaurantId: connection.restaurantId }).lean();
       const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), ...messageTemplates(connection), address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
-      const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
+      const nonText = message.text.startsWith('[Mensagem não textual');
+      let locationReply: string|undefined;
+      if(message.incomingKind==='location_unavailable'||message.incomingKind==='unsupported'||(nonText&&!message.incomingKind)){
+        const saved=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).select('+aiDraft').lean();
+        locationReply=locationRecoveryReply(message,saved?.aiDraft);
+      }
+      const effectiveText = nonText ? 'atendente' : message.text;
       const fixed = botReply(effectiveText, botData);
       const menuRequest = requestedMenuKind(effectiveText);
       const numericCheckout = !!choiceNumbers(command) && await this.ai.expectsNumber(c);
@@ -457,7 +463,8 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const staleConfirmation=confirming&&arrivedBeforePrompt(message,prompt);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
       let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean;sendRequestedMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
-      if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
+      if(locationReply)reply={text:locationReply,source:'RULE'};
+      else if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
       else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
       else if(menuRequest){
@@ -495,7 +502,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const greetingMenus=(reply.sendGreetingMenu||reply.sendRequestedMenu)&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
       const greetingMenu=greetingMenus.length===1&&!isUploaded(greetingMenus[0])?greetingMenus[0]:undefined;
       await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending', ...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{}) } }, { upsert: true });
-      if (reply.human || (message.text.startsWith('[Mensagem não textual'))) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
+      if (reply.human || (nonText&&!locationReply)) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
     }
     if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1, aiTurnMemory:1 } });
     await this.messages.updateOne({ _id: message._id }, { $set: { status: 'received' } });

@@ -66,7 +66,7 @@ export class WhatsappMessage {
   @Prop({ enum: ['IN', 'OUT'], required: true }) direction!: string;
   @Prop({ required: true }) text!: string;
   @Prop() metaId?: string;
-  @Prop({ enum: ['text'] }) incomingKind?: string;
+  @Prop({ enum: ['text','location_unavailable','unsupported','non_text'] }) incomingKind?: string;
   @Prop({ type: [String], default: undefined, select: false }) batchMemberKeys?: string[];
   @Prop({ select: false }) batchedInto?: string;
   @Prop({ enum: ['audio'] }) mediaKind?: string;

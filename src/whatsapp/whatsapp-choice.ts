@@ -72,6 +72,11 @@ export function requestedPizzaFlavors(text:string,group:AiProduct['groups'][numb
  if(!/sabor/i.test(group.name)||text.includes('?')||isProductQuestionLike(text))return null;
  const v=commerceLanguage(text).replace(/[.!]+$/g,'').trim();
  if(/\b(?:nao|sem|trocar|troca|mudar|muda|tirar|retirar|remover|cancelar|outro|outra pizza|ou)\b/.test(v)||splitOrderRequest(v).length>1)return null;
+ // A standalone pair of halves is a pizza configuration when matched to a live flavor group.
+ const bare=v.replace(/^(?:(?:eu )?(?:quero|queria|vou querer|prefiro|manda)\s+)?/,'');
+ if(/^(?:metade|meia|1\/2)\s/.test(bare)){
+  const hits=exactAddonChoices(bare,group);return hits&&hits.length===2&&hits.length<=group.max?hits:null;
+ }
  const m=/^(?:(?:eu )?(?:quero|queria|vou querer|gostaria de|prefiro|escolho|pode ser|vai ser|manda)\s+)?(?:(?:uma|um|a|o|\d{1,2})\s+)?(?:pizza(?:\s+(?:tradicional|salgada|doce))?(?:\s+(?:pequena|media|grande|gigante|broto|familia|p|m|g|gg))?(?:\s*\(?\s*(?:de\s+)?\d{1,2}\s+fatias?\s*\)?)?|(?:tradicional|salgada|doce)|(?:pequena|media|grande|gigante)|(?:de\s+)?\d{1,2}\s+fatias?)\s+(?:de\s+|sabor\s+)?(.+)$/.exec(v);
  if(!m)return null;
  const flavor=m[1].replace(/\s+(?:pequena|media|grande|gigante|broto|familia|p|m|g|gg)$/,'');
@@ -159,8 +164,14 @@ export function pizzaVariantReply(text:string):{size?:string;type?:'traditional'
  return {size,type:type?(type==='doce'?'sweet':'traditional'):undefined,slices};
 }
 // Only use complete matches to narrow candidates; never infer sweetness from a food name.
+export function pizzaFlavorsFromContext(text:string,group:AiProduct['groups'][number]){
+ const direct=requestedPizzaFlavors(text,group);if(direct)return direct;
+ // A slash can be a flavor separator. Only split stored turns after attempting the complete text.
+ const hits=text.split(' / ').map(t=>requestedPizzaFlavors(t,group)).filter((x):x is NonNullable<typeof x>=>!!x);
+ const keys=new Set(hits.map(x=>x.map(a=>a.id).sort().join('|')));return keys.size===1?hits[0]:null;
+}
 export function matchingPizzaRequest(text:string,products:AiProduct[]){
- return products.filter(isPizza).flatMap(p=>p.groups.filter(g=>/sabor/i.test(g.name)).map(g=>{const hits=text.split(' / ').map(t=>requestedPizzaFlavors(t,g)).filter((x):x is NonNullable<typeof x>=>!!x);const keys=new Set(hits.map(x=>x.map(a=>a.id).sort().join('|')));return {p,g,chosen:keys.size===1?hits[0]:null};}).filter(x=>x.chosen&&x.chosen.length>=x.g.min&&x.chosen.length<=x.g.max));
+ return products.filter(isPizza).flatMap(p=>p.groups.filter(g=>/sabor/i.test(g.name)).map(g=>({p,g,chosen:pizzaFlavorsFromContext(text,g)})).filter(x=>x.chosen&&x.chosen.length>=x.g.min&&x.chosen.length<=x.g.max));
 }
 export function pizzaChoiceText(products:AiProduct[],flavors?:string[]):string{
  const shown=displayedProducts(products);

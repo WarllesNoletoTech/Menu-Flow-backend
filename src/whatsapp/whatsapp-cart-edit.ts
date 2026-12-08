@@ -58,3 +58,13 @@ export function modelCartEdit(plan:{productIds:string[];items:unknown[]},items:C
  if(plan.items.length){const valid=parseAiItems(plan.items,products.filter(p=>!p.approximate||p.id===old.productId));if(!valid||valid.length!==1)return null;replacement=valid[0];if(JSON.stringify(row(old))===JSON.stringify(row(replacement)))return null;}
  const edit={index,replacement};return applyCartEdit(items,products,edit)!==null?edit:null;
 }
+
+// A global draft operation is independent of a pending product or checkout step.
+export function globalCartCommand(text:string):'SHOW_CART'|'CLEAR_CART'|'REMOVE_UNAVAILABLE'|undefined{
+ const v=commerceLanguage(text).replace(/[.!?]+$/,'').trim();
+ if(/^(?:(?:eu )?(?:quero|queria|gostaria de|pode|poderia|voce pode) )?(?:me (?:mande|manda|mostra|mostre|envia|envie|diz|diga)|ver|mostrar|mostra|mostre|listar|manda|mande|envia|envie|conferir) (?:o |meu |o meu )?carrinho(?: atual)?(?: por favor)?$/.test(v)||/^(?:meu carrinho|carrinho atual|o que (?:tem|esta) no (?:meu )?carrinho|quais (?:sao )?os itens do (?:meu )?carrinho)$/.test(v))return 'SHOW_CART';
+ if(/[?？]/u.test(text))return undefined;
+ if(/^(?:(?:eu )?(?:quero|queria|gostaria de|pode|poderia|voce pode) )?(?:(?:remover|remove|remova|tirar|tira|tire|excluir|exclua|apagar|apague|retirar|retire|limpar|limpa|limpe|esvaziar|esvazie|zerar|zera|zere) (?:(?:todos os |todos |os )?itens (?:do |de meu |do meu )(?:pedido|carrinho)|(?:o |meu |o meu )?carrinho|tudo(?: (?:do |do meu )(?:pedido|carrinho))?)|novo pedido|fazer (?:um )?(?:outro|novo) pedido|comecar de novo|reiniciar pedido|cancelar carrinho)(?: por favor)?$/.test(v))return 'CLEAR_CART';
+ if(/^(?:(?:quero|pode) )?(?:remover|remova|retirar|retire|tira|tirar) (?:os )?(?:itens )?indisponiveis$/.test(v))return 'REMOVE_UNAVAILABLE';
+ return undefined;
+}

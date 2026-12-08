@@ -39,9 +39,11 @@ function setup(initialFeeCents = 125) {
   const feeSources = [];
   const events = [];
   let feeCents = initialFeeCents;
+  let sequence = 0;
 
   const service = new OrdersService(
     {
+      db: { db: { collection: () => ({ findOneAndUpdate: async () => ({ sequence: ++sequence }) }) } },
       findOne: filter => query(orders.find(order => order.idempotencyKey === filter.idempotencyKey && (
         filter.customerId === null ? order.customerId == null : filter.customerId.$in.includes(order.customerId?.toString())
       ))),

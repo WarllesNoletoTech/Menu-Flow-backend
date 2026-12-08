@@ -11,6 +11,7 @@ import {
 import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
 import { randomBytes } from "crypto";
+import { nextOrderNumber } from "./order-number";
 import { Model, Types } from "mongoose";
 import {
   Category,
@@ -505,7 +506,7 @@ export class OrdersService {
             ...(authenticatedCustomerId ? { customerId: authenticatedCustomerId } : {}),
             idempotencyKey,
             publicToken,
-            orderNumber: this.newOrderNumber(),
+            orderNumber: await this.newOrderNumber(),
             customerName: input.customerName.trim(),
             phone: input.phone.trim(),
             fulfillment: input.fulfillment,
@@ -620,7 +621,7 @@ export class OrdersService {
       try {
         order = await this.orders.create({
           restaurantId: rid,
-          orderNumber: this.newOrderNumber(),
+          orderNumber: await this.newOrderNumber(),
           publicToken: randomBytes(32).toString("base64url"),
           customerName: input.tableName,
           phone: "SALAO",
@@ -1012,10 +1013,10 @@ export class OrdersService {
       whatsappUrl: buildWhatsAppUrl(restaurant.orderWhatsapp, whatsappMessage),
     };
   }
-  private newOrderNumber() {
-    const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    const bytes = randomBytes(6);
-    return `MF-${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("")}`;
+  private async newOrderNumber() {
+    const db = this.orders.db.db;
+    if (!db) throw new Error("Banco de pedidos indisponível.");
+    return nextOrderNumber(db.collection<{ _id: string; sequence: number }>("menu_flow_order_counters"));
   }
   private objectId(value: string, message: string, notFound = false) {
     if (!Types.ObjectId.isValid(value)) {

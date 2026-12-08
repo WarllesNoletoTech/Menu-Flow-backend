@@ -16,7 +16,7 @@ export function parseAiItems(value:unknown,products:AiProduct[]):CheckoutItem[]|
  items.push({productId:row.productId,quantity:row.quantity,addons:row.addons.map((a:any)=>({groupId:a.groupId,addonId:a.addonId})),observation:typeof row.observation==='string'?row.observation.slice(0,150):undefined});}
  return items;
 }
-export function redactAI(text:string){return text.slice(0,600).replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,'[dado omitido]').replace(/\b(?:\d[ .()-]?){8,}\b/g,'[número omitido]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[e-mail omitido]');}
+export function redactAI(text:string){return text.slice(0,600).replace(/https?:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\btoken=[A-Za-z0-9_-]+/gi,'[link omitido]').replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,'[dado omitido]').replace(/\b(?:\d[ .()-]?){8,}\b/g,'[número omitido]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[e-mail omitido]');}
 export function estimatedAiCost(input:number,output:number,rateIn:number,rateOut:number,fx:number){return [input,output,rateIn,rateOut,fx].every(n=>Number.isFinite(n)&&n>=0)&&fx>0&&(rateIn>0||rateOut>0)?(input*rateIn+output*rateOut)/1e6*fx:null;}
 
 // Only generic catalog requests browse; a named product remains a targeted search.

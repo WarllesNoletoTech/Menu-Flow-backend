@@ -12,7 +12,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
-import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES, isGreeting } from './whatsapp.logic';
+import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES, isGreeting, requestedMenuKind, menuHint } from './whatsapp.logic';
 import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
 
 class MetaRecipientNotAllowedException extends BadRequestException {}
@@ -447,6 +447,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const botData = { name: store.name, customerName: c.customerName, menuUrl: this.menuUrl(store.slug), ...messageTemplates(connection), address: store.address, mapUrl: store.mapUrl, openingHours: setting?.openingHours || [], timezone: store.timezone, open: store.open, deliveryEnabled: setting?.deliveryEnabled === true, pickupEnabled: setting?.pickupEnabled !== false };
       const effectiveText = message.text.startsWith('[Mensagem não textual') ? 'atendente' : message.text;
       const fixed = botReply(effectiveText, botData);
+      const menuRequest = requestedMenuKind(effectiveText);
       const numericCheckout = !!choiceNumbers(command) && await this.ai.expectsNumber(c);
       const confirming = !numericCheckout&&(orderAuthorization(effectiveText)||(!/[?？]/u.test(effectiveText)&&/^confirmar\s+[a-f0-9]{8}$/.test(command)))&&await this.ai.expectsConfirmation(c);
       const prompt = numericCheckout||confirming ? await this.messages.findOne({restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT',key:{$regex:'^bot:'}}).sort({createdAt:-1,_id:-1}).select('key status sentAt createdAt').lean() : null;
@@ -455,10 +456,19 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const staleNumber = numericCheckout && arrivedBeforePrompt(message,prompt);
       const staleConfirmation=confirming&&arrivedBeforePrompt(message,prompt);
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
-      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
+      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean;sendRequestedMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
       if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
       else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
+      else if(menuRequest){
+        // Explicit file requests reuse the same durable, tenant-scoped media queue as the greeting.
+        // No model call or cart mutation is needed to deliver configured files.
+        const files=activeGreetingMenus(connection);
+        const sendFiles=menuRequest!=='digital'&&files.length>0;
+        const text=menuRequest==='files'?(sendFiles?'Claro! 😊 Segue o cardápio em anexo.':`Ainda não temos um cardápio em arquivo cadastrado. Você pode consultar o digital:${menuHint(botData.menuUrl)}`):
+          `Claro! 😊 Confira nosso cardápio:${menuHint(botData.menuUrl)}${sendFiles?' Vou enviar os arquivos por aqui também.':''}`;
+        reply={text,source:'RULE',sendGreetingMenu:sendFiles};
+      }
       else if (track && !numericCheckout && (command==='5' || process.env.WHATSAPP_AI_FIRST==='false' || !await this.ai.enabled(c.restaurantId))) reply = {text:await this.ai.track(c),source:'RULE'};
       else if (!(stop || (fixed.human && !numericCheckout) || message.text.startsWith('[Mensagem não textual'))) {
         try {
@@ -482,7 +492,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const live = await this.conversations.findOne({ _id:c._id, restaurantId:connection.restaurantId }).lean();
       if (!live || (live.optedOut && !stop) || (live.human && !reply.human && !reply.optedOut)) { await this.messages.updateOne({_id:message._id},{$set:{status:'received'}}); return; }
       // Deterministic key prevents duplicate replies after a worker restart.
-      const greetingMenus=reply.sendGreetingMenu&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
+      const greetingMenus=(reply.sendGreetingMenu||reply.sendRequestedMenu)&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
       const greetingMenu=greetingMenus.length===1&&!isUploaded(greetingMenus[0])?greetingMenus[0]:undefined;
       await this.messages.updateOne({ key: `bot:${message.key}` }, { $setOnInsert: { restaurantId: connection.restaurantId, conversationId: c._id, key: `bot:${message.key}`, direction: 'OUT', text: reply.text, source:reply.source||'RULE', controlReply: reply.optedOut ? 'stop' : reply.human ? 'handoff' : '', status: 'pending', ...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{}) } }, { upsert: true });
       if (reply.human || (message.text.startsWith('[Mensagem não textual'))) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });

@@ -13,7 +13,7 @@ const response=intent=>({status:'completed',output:[{content:[{type:'output_text
 const readOnly=intent=>({intent,productIds:[],items:[]});
 function fixture({draft,enabled=true,result=readOnly('CLARIFY'),fail=false,qualityRows=[]}={}){
  let current=draft,seq=0;const calls=[],writes=[],reservations=[],queries=[],qualityWrites=[];
- const svc=new WhatsappAiService({findById:()=>chain({aiEnabled:enabled})},{find(filter){assert.equal(filter.restaurantId,rid);assert.equal(filter.available,true);queries.push(filter);let rows=docs.filter(p=>filter.categoryId.$in.includes(p.categoryId));if(filter._id?.$in)rows=rows.filter(p=>filter._id.$in.includes(p._id));if(filter._id?.$nin)rows=rows.filter(p=>!filter._id.$nin.includes(p._id));if(filter.$or)rows=rows.filter(p=>filter.$or.some(q=>q.name?.test(p.name)||q.description?.test(p.description)||q.categoryId?.$in.includes(p.categoryId)));return chain(rows);}},
+ const svc=new WhatsappAiService({findById:()=>chain({aiEnabled:enabled})},{find(filter){assert.equal(filter.restaurantId,rid);assert.equal(filter.available,true);queries.push(filter);let rows=docs.filter(p=>filter.$expr.$in[1].includes(String(p.categoryId)));if(filter._id?.$in)rows=rows.filter(p=>filter._id.$in.includes(p._id));if(filter._id?.$nin)rows=rows.filter(p=>!filter._id.$nin.includes(p._id));if(filter.$or)rows=rows.filter(p=>filter.$or.some(q=>q.name?.test(p.name)||q.description?.test(p.description)||q.$expr?.$in[1].includes(String(p.categoryId))));return chain(rows);}},
  {find(filter){assert.equal(filter.restaurantId,rid);return chain([{_id:cat,name:'Bebidas'}])}},
  {find(filter){assert.equal(filter.restaurantId,rid);return chain([{method:'PIX'},{method:'CASH'}])}},
  {find(filter){assert.equal(filter.restaurantId,rid);return chain([])}},{},

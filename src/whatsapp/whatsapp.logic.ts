@@ -52,7 +52,17 @@ export function wantsHuman(text: string) {
   return casualHuman(text)||['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte','falar com uma pessoa','falar com alguem','falar com a equipe','falar com o suporte','chama atendente','chama um humano','atendimento com pessoa','pessoa real','falar com pessoa real','quero um atendente de verdade'].includes(value)
     || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa(?: real)?|loja|equipe|suporte|responsavel|alguem(?: da equipe)?)|(?:me )?cham(?:a|ar|e) (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
 }
-export function isMenuRequest(text:string){const v=normalize(text).replace(/[!?.,]+$/g,'');return ['1','cardapio','cardapo','menu digital','cardapio digital','ver cardapio','pedido','pedir','fazer pedido','quero fazer um pedido'].includes(v)||/^(?:(?:eu )?(?:quero|gostaria de|posso|pode|poderia) )?(?:ver|receber|mandar|enviar|me mandar|me enviar|mostrar|me mostrar) (?:o |seu |meu )?(?:cardapio|menu)(?: digital)?(?: por favor)?$/.test(v);}
+/** A standalone request for the actual menu files/link, not an order or a numeric checkout answer. */
+export function requestedMenuKind(text:string):'all'|'files'|'digital'|undefined {
+  let v=normalize(text).replace(/[!?.,;:]+/g,' ').replace(/\s+/g,' ').trim();
+  v=v.replace(/^(?:oi|ola|opa|bom dia|boa tarde|boa noite) /,'').replace(/(?: por favor| pfv| pfvr| pff| de novo| novamente)+$/,'').trim();
+  v=v.replace(/^(?:eu )?(?:(?:quero|qro|kero|queria|gostaria de|posso|pode|podem|poderia) )?(?:(?:me )?(?:ver|receber|manda|mandar|mande|envia|enviar|envie|mostrar|mostra|mostre|passa|passar|passe) )?(?:(?:so|somente|apenas) )?(?:(?:o|a|os|as|seu|seus|sua|um|uma) )?/,'').trim();
+  if(/^(?:cardapio|cardapo|menu)$/.test(v))return 'all';
+  if(/^(?:cardapio|cardapo|menu) (?:digital|online|on-line|em link)$/.test(v)||/^(?:link|site) (?:do |de )?(?:cardapio|menu)(?: digital)?$/.test(v))return 'digital';
+  if(/^(?:cardapio|cardapo|menu) (?:fisico|em (?:foto|fotos|imagem|imagens|pdf|arquivo|arquivos)|pdf|foto|imagem|impresso)$/.test(v)||/^(?:foto|fotos|imagem|imagens|pdf|arquivo|arquivos) (?:do |de )?(?:cardapio|menu)$/.test(v))return 'files';
+  return undefined;
+}
+export function isMenuRequest(text:string){if(requestedMenuKind(text)&&normalize(text).replace(/[!?.,]+$/g,'')!=='menu')return true;const v=normalize(text).replace(/[!?.,]+$/g,'');return ['1','cardapio','cardapo','menu digital','cardapio digital','ver cardapio','pedido','pedir','fazer pedido','quero fazer um pedido'].includes(v)||/^(?:(?:eu )?(?:quero|gostaria de|posso|pode|poderia) )?(?:ver|receber|mandar|enviar|me mandar|me enviar|mostrar|me mostrar) (?:o |seu |meu )?(?:cardapio|menu)(?: digital)?(?: por favor)?$/.test(v);}
 export function isGreeting(text:string){return casualGreeting(text)||/^(?:oi|ola|opa|oie|bom dia|boa tarde|boa noite|oi tudo bem|ola tudo bem|menu|inicio)[!?., ]*$/.test(normalize(text));}
 export function isFixedBotCommand(text: string) {
   const value = normalize(text).replace(/[!?.,]+$/g, '').trim();

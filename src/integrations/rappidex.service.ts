@@ -283,7 +283,9 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     order.rappidexLastUpdateAt = effectiveDate;
     order.rappidexSyncedAt = order.rappidexSyncedAt ?? new Date();
     order.rappidexSyncRequested = false;
-    order.rappidexSyncStatus = 'SYNCED';
+    order.rappidexSyncStatus = event.status === 'CANCELADO' ? 'CANCELLED' : 'SYNCED';
+    if (event.status !== 'AGUARDANDO_LIBERACAO') order.rappidexReleaseRequested = false;
+    if (event.status === 'CANCELADO' || event.status === 'FINALIZADO') order.rappidexCancelRequested = false;
     order.rappidexSyncError = '';
     if (event.motoboyName !== undefined) order.rappidexMotoboyName = event.motoboyName;
     if (event.motoboyPhone !== undefined) order.rappidexMotoboyPhone = event.motoboyPhone;
@@ -457,7 +459,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       if (!deliveryId) throw new Error('A Rappidex não retornou o identificador da entrega.');
 
       await this.orders.updateOne(
-        { _id: order._id },
+        { _id: order._id, $or: [{ rappidexDeliveryId: { $exists: false } }, { rappidexDeliveryId: null }, { rappidexDeliveryId: '' }] },
         {
           $set: {
             rappidexSyncRequested: false,
@@ -487,7 +489,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         `Menu Flow -> Rappidex order=${order.orderNumber || order._id} deliveryId=${deliveryId}`,
       );
 
-      if (order.rappidexReleaseRequested || order.status === 'READY') {
+      if (fresh?.rappidexReleaseRequested || fresh?.status === 'READY') {
         await this.requestRelease(order._id.toString());
       }
     } catch (error) {
@@ -531,22 +533,27 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         order,
         'release',
       );
+      if (response?.found === false) throw new Error('Entrega não encontrada na Rappidex para liberação.');
       const nextStatus = response?.delivery?.status;
+      // Do not overwrite an event that arrived while the HTTP release was in flight.
       await this.orders.updateOne(
         { _id: order._id },
         {
           $set: {
             rappidexReleaseRequested: false,
             rappidexSyncError: '',
-            ...(nextStatus
-              ? {
-                  rappidexStatus: nextStatus,
-                  rappidexStatusLabel: RAPPIDEX_STATUS_LABELS[nextStatus] || nextStatus,
-                }
-              : {}),
           },
         },
       );
+      // Only the free status is safe as a provisional response; assigned/terminal statuses are delivered by webhook.
+      if (nextStatus === 'PENDENTE') {
+        await this.orders.updateOne(
+          { _id: order._id, rappidexStatus: 'AGUARDANDO_LIBERACAO' },
+          { $set: { rappidexStatus: nextStatus, rappidexStatusLabel: RAPPIDEX_STATUS_LABELS[nextStatus] } },
+        );
+      }
+      const fresh = await this.orders.findById(order._id).lean();
+      if (fresh) this.gateway.publishOrderUpdated(fresh.restaurantId.toString(), fresh.customerId?.toString(), fresh);
     } catch (error) {
       await this.orders.updateOne(
         { _id: order._id },

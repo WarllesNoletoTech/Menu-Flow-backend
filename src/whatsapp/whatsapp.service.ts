@@ -10,7 +10,7 @@ import { WhatsappAiService } from './whatsapp-ai.service';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { Restaurant, RestaurantSettings } from '../common/schemas';
+import { Order, Restaurant, RestaurantSettings } from '../common/schemas';
 import { WhatsappConnection, WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
 import { botReply, decryptToken, encryptToken, normalize, withinWindow, messageTemplates, MESSAGE_STYLE_VERSION, shortMessage, publicMenuUrl, DEFAULT_MESSAGES, isGreeting, requestedMenuKind, menuHint } from './whatsapp.logic';
 import { isExplicitRecipientRejection, sendWithTestRecipientFallback, testSenderIds } from './whatsapp.recipient';
@@ -30,6 +30,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     @InjectModel(Restaurant.name) private readonly restaurants: Model<Restaurant>,
     @InjectModel(RestaurantSettings.name) private readonly settings: Model<RestaurantSettings>,
     private readonly ai: WhatsappAiService,
+    @InjectModel(Order.name) private readonly orders?: Model<Order>,
   ) {}
   async onModuleInit() {
     // Unique indexes are a correctness requirement for tenant isolation and deduplication.
@@ -351,7 +352,15 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled', error: 'Conversa indisponível, loja bloqueada ou janela encerrada.' } }); return;
     }
     if (message.direction === 'OUT') {
-      if (c.sessionClosedAt || (c.optedOut && message.controlReply !== 'stop') || ((message.key.startsWith('bot:') || message.greetingMenuParentKey) && (!connection.enabled || (c.human && !message.controlReply)))) { await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled' } }); return; }
+      const arrivalMatch = /^rappidex-arrival:([a-f0-9]{24})$/i.exec(message.key || '');
+      if (arrivalMatch) {
+        // Do not reopen a bot session or send an obsolete notice after completion/cancellation.
+        const order = this.orders && await this.orders.findOne({ _id: arrivalMatch[1], restaurantId: connection.restaurantId, fulfillment: 'DELIVERY', status: 'OUT_FOR_DELIVERY', rappidexStatus: { $in: ['CHEGOU_DESTINO','AGUARDANDO_CODIGO'] }, rappidexArrivalAt: { $gt: new Date(Date.now()-15*60000) } }).select('_id').lean();
+        if (!connection.enabled || c.optedOut || !order) {
+          await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled', error: 'Aviso de chegada indisponível ou desatualizado.' } }); return;
+        }
+      }
+      if ((!arrivalMatch && c.sessionClosedAt) || (c.optedOut && message.controlReply !== 'stop') || ((message.key.startsWith('bot:') || message.greetingMenuParentKey) && (!connection.enabled || (c.human && !message.controlReply)))) { await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled' } }); return; }
       // Media is its own durable outbound row. It is sent only after Meta accepted the greeting.
       const scope={restaurantId:connection.restaurantId,conversationId:c._id};
       const menus=activeGreetingMenus(connection);

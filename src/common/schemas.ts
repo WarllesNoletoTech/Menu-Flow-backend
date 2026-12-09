@@ -366,6 +366,7 @@ export class Order {
   @Prop() rappidexLastAttemptAt?: Date;
   @Prop() rappidexSyncedAt?: Date;
   @Prop() rappidexLastUpdateAt?: Date;
+  @Prop() rappidexArrivalAt?: Date;
   @Prop() rappidexSyncError?: string;
   @Prop({ default: false, index: true }) rappidexReleaseRequested?: boolean;
   @Prop({ default: false, index: true }) rappidexCancelRequested?: boolean;

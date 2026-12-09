@@ -11,6 +11,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Order, Restaurant } from '../common/schemas';
 import { OrdersGateway } from '../orders/orders.gateway';
+import { RappidexArrivalNoticeService } from './rappidex-arrival-notice.service';
 
 type RappidexCreateResponse = {
   accepted?: boolean;
@@ -91,6 +92,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     @InjectModel(Restaurant.name) private readonly restaurants: Model<Restaurant>,
     private readonly config: ConfigService,
     private readonly gateway: OrdersGateway,
+    private readonly arrivalNotices?: RappidexArrivalNoticeService,
   ) {}
 
   onModuleInit() {
@@ -206,6 +208,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     }
 
     if (event.eventId && order.rappidexLastEventId === event.eventId) {
+      // Resume enqueue if the webhook was committed before a transient queue failure.
+      if (order.rappidexArrivalAt) await this.arrivalNotices?.enqueue(order);
       return {
         ok: true,
         duplicate: true,
@@ -277,6 +281,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
 
     order.rappidexDeliveryId = event.deliveryId;
     order.rappidexStatus = event.status;
+    if (event.status === 'CHEGOU_DESTINO' && !order.rappidexArrivalAt) order.rappidexArrivalAt = effectiveDate;
     order.rappidexStatusLabel =
       event.statusLabel?.trim() || RAPPIDEX_STATUS_LABELS[event.status] || event.status;
     order.rappidexLastEventId = event.eventId;
@@ -311,6 +316,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       order.customerId?.toString(),
       json,
     );
+
+    if (order.rappidexArrivalAt) await this.arrivalNotices?.enqueue(order);
 
     this.logger.log(
       `Rappidex -> Menu Flow order=${order.orderNumber || order._id.toString()} deliveryId=${event.deliveryId} rappidexStatus=${event.status} menuFlowStatus=${order.status}`,

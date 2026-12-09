@@ -475,7 +475,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if(locationReply)reply={text:locationReply,source:'RULE'};
       else if(wrongPrompt&&!staleConfirmation){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
-      else if (staleNumber) reply = {text:'Recebi esse número antes de enviar a última pergunta. Pode escrever o nome da opção que deseja?',source:'RULE'};
+      else if (staleNumber) reply = {text:'Só para não confundir as opções: responda à última pergunta pelo nome ou envie o número novamente. 😊',source:'RULE'};
       else if(menuRequest){
         // Explicit file requests reuse the same durable, tenant-scoped media queue as the greeting.
         // No model call or cart mutation is needed to deliver configured files.

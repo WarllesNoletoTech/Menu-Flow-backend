@@ -49,7 +49,10 @@ export function quantityHint(text:string):number {
 }
 export function exactAddonChoices(text:string,group:AiProduct['groups'][number]){
  const clean=(v:string)=>v.replace(/^(?:(?:eu )?(?:vou querer|gostaria de|queria|quero|prefiro|escolho|pode ser|vai ser|me ve|me manda|manda))\s+/,'').replace(/^(?:(?:a |uma )?(?:outra )?(?:metade|meia)|1\/2|(?:a )?outra)\s+(?:de\s+)?/,'').replace(/^(?:e de|de)\s+/,'').replace(/\s+por favor$/,'').trim();
- let v=clean(expandCatalogAliases(checkoutCommand(text)));if(group.max===1)v=v.replace(/^(?:1|um|uma)\s+/,'');if(!v||v.length>600)return null;
+ let v=clean(expandCatalogAliases(checkoutCommand(text)));
+ // A maximum of two flavors does not mean two are required. Recognize explicit whole-pizza choices.
+ if(/\bsabores?\b/i.test(group.name))v=v.replace(/^(?:(?:so|somente|apenas) (?:de )?|(?:inteir[ao]|100\s*%) (?:de )?)/,'').replace(/\s+(?:so|somente|apenas|inteir[ao]|100\s*%)$/,'').trim();
+ if(group.max===1)v=v.replace(/^(?:1|um|uma)\s+/,'');if(!v||v.length>600)return null;
  const labels=group.addons.map(a=>({a,label:expandCatalogAliases(a.name).trim()})).filter(x=>x.label);
  const exact=labels.filter(x=>x.label===v);if(exact.length===1)return [exact[0].a];if(exact.length>1)return null;
  // Resolve only complete, unambiguous matches. Preserve “frango com catupiry” as a single flavor.
@@ -163,9 +166,16 @@ export function pizzaVariantReply(text:string):{size?:string;type?:'traditional'
  if(rest&&!size&&slices===undefined||!type&&!size&&slices===undefined)return undefined;
  return {size,type:type?(type==='doce'?'sweet':'traditional'):undefined,slices};
 }
+// A bare catalog flavor is meaningful only when the entire reply matches one live option.
+// Explicit halves, questions, numeric selections and edits keep their existing handling.
+export function standalonePizzaFlavor(text:string,group:AiProduct['groups'][number]){
+ if(!/sabores?/i.test(group.name)||/[?？\n]/u.test(text)||/\b(?:metade|meia|1\/2|nao|sem|trocar|remover|tirar|cancelar)\b/.test(commerceLanguage(text))||isProductQuestionLike(text)||choiceNumbers(text))return null;
+ const choices=exactAddonChoices(text,group);
+ return choices?.length===1?choices:null;
+}
 // Only use complete matches to narrow candidates; never infer sweetness from a food name.
 export function pizzaFlavorsFromContext(text:string,group:AiProduct['groups'][number]){
- const direct=requestedPizzaFlavors(text,group);if(direct)return direct;
+ const direct=requestedPizzaFlavors(text,group)||standalonePizzaFlavor(text,group);if(direct)return direct;
  // A slash can be a flavor separator. Only split stored turns after attempting the complete text.
  const hits=text.split(' / ').map(t=>requestedPizzaFlavors(t,group)).filter((x):x is NonNullable<typeof x>=>!!x);
  const keys=new Set(hits.map(x=>x.map(a=>a.id).sort().join('|')));return keys.size===1?hits[0]:null;

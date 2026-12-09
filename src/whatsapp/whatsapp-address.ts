@@ -10,7 +10,7 @@ const label=/\b(bairro|n[uú]mero|n[º°]|nro\.?|complemento|ponto de refer[êe]
 const referencePrefix=/^(?:perto d[aeo]|ao lado d[aeo]|em frente|atr[aá]s d[aeo]|pr[oó]ximo|esquina|casa (?:azul|verde|branca|amarela|vermelha)|port[aã]o|bloco|apto|apartamento)\b/i;
 export const explicitAddressFragment=(text:string)=>streetPrefix.test(text.trim())||/^(?:endere[çc]o|bairro|n[uú]mero|n[º°]|complemento|refer[êe]ncia|ponto de refer[êe]ncia|cep)\b/i.test(text.trim())||referencePrefix.test(text.trim());
 /** Collect only supplied values; CEP is optional. Explicit fields can arrive in any order. */
-export function collectAddress(text:string,previous:Record<string,string>,city:string,state:string):{partial:Record<string,string>;address?:Record<string,string>;error?:string}{
+export function collectAddress(text:string,previous:Record<string,string>,city:string,state:string,knownNeighborhoods:readonly string[]=[]):{partial:Record<string,string>;address?:Record<string,string>;error?:string}{
  const partial={...previous};const raw=text.trim();const map=incomingMap(raw);if(map)partial.mapUrl=map;
  const finish=()=>{
   // Reconfirm coordinates only if an already known street, number or neighborhood changes.
@@ -44,6 +44,13 @@ export function collectAddress(text:string,previous:Record<string,string>,city:s
   remainder.push(...values.slice(1));
  }
  let parts=[...leading.split(/[,;\n]+/).map(clean).filter(Boolean),...remainder];
+ // Only split an unlabelled suffix when it matches a registered, active neighborhood.
+ // Preserve street names such as "Rua Jardim Ipiranga" when no street body remains.
+ if(parts.length&&streetPrefix.test(parts[0])&&!matches.some(m=>fold(m[1])==='bairro')){
+  const words=parts[0].split(/\s+/);const suffixes=knownNeighborhoods.map(name=>({name,words:fold(name).split(/\s+/)})).filter(z=>z.words.length&&z.words.length<words.length).sort((a,b)=>b.words.length-a.words.length);
+  const found=suffixes.find(z=>fold(words.slice(-z.words.length).join(' '))===z.words.join(' '));
+  if(found){const street=words.slice(0,-found.words.length).join(' ');if(streetPrefix.test(street)&&(!partial.neighborhood||fold(partial.neighborhood)===fold(found.name))&&put('neighborhood',found.name))parts[0]=street;}
+ }
  // A number followed by a neighborhood can be given in one reply without punctuation.
  if(partial.street&&parts.length){const m=parts[0].match(/^(\d+[a-z]?|s\/n)\s+([\p{L}].+)$/iu);if(m&&!partial.neighborhood)parts=[m[1],m[2],...parts.slice(1)];}
  // Recognize an explicitly named street followed by a number and neighborhood; avoid numbered street names.

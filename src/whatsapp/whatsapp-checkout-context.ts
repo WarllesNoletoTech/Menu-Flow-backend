@@ -20,7 +20,7 @@ export function checkoutIntentCommand(intent:string,stage:string|undefined,text:
 // No names, addresses, coordinates, private links, or payment instrument details leave this local path.
 export function checkoutModelInput(text:string,stage:string|undefined,command=checkoutCommand(text)){
  if(/https?:\/\/|www\.|\btoken=|\b(?:cpf|cnpj|senha|chave pix)\b/i.test(text))return '[dado privado recebido; backend valida]';
- if(/\b(?:meu nome|endere[cç]o|rua|avenida|travessa|bairro)\b/i.test(text)&&!operationalQuestion(text)&&!conversationalQuestion(text)||/^nome\b/i.test(text))return '[dado de cadastro recebido; backend valida]';
+ if(/\b(?:meu nome|endere[cç]o|rua|avenida|travessa|alameda|rodovia|estrada|bairro|complemento|refer[eê]ncia|cep)\b/i.test(text)&&!operationalQuestion(text)&&!conversationalQuestion(text)||/^nome\b/i.test(text))return '[dado de cadastro recebido; backend valida]';
  if(['name','address','location'].includes(stage||'')&&!conversationalQuestion(text)&&!operationalQuestion(text)&&!['entrega','retirada','sem troco'].includes(command)&&!command.startsWith('pagamento '))return '[resposta de cadastro recebida; backend valida]';
  return text;
 }

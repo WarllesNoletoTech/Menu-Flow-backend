@@ -45,9 +45,16 @@ export function listGreetingMenus(connection:{greetingMenuType?:unknown;greeting
 export function activeGreetingMenus(connection:Parameters<typeof listGreetingMenus>[0]&{greetingMenuLimit?:unknown}){return listGreetingMenus(connection).slice(0,greetingLimit(connection?.greetingMenuLimit));}
 export function sameAttachment(a:GreetingAttachment,b:GreetingAttachment){return isUploaded(a)?isUploaded(b)&&a.fileId===b.fileId&&a.type===b.type:!isUploaded(b)&&sameGreetingMenu(a,b);}
 export function uploadedTotal(menus:GreetingAttachment[]){return menus.reduce((sum,m)=>sum+(isUploaded(m)?m.size:0),0);}
+// Multipart parsers can decode UTF-8 filenames as Latin-1. Repair only a reversible,
+// valid UTF-8 sequence; leave already-correct names unchanged.
+export function normalizeGreetingFilename(name:string):string{
+ if(!/[ÃÂ]/.test(name)||[...name].some(ch=>ch.codePointAt(0)!>255))return name;
+ const bytes=Buffer.from(name,'latin1');const decoded=bytes.toString('utf8');
+ return !decoded.includes('\uFFFD')&&Buffer.from(decoded,'utf8').equals(bytes)?decoded.normalize('NFC'):name;
+}
 export function validateGreetingUpload(file:GreetingUpload|undefined,fileId:string):UploadedGreetingMenu {
   if(!file||!Buffer.isBuffer(file.buffer)||!file.buffer.length||file.buffer.length>MAX_GREETING_FILE_BYTES||file.size!==file.buffer.length)throw new Error('Envie um arquivo de até 5 MB.');
-  const b=file.buffer;const name=String(file.originalname||'cardapio').replace(/[^\p{L}\p{N} ._()-]/gu,'_').slice(0,100);
+  const b=file.buffer;const name=normalizeGreetingFilename(String(file.originalname||'cardapio')).replace(/[^\p{L}\p{N} ._()-]/gu,'_').slice(0,100);
   const pdf=b.subarray(0,5).toString()==='%PDF-'&&/%%EOF\s*$/.test(b.subarray(-1024).toString('latin1'));
   const png=b.length>=24&&b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))&&b.subarray(12,16).toString()==='IHDR';
   const jpg=b.length>=4&&b[0]===255&&b[1]===216&&b[2]===255&&b[b.length-2]===255&&b[b.length-1]===217;

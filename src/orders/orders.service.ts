@@ -1,3 +1,4 @@
+import { PrinterService } from '../printer/printer.service';
 import { safeDeliveryMap } from '../common/delivery-map';
 import {
   BadRequestException,
@@ -7,6 +8,7 @@ import {
   Injectable,
   NotFoundException,
   Optional,
+  Logger,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
@@ -210,6 +212,7 @@ export class OrdersService {
     @Inject(RappidexIntegrationService)
     private readonly rappidex: RappidexIntegrationService | undefined,
     private readonly developmentFee: DevelopmentFeeService,
+    @Optional() private readonly printer?: PrinterService,
   ) {}
 
   async quote(restaurantId: string, input: CheckoutPricingInput, source: CheckoutSource = 'WEB') {
@@ -867,6 +870,7 @@ export class OrdersService {
     if (status === "ACCEPTED") {
       order.acceptedAt = now;
       order.acceptedBy = actor;
+      if (order.fulfillment !== "TABLE" && this.printer) order.printerAutoPending = true;
     }
     if (status === "PREPARING") order.preparingAt = now;
     if (status === "READY") order.readyAt = now;
@@ -917,6 +921,10 @@ export class OrdersService {
         tableName,
         orderNumber: order.orderNumber,
       }).catch(() => undefined);
+    }
+    if (status === "ACCEPTED" && order.fulfillment !== "TABLE" && this.printer) {
+      try { await this.printer.flushDigitalOrder(rid.toHexString(), order._id.toString()); }
+      catch (error) { new Logger(OrdersService.name).warn(`Falha ao enfileirar impressão automática do pedido ${order._id.toString()}: ${error instanceof Error ? error.name : "erro"}`); }
     }
     this.rappidex?.handleOrderStatusChange(order._id.toString(), status);
     return order;

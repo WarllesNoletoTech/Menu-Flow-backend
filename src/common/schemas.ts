@@ -342,6 +342,7 @@ export class Order {
     changedAt: Date;
     changedBy?: Types.ObjectId;
   }>;
+  @Prop({ default: false }) printerAutoPending?: boolean;
   @Prop() acceptedAt?: Date;
   @Prop() preparingAt?: Date;
   @Prop() readyAt?: Date;
@@ -693,6 +694,8 @@ export class RestaurantSettings {
   @Prop({ default: false }) printerEnabled!: boolean;
   @Prop({ default: true }) printerAutoKitchen!: boolean;
   @Prop({ default: true }) printerAutoBar!: boolean;
+  @Prop({ default: false }) printerAutoWeb!: boolean;
+  @Prop({ default: false }) printerAutoWhatsApp!: boolean;
   @Prop({ default: false }) printerAutoBill!: boolean;
   @Prop({ default: false }) printerAutoCashOpen!: boolean;
   @Prop({ default: false }) printerAutoCashSupply!: boolean;
@@ -826,6 +829,8 @@ export class PrintJob {
   @Prop({ trim: true }) claimedBy?: string;
   @Prop() claimedAt?: Date;
   @Prop() leaseUntil?: Date;
+  @Prop() printStartedAt?: Date;
+  @Prop({ enum: [58, 80] }) paperWidth?: 58 | 80;
   @Prop() printedAt?: Date;
   @Prop() failedAt?: Date;
   @Prop({ trim: true, maxlength: 1000 }) error?: string;

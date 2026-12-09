@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
-import { IsArray, IsBoolean, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsArray, IsBoolean, IsInt, Min, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
@@ -9,6 +9,8 @@ class PrinterSettingsDto {
   @IsOptional() @IsBoolean() printerEnabled?: boolean;
   @IsOptional() @IsBoolean() printerAutoKitchen?: boolean;
   @IsOptional() @IsBoolean() printerAutoBar?: boolean;
+  @IsOptional() @IsBoolean() printerAutoWeb?: boolean;
+  @IsOptional() @IsBoolean() printerAutoWhatsApp?: boolean;
   @IsOptional() @IsBoolean() printerAutoBill?: boolean;
   @IsOptional() @IsBoolean() printerAutoCashOpen?: boolean;
   @IsOptional() @IsBoolean() printerAutoCashSupply?: boolean;
@@ -21,7 +23,12 @@ class ClaimDto {
   @IsOptional() @IsString() @MaxLength(160) deviceName?: string;
   @IsOptional() @IsArray() @IsIn(['KITCHEN', 'CASHIER', 'BAR'], { each: true }) roles?: Array<'KITCHEN' | 'CASHIER' | 'BAR'>;
 }
+class StartDto {
+  @IsString() @MaxLength(160) deviceId!: string;
+  @IsInt() @Min(1) attempt!: number;
+}
 class AckDto {
+  @IsOptional() @IsInt() @Min(1) attempt?: number;
   @IsString() @MaxLength(160) deviceId!: string;
   @IsBoolean() success!: boolean;
   @IsOptional() @IsString() @MaxLength(1000) error?: string;
@@ -41,6 +48,8 @@ export class PrinterController {
   @Post('jobs/receipt/:orderId') @Roles(Role.RESTAURANT_ADMIN)
   receipt(@Req() req: RequestWithActor, @Param('orderId') orderId: string) { return this.printer.queueDigitalReceiptForActor(req.user, orderId); }
   @Post('jobs/bill/:sessionId') bill(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string) { return this.printer.queueBillForActor(req.user, sessionId); }
+  @Post('jobs/:jobId/reprint') @Roles(Role.RESTAURANT_ADMIN)
+  reprint(@Req() req: RequestWithActor, @Param('jobId') jobId: string) { return this.printer.reprintFailed(req.user, jobId); }
   @Get('jobs/recent') recent(@Req() req: RequestWithActor) { return this.printer.recent(req.user); }
 }
 
@@ -48,5 +57,6 @@ export class PrinterController {
 export class PrinterAgentController {
   constructor(private readonly printer: PrinterService) {}
   @Post('claim') claim(@Headers('x-menuflow-printer-token') token: string | undefined, @Body() body: ClaimDto) { return this.printer.claim(token, body); }
+  @Post('jobs/:jobId/start') start(@Headers('x-menuflow-printer-token') token: string | undefined, @Param('jobId') jobId: string, @Body() body: StartDto) { return this.printer.startPrint(token, jobId, body); }
   @Patch('jobs/:jobId') acknowledge(@Headers('x-menuflow-printer-token') token: string | undefined, @Param('jobId') jobId: string, @Body() body: AckDto) { return this.printer.acknowledge(token, jobId, body); }
 }

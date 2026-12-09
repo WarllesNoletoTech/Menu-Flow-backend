@@ -1,3 +1,4 @@
+import { PrinterModule } from '../printer/printer.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Category, CategorySchema, Coupon, CouponSchema, Customer, CustomerSchema, DeliveryZone, DeliveryZoneSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema } from '../common/schemas';
@@ -12,7 +13,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 
 @Module({
-  imports: [AuthModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+  imports: [PrinterModule, AuthModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
     { name: Order.name, schema: OrderSchema },
     { name: Category.name, schema: CategorySchema },
     { name: Product.name, schema: ProductSchema },

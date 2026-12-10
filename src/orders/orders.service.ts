@@ -10,6 +10,8 @@ import {
   NotFoundException,
   Optional,
   Logger,
+  OnModuleDestroy,
+  OnModuleInit,
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
@@ -202,7 +204,9 @@ export function addressBelongsToRestaurant(
 class CheckoutCouponUnavailableException extends BadRequestException {}
 
 @Injectable()
-export class OrdersService {
+export class OrdersService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(OrdersService.name);
+  private checkoutNoticeTimer?: NodeJS.Timeout;
   constructor(
     @InjectModel(Order.name) private readonly orders: Model<Order>,
     @InjectModel(Product.name) private readonly products: Model<Product>,
@@ -460,6 +464,17 @@ export class OrdersService {
     return { restaurant, items, couponId, pricing };
   }
 
+  onModuleInit() {
+    this.checkoutNoticeTimer = setInterval(() => {
+      void this.flushCheckoutNotices().catch(error => this.logger.warn(`Falha na fila de avisos de pedidos: ${error instanceof Error ? error.name : 'erro'}`));
+    }, 15_000);
+    this.checkoutNoticeTimer.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.checkoutNoticeTimer) clearInterval(this.checkoutNoticeTimer);
+  }
+
   async create(
     restaurantId: string,
     input: CheckoutInput,
@@ -480,6 +495,7 @@ export class OrdersService {
         this.assertCheckoutRetry(existing, input, source);
         const restaurant = await this.restaurants.findById(rid).lean();
         if (!restaurant) throw new NotFoundException("Estabelecimento não encontrado.");
+        this.queueCheckoutNotice(existing._id, restaurant.tradeName || restaurant.name);
         return this.checkoutResponse(existing, restaurant);
       }
     }
@@ -558,6 +574,7 @@ export class OrdersService {
             rappidexReleaseRequested: false,
             rappidexCancelRequested: false,
             status: "PENDING",
+            checkoutNoticePending: true,
             statusHistory: [
               {
                 status: "PENDING",
@@ -568,23 +585,26 @@ export class OrdersService {
               },
             ],
           };
-          if (couponId) {
-            order = await this.orders.db.transaction(async (session) => {
-              const [created] = await this.orders.create([values], { session });
-              await this.consumeCoupon(couponId, session);
-              return created;
-            });
-          } else {
-            order = await this.orders.create(values);
-          }
+          order = await this.orders.db.transaction(async (session) => {
+            const [created] = await this.orders.create([values], { session });
+            if (couponId) await this.consumeCoupon(couponId, session);
+            await this.customers.findOneAndUpdate(
+              { restaurantId: rid, phone: input.phone.trim() },
+              {
+                $set: { name: input.customerName.trim() },
+                $max: { lastOrderAt: new Date() },
+                ...(customerAddress ? { $addToSet: { addresses: customerAddress } } : {}),
+                $inc: { orderCount: 1, totalSpent: totalCents / 100 },
+              },
+              { upsert: true, session },
+            );
+            return created;
+          });
           break;
         } catch (error) {
-          if (
-            (error as { code?: number; keyPattern?: Record<string, number> })
-              .code !== 11000 ||
-            (error as any).keyPattern?.orderNumber !== 1 ||
-            attempt === 4
-          )
+          const mongo = error as { code?: number; keyPattern?: Record<string, number> };
+          if (mongo.code !== 11000 || attempt === 4 ||
+              !(mongo.keyPattern?.orderNumber === 1 || (mongo.keyPattern?.restaurantId === 1 && mongo.keyPattern?.phone === 1)))
             throw error;
         }
       }
@@ -592,29 +612,9 @@ export class OrdersService {
         throw new ConflictException(
           "Não foi possível gerar um código único para o pedido.",
         );
-      await this.customers.findOneAndUpdate(
-        { restaurantId: rid, phone: input.phone.trim() },
-        {
-          $set: { name: input.customerName.trim(), lastOrderAt: new Date() },
-          ...(customerAddress
-            ? { $addToSet: { addresses: customerAddress } }
-            : {}),
-          $inc: { orderCount: 1, totalSpent: totalCents / 100 },
-        },
-        { upsert: true },
-      );
-      this.gateway.publishNewOrder(rid.toHexString(), {
-        ...order.toJSON(),
-        restaurantName: restaurant.tradeName || restaurant.name,
-      });
-      void this.notifications.notifyNewOrder({
-        restaurantId: rid.toHexString(),
-        restaurantName: restaurant.tradeName || restaurant.name,
-        orderNumber: order.orderNumber,
-        totalCents: order.totalCents,
-        fulfillment: order.fulfillment,
-      }).catch(() => undefined);
-      return this.checkoutResponse(order.toObject(), restaurant);
+      this.queueCheckoutNotice(order._id, restaurant.tradeName || restaurant.name);
+      const { checkoutNoticePending, ...snapshot } = order.toObject();
+      return this.checkoutResponse(snapshot, restaurant);
     } catch (error) {
       const mongoError = error as { code?: number; keyPattern?: Record<string, number> };
       if (retryFilter && (mongoError.code === 11000 || error instanceof CheckoutCouponUnavailableException)) {
@@ -623,6 +623,7 @@ export class OrdersService {
           this.assertCheckoutRetry(existing, input, source);
           const restaurant = await this.restaurants.findById(rid).lean();
           if (!restaurant) throw new NotFoundException("Estabelecimento não encontrado.");
+          this.queueCheckoutNotice(existing._id, restaurant.tradeName || restaurant.name);
           return this.checkoutResponse(existing, restaurant);
         }
         if (mongoError.keyPattern?.idempotencyKey === 1)
@@ -630,6 +631,63 @@ export class OrdersService {
       }
       throw error;
     }
+  }
+
+  private queueCheckoutNotice(orderId: Types.ObjectId, restaurantName: string) {
+    void this.dispatchCheckoutNotice(orderId, restaurantName).catch(error =>
+      this.logger.warn(`Aviso do pedido ${orderId} pendente de nova tentativa: ${error instanceof Error ? error.name : 'erro'}`),
+    );
+  }
+
+  private async flushCheckoutNotices() {
+    const pending = await this.orders.find({
+      checkoutNoticePending: true,
+      $or: [{ checkoutNoticeNextAttemptAt: null }, { checkoutNoticeNextAttemptAt: { $lte: new Date() } }],
+    }).select('_id').sort({ checkoutNoticeNextAttemptAt: 1, createdAt: 1 }).limit(20).lean();
+    await Promise.allSettled(pending.map(order => this.dispatchCheckoutNotice(order._id)));
+  }
+
+  private async dispatchCheckoutNotice(orderId: Types.ObjectId, restaurantName?: string) {
+    const now = new Date();
+    const retryAt = new Date(now.getTime() + 60_000);
+    const order = await this.orders.findOneAndUpdate(
+      {
+        _id: orderId,
+        checkoutNoticePending: true,
+        $or: [{ checkoutNoticeNextAttemptAt: null }, { checkoutNoticeNextAttemptAt: { $lte: now } }],
+      },
+      { $set: { checkoutNoticeNextAttemptAt: retryAt } },
+      { new: true, timestamps: false },
+    ).select('+checkoutNoticePublishedAt').lean();
+    if (!order) return;
+    if (order.status === 'PENDING') {
+      if (!restaurantName) {
+        const restaurant = await this.restaurants.findById(order.restaurantId).select('name tradeName').lean();
+        restaurantName = restaurant?.tradeName || restaurant?.name || 'Menu Flow';
+      }
+      if (!order.checkoutNoticePublishedAt) {
+        const { checkoutNoticePublishedAt, ...snapshot } = order;
+        this.gateway.publishNewOrder(String(order.restaurantId), { ...snapshot, restaurantName });
+        await this.orders.updateOne(
+          { _id: orderId, checkoutNoticeNextAttemptAt: retryAt },
+          { $set: { checkoutNoticePublishedAt: now } },
+          { timestamps: false },
+        );
+      }
+      await this.notifications.notifyNewOrder({
+        restaurantId: String(order.restaurantId),
+        restaurantName,
+        orderNumber: order.orderNumber,
+        totalCents: order.totalCents,
+        fulfillment: order.fulfillment,
+        deliveryKey: String(order._id),
+      });
+    }
+    await this.orders.updateOne(
+      { _id: orderId, checkoutNoticeNextAttemptAt: retryAt },
+      { $unset: { checkoutNoticePending: 1, checkoutNoticeNextAttemptAt: 1, checkoutNoticePublishedAt: 1 } },
+      { timestamps: false },
+    );
   }
 
   async createTableOrder(restaurantId: string, input: TableOrderInput, actorId?: string, qr?: TableQrCheckout) {
@@ -687,6 +745,7 @@ export class OrdersService {
           rappidexReleaseRequested: false,
           rappidexCancelRequested: false,
           status: orderStatus,
+          ...(orderStatus === 'PREPARING' ? { printerAutoPending: true } : {}),
           preparingAt: orderStatus === "PREPARING" ? new Date() : undefined,
           readyAt: orderStatus === "READY" ? new Date() : undefined,
           statusHistory: [{ status: orderStatus, changedAt: new Date(), ...(actor ? { changedBy: actor } : {}) }],

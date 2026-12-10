@@ -102,18 +102,33 @@ export class PrinterService {
     return result;
   }
 
+  async flushTableOrder(restaurantId: string, orderId: string) {
+    const result = await this.queueProductionOrder(restaurantId, orderId, true);
+    await this.orders.updateOne(
+      { _id: this.oid(orderId, 'Pedido inválido.'), restaurantId: this.oid(restaurantId, 'Estabelecimento inválido.'), printerAutoPending: true },
+      { $set: { printerAutoPending: false } },
+    );
+    return result;
+  }
+
   private async recoverDigitalOrders(restaurantId: Types.ObjectId) {
     const key = restaurantId.toString(); const now = Date.now();
     if ((this.recoveryAt.get(key) ?? 0) > now - 60_000) return;
     if (this.recoveryAt.size > 1000) this.recoveryAt.clear();
     this.recoveryAt.set(key, now);
-    const pending = await this.orders.find({ restaurantId, printerAutoPending: true, fulfillment: { $in: ['DELIVERY', 'PICKUP'] } }).select('_id status acceptedAt').sort({ acceptedAt: 1 }).limit(25).lean();
+    const pending = await this.orders.find({ restaurantId, printerAutoPending: true }).select('_id status fulfillment acceptedAt preparingAt').sort({ createdAt: 1 }).limit(25).lean();
     for (const order of pending) {
-      if (!['ACCEPTED', 'PREPARING'].includes(order.status) || !order.acceptedAt || new Date(order.acceptedAt).getTime() < now - 12 * 60 * 60 * 1000) {
+      const isTable = order.fulfillment === 'TABLE';
+      const startedAt = isTable ? order.preparingAt : order.acceptedAt;
+      const canPrint = isTable ? order.status === 'PREPARING' : ['ACCEPTED', 'PREPARING'].includes(order.status);
+      if (!canPrint || !startedAt || new Date(startedAt).getTime() < now - 12 * 60 * 60 * 1000) {
         await this.orders.updateOne({ _id: order._id, restaurantId, printerAutoPending: true }, { $set: { printerAutoPending: false } });
         continue;
       }
-      try { await this.flushDigitalOrder(key, order._id.toString()); } catch { /* keep durable flag for next poll */ }
+      try {
+        if (isTable) await this.flushTableOrder(key, order._id.toString());
+        else await this.flushDigitalOrder(key, order._id.toString());
+      } catch { /* keep durable flag for next poll */ }
     }
   }
 
@@ -156,6 +171,7 @@ export class PrinterService {
     let printableSectors = 0;
     let disabledSectors = 0;
     for (const sector of sectors) {
+      if (automatic && order.productionStates?.some(state => state.sector === sector && state.status === 'READY')) continue;
       const items = (order.items || []).filter((item: any) => (item.productionSector ?? 'KITCHEN') === sector);
       if (!items.length) continue;
       printableSectors += 1;

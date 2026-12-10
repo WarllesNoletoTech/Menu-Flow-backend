@@ -4,6 +4,7 @@ import { ClientSession, HydratedDocument, Model, Types } from 'mongoose';
 import { Role } from '../common/roles';
 import { CashMovement, CashRegisterShift, Restaurant, User } from '../common/schemas';
 import { PrinterService } from '../printer/printer.service';
+import { financialOperationKey } from '../common/financial-operation-key';
 
 export type CashActor = { sub: string; role: Role; restaurantId: string };
 type PaymentMethod = 'PIX' | 'CASH' | 'CREDIT_CARD' | 'DEBIT_CARD';
@@ -86,34 +87,58 @@ export class CashRegisterService {
     return this.contextForShift(rid, populated as any);
   }
 
-  async supply(actor: CashActor, input: { amountCents: number; note?: string }) {
-    await this.assertAccess(actor);
-    if (input.amountCents <= 0) throw new BadRequestException('Informe um valor de suprimento maior que zero.');
-    const { shift, movement } = await this.withOpenShift(actor, async (shift, session) => {
-      const [movement] = await this.movements.create([{
-        restaurantId: this.rid(actor), shiftId: shift._id, type: 'SUPPLY', amountCents: input.amountCents, method: 'CASH',
-        recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Suprimento de caixa', sourceType: 'MANUAL_SUPPLY',
-      }], { session });
-      return { shift, movement };
-    });
-    await this.autoPrintCash(actor, 'SUPPLY', movement._id.toString());
-    return this.contextForShift(this.rid(actor), shift as any);
+  async supply(actor: CashActor, input: { amountCents: number; note?: string }, key?: string) {
+    return this.recordManualMovement(actor, 'SUPPLY', input, key);
   }
 
-  async withdrawal(actor: CashActor, input: { amountCents: number; note?: string }) {
+  async withdrawal(actor: CashActor, input: { amountCents: number; note?: string }, key?: string) {
+    return this.recordManualMovement(actor, 'WITHDRAWAL', input, key);
+  }
+
+  private async recordManualMovement(
+    actor: CashActor, type: 'SUPPLY' | 'WITHDRAWAL', input: { amountCents: number; note?: string }, key?: string,
+  ) {
     await this.assertAccess(actor);
-    if (input.amountCents <= 0) throw new BadRequestException('Informe um valor de sangria maior que zero.');
-    const { shift, movement } = await this.withOpenShift(actor, async (shift, session) => {
-      const summary = await this.summaryForShift(shift._id, session);
-      if (input.amountCents > summary.expectedCashCents) throw new BadRequestException('A sangria não pode ser maior que o dinheiro esperado no caixa.');
-      const [movement] = await this.movements.create([{
-        restaurantId: this.rid(actor), shiftId: shift._id, type: 'WITHDRAWAL', amountCents: input.amountCents, method: 'CASH',
-        recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Sangria de caixa', sourceType: 'MANUAL_WITHDRAWAL',
-      }], { session });
-      return { shift, movement };
-    });
-    await this.autoPrintCash(actor, 'WITHDRAWAL', movement._id.toString());
-    return this.contextForShift(this.rid(actor), shift as any);
+    const isWithdrawal = type === 'WITHDRAWAL';
+    if (input.amountCents <= 0)
+      throw new BadRequestException(isWithdrawal ? 'Informe um valor de sangria maior que zero.' : 'Informe um valor de suprimento maior que zero.');
+    const rid = this.rid(actor);
+    const requestKey = financialOperationKey(key);
+    const sourceKey = requestKey ? `CASH:${rid}:${this.uid(actor)}:${type}:${requestKey}` : undefined;
+    const note = input.note?.trim() || (isWithdrawal ? 'Sangria de caixa' : 'Suprimento de caixa');
+    const readPrevious = async (session?: ClientSession) => {
+      if (!sourceKey) return null;
+      const previous = await this.movements.findOne({ restaurantId: rid, sourceKey }).session(session ?? null).lean();
+      if (previous && (previous.amountCents !== input.amountCents || previous.note !== note))
+        throw new ConflictException('A chave pertence a outra operação de caixa.');
+      return previous;
+    };
+    let movement = await readPrevious();
+    if (!movement) {
+      try {
+        const result = await this.withOpenShift(actor, async (shift, session) => {
+          const previous = await readPrevious(session);
+          if (previous) return { movement: previous, created: false };
+          if (isWithdrawal && input.amountCents > (await this.summaryForShift(shift._id, session)).expectedCashCents)
+            throw new BadRequestException('A sangria não pode ser maior que o dinheiro esperado no caixa.');
+          const [recorded] = await this.movements.create([{
+            restaurantId: rid, shiftId: shift._id, type, amountCents: input.amountCents, method: 'CASH',
+            recordedBy: this.uid(actor), recordedAt: new Date(), note, sourceKey,
+            sourceType: isWithdrawal ? 'MANUAL_WITHDRAWAL' : 'MANUAL_SUPPLY',
+          }], { session });
+          return { movement: recorded.toObject(), created: true };
+        });
+        movement = result.movement;
+        if (result.created) await this.autoPrintCash(actor, type, movement._id.toString());
+      } catch (error) {
+        // A replay may overlap the original turn closing or a unique-key race.
+        movement = await readPrevious();
+        if (!movement) throw error;
+      }
+    }
+    const shift = await this.shifts.findOne({ _id: movement.shiftId, restaurantId: rid }).lean();
+    if (!shift) throw new NotFoundException('Caixa não encontrado.');
+    return this.contextForShift(rid, shift);
   }
 
   async close(actor: CashActor, input: { declaredCashCents?: number; note?: string }) {
@@ -135,7 +160,7 @@ export class CashRegisterService {
       this.shifts.findById(shiftId).populate('openedBy', 'name').populate('closedBy', 'name').lean(),
       this.movements.find({ shiftId }).populate('recordedBy', 'name').sort({ recordedAt: -1 }).lean(),
     ]);
-    await this.autoPrintCash(actor, 'CLOSE');
+    await this.autoPrintCash(actor, 'CLOSE', shiftId.toString());
     return { shift: closed, summary, movements };
   }
 
@@ -154,8 +179,15 @@ export class CashRegisterService {
 
   async printCurrent(actor: CashActor) {
     await this.assertAccess(actor);
+    return this.printShift(actor);
+  }
+
+  private async printShift(actor: CashActor, shiftId?: string) {
     const rid = this.rid(actor);
-    const shift = await this.shifts.findOne({ restaurantId: rid }).sort({ openedAt: -1 }).populate('openedBy', 'name').populate('closedBy', 'name').lean();
+    const shift = await this.shifts.findOne({
+      restaurantId: rid,
+      ...(shiftId ? { _id: this.oid(shiftId, 'Caixa inválido.') } : {}),
+    }).sort({ openedAt: -1 }).populate('openedBy', 'name').populate('closedBy', 'name').lean();
     if (!shift) throw new NotFoundException('Nenhuma operação de caixa encontrada para imprimir.');
     const context = await this.contextForShift(rid, shift as any);
     const paper = await this.printer.paperWidthForActor(actor);
@@ -175,14 +207,14 @@ export class CashRegisterService {
     return this.printer.queueCashierTextForActor(actor, `CASH_${movement.type}`, content, { shiftId: String(movement.shiftId), movementId: String((movement as any)._id), type: movement.type });
   }
 
-  private async autoPrintCash(actor: CashActor, operation: 'OPEN' | 'SUPPLY' | 'WITHDRAWAL' | 'CLOSE', movementId?: string) {
+  private async autoPrintCash(actor: CashActor, operation: 'OPEN' | 'SUPPLY' | 'WITHDRAWAL' | 'CLOSE', sourceId: string) {
     try {
       const settings = await this.printer.automaticSettings(actor.restaurantId);
       if (!settings.enabled) return;
       const allowed = operation === 'OPEN' ? settings.cashOpen : operation === 'SUPPLY' ? settings.cashSupply : operation === 'WITHDRAWAL' ? settings.cashWithdrawal : settings.cashClose;
       if (!allowed) return;
-      if (operation === 'CLOSE') await this.printCurrent(actor);
-      else if (movementId) await this.printMovement(actor, movementId);
+      if (operation === 'CLOSE') await this.printShift(actor, sourceId);
+      else await this.printMovement(actor, sourceId);
     } catch (error) {
       this.logger.error(`Falha na impressão automática da operação de caixa ${operation}`, error instanceof Error ? error.stack : String(error));
     }

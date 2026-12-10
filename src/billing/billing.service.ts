@@ -898,6 +898,9 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   }
 
   async generate(period: string) {
+    const now = new Date();
+    if (this.periodRange(period, DEFAULT_BILLING_TIMEZONE).end >= now)
+      throw new BadRequestException("A mensalidade só pode ser gerada após o encerramento do mês de referência.");
     const defaultPlan = await this.ensureDefaultRevenuePlan();
     const restaurants = await this.restaurants
       .find({ blocked: { $ne: true } })
@@ -906,6 +909,11 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     const results: Array<Record<string, unknown>> = [];
     for (const restaurant of restaurants) {
       const { start, end } = this.periodRange(period, restaurant.timezone || DEFAULT_BILLING_TIMEZONE);
+      // A loja pode ainda estar no último dia do mês quando o ciclo vira em São Paulo.
+      if (end >= now) {
+        results.push({ restaurantId: restaurant._id, awaitingPeriodClose: true });
+        continue;
+      }
       const existing = await this.invoices.exists({
         restaurantId: (restaurant as any)._id,
         period,

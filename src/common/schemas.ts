@@ -344,6 +344,9 @@ export class Order {
     changedBy?: Types.ObjectId;
   }>;
   @Prop({ default: false }) printerAutoPending?: boolean;
+  @Prop({ select: false }) checkoutNoticePending?: boolean;
+  @Prop({ select: false }) checkoutNoticeNextAttemptAt?: Date;
+  @Prop({ select: false }) checkoutNoticePublishedAt?: Date;
   @Prop() acceptedAt?: Date;
   @Prop() preparingAt?: Date;
   @Prop() readyAt?: Date;
@@ -372,12 +375,15 @@ export class Order {
   @Prop() rappidexSyncError?: string;
   @Prop({ default: false, index: true }) rappidexReleaseRequested?: boolean;
   @Prop({ default: false, index: true }) rappidexCancelRequested?: boolean;
+  @Prop() rappidexCancelNextAttemptAt?: Date;
+  @Prop({ min: 0 }) rappidexCancelAttempts?: number;
   @Prop() rappidexMotoboyName?: string;
   @Prop() rappidexMotoboyPhone?: string;
 }
 export const OrderSchema = SchemaFactory.createForClass(Order);
 OrderSchema.set("optimisticConcurrency", true);
 OrderSchema.index({ restaurantId: 1, createdAt: -1 });
+OrderSchema.index({ checkoutNoticeNextAttemptAt: 1, createdAt: 1 }, { partialFilterExpression: { checkoutNoticePending: true } });
 OrderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, status: 1, completedAt: 1 });
 OrderSchema.index({ status: 1, developmentFeeAccountedAt: 1, developmentFeeReceivedAt: 1, completedAt: 1 }, { name: "weekly_fee_pending", partialFilterExpression: { status: "COMPLETED", developmentFeeCents: { $gt: 0 } } });
@@ -387,7 +393,7 @@ OrderSchema.index({ customerId: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, tableSessionId: 1, createdAt: 1 });
 OrderSchema.index({ rappidexSyncRequested: 1, rappidexSyncStatus: 1, createdAt: 1 });
 OrderSchema.index({ rappidexReleaseRequested: 1, createdAt: 1 });
-OrderSchema.index({ rappidexCancelRequested: 1, createdAt: 1 });
+OrderSchema.index({ rappidexCancelRequested: 1, rappidexCancelNextAttemptAt: 1, createdAt: 1 });
 OrderSchema.pre("validate", function backfillLegacyMoney() {
   const order = this as unknown as Record<string, unknown>;
   for (const field of ["subtotal", "deliveryFee", "discount", "total"]) {
@@ -745,7 +751,7 @@ export class TableSession {
   @Prop({ min: 0, default: 0 }) totalCents!: number;
   @Prop({ min: 0, default: 0 }) paidCents!: number;
   @Prop({ min: 0, default: 0 }) balanceCents!: number;
-  @Prop({ type: [Object], default: [] }) payments!: Array<{ amountCents: number; receivedCents?: number; changeCents?: number; method: string; recordedBy: Types.ObjectId; recordedAt: Date; note?: string }>;
+  @Prop({ type: [Object], default: [] }) payments!: Array<{ amountCents: number; receivedCents?: number; changeCents?: number; method: string; recordedBy: Types.ObjectId; recordedAt: Date; note?: string; requestKey?: string; requestNote?: string }>;
   @Prop({ default: Date.now }) openedAt!: Date;
   @Prop() closedAt?: Date;
   @Prop({ type: Types.ObjectId, ref: "User" }) closedBy?: Types.ObjectId;

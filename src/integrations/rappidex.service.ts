@@ -290,7 +290,10 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     order.rappidexSyncRequested = false;
     order.rappidexSyncStatus = event.status === 'CANCELADO' ? 'CANCELLED' : 'SYNCED';
     if (event.status !== 'AGUARDANDO_LIBERACAO') order.rappidexReleaseRequested = false;
-    if (event.status === 'CANCELADO' || event.status === 'FINALIZADO') order.rappidexCancelRequested = false;
+    if (event.status === 'CANCELADO' || event.status === 'FINALIZADO') {
+      order.rappidexCancelRequested = false;
+      order.rappidexCancelNextAttemptAt = undefined;
+    }
     order.rappidexSyncError = '';
     if (event.motoboyName !== undefined) order.rappidexMotoboyName = event.motoboyName;
     if (event.motoboyPhone !== undefined) order.rappidexMotoboyPhone = event.motoboyPhone;
@@ -594,14 +597,14 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     }
   }
 
-  private async requestCancellation(orderId: string, retryOnFailure = true) {
+  private async requestCancellation(orderId: string, retryOnFailure = true, readyAt?: Date) {
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY') return;
 
     if (
       order.rappidexSyncStatus === 'CANCELLED' ||
-      order.rappidexStatus === 'CANCELADO'
+      ['CANCELADO', 'FINALIZADO'].includes(order.rappidexStatus ?? '')
     ) {
       await this.orders.updateOne(
         { _id: order._id },
@@ -611,8 +614,11 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
             rappidexReleaseRequested: false,
             rappidexCancelRequested: false,
           },
+          $unset: { rappidexCancelNextAttemptAt: 1 },
         },
       );
+      if (order.rappidexStatus === 'FINALIZADO')
+        throw new ConflictException('A entrega já foi finalizada na Rappidex e não pode ser cancelada pelo Menu Flow.');
       return;
     }
 
@@ -632,14 +638,28 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
+    const delayMinutes = Math.min(30, 2 ** Math.min(order.rappidexCancelAttempts ?? 0, 5));
+    const nextAttemptAt = new Date(Date.now() + delayMinutes * 60_000);
     const cancellation = await this.orders.updateOne(
-      { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
-      { $set: {
-        rappidexSyncRequested: false,
-        rappidexReleaseRequested: false,
-        rappidexCancelRequested: true,
-        rappidexSyncStatus: 'CANCEL_PENDING',
-      } },
+      {
+        _id: order._id,
+        rappidexStatus: { $nin: ['CANCELADO', 'FINALIZADO'] },
+        rappidexSyncStatus: { $ne: 'CANCELLED' },
+        ...(readyAt ? {
+          rappidexCancelRequested: true,
+          $or: [{ rappidexCancelNextAttemptAt: null }, { rappidexCancelNextAttemptAt: { $lte: readyAt } }],
+        } : {}),
+      },
+      {
+        $inc: { rappidexCancelAttempts: 1 },
+        $set: {
+          rappidexSyncRequested: false,
+          rappidexReleaseRequested: false,
+          rappidexCancelRequested: true,
+          rappidexSyncStatus: 'CANCEL_PENDING',
+          rappidexCancelNextAttemptAt: nextAttemptAt,
+        },
+      },
     );
     if (!cancellation.matchedCount) return;
 
@@ -668,6 +688,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
                   }
                 : {}),
             },
+            $unset: { rappidexCancelNextAttemptAt: 1 },
           },
         );
         throw new ConflictException(
@@ -676,9 +697,19 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       }
 
       if (response?.finished) {
-        throw new ConflictException(
-          'A entrega já foi finalizada na Rappidex e não pode ser cancelada pelo Menu Flow.',
+        const message = 'A entrega já foi finalizada na Rappidex e não pode ser cancelada pelo Menu Flow.';
+        await this.orders.updateOne(
+          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
+          {
+            $set: {
+              rappidexCancelRequested: false, rappidexSyncStatus: 'SYNCED',
+              rappidexStatus: 'FINALIZADO', rappidexStatusLabel: RAPPIDEX_STATUS_LABELS.FINALIZADO,
+              rappidexSyncError: message,
+            },
+            $unset: { rappidexCancelNextAttemptAt: 1 },
+          },
         );
+        throw new ConflictException(message);
       }
 
       const remoteCancelled =
@@ -705,12 +736,13 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
             rappidexStatusLabel: RAPPIDEX_STATUS_LABELS.CANCELADO,
             rappidexLastUpdateAt: cancelledAt,
           },
+          $unset: { rappidexCancelNextAttemptAt: 1 },
         },
       );
     } catch (error) {
       if (error instanceof ConflictException) throw error;
       await this.orders.updateOne(
-        { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
+        { _id: order._id, rappidexCancelRequested: true, rappidexCancelNextAttemptAt: nextAttemptAt },
         {
           $set: {
             rappidexCancelRequested: retryOnFailure,
@@ -719,6 +751,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
               : order.rappidexSyncStatus || 'SYNCED',
             rappidexSyncError: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
           },
+          ...(!retryOnFailure ? { $unset: { rappidexCancelNextAttemptAt: 1 } } : {}),
         },
       );
       throw error;
@@ -778,8 +811,12 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
 
   private async retryPending() {
     try {
+      const readyAt = new Date();
       const [cancellations, releases, creations] = await Promise.all([
-        this.orders.find({ rappidexCancelRequested: true }).select('_id').sort({ createdAt: 1 }).limit(20).lean(),
+        this.orders.find({
+          rappidexCancelRequested: true,
+          $or: [{ rappidexCancelNextAttemptAt: null }, { rappidexCancelNextAttemptAt: { $lte: readyAt } }],
+        }).select('_id').sort({ rappidexCancelNextAttemptAt: 1, createdAt: 1 }).limit(20).lean(),
         this.orders.find({ rappidexReleaseRequested: true }).select('_id').sort({ createdAt: 1 }).limit(20).lean(),
         this.orders
           .find({
@@ -794,7 +831,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
           .lean(),
       ]);
 
-      await Promise.allSettled(cancellations.map((item) => this.requestCancellation(item._id.toString())));
+      await Promise.allSettled(cancellations.map((item) => this.requestCancellation(item._id.toString(), true, readyAt)));
       await Promise.allSettled(creations.map((item) => this.syncOrder(item._id.toString())));
       await Promise.allSettled(releases.map((item) => this.requestRelease(item._id.toString())));
     } catch (error) {

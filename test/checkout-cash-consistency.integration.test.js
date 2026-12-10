@@ -6,8 +6,19 @@ const schemas = require('../dist/common/schemas');
 const { CashRegisterService } = require('../dist/cash-register/cash-register.service');
 const { TablesService } = require('../dist/tables/tables.service');
 const { OrdersService } = require('../dist/orders/orders.service');
+const { BillingService } = require('../dist/billing/billing.service');
+const { PrinterService } = require('../dist/printer/printer.service');
+const { RappidexIntegrationService } = require('../dist/integrations/rappidex.service');
 
 const uri = process.env.MERCHANT_OPERATIONS_TEST_MONGODB_URI;
+
+async function waitFor(condition) {
+  const deadline = Date.now() + 5000;
+  while (!await condition()) {
+    assert.ok(Date.now() < deadline, 'Timed out waiting for the persisted operation');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 
 describe('cash register and coupon transaction consistency', { skip: !uri }, () => {
   let connection;
@@ -17,12 +28,14 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     connection = createConnection(uri, {
       dbName: `menuflow_checkout_cash_test_${randomUUID().replaceAll('-', '')}`,
       serverSelectionTimeoutMS: 5000,
+      monitorCommands: true,
     });
     await connection.asPromise();
     const names = [
       'CashRegisterShift', 'CashMovement', 'Restaurant', 'User', 'Order',
       'RestaurantTable', 'TableSession', 'TableEvent', 'RestaurantSettings',
       'Product', 'Category', 'Customer', 'Coupon', 'Payment', 'DeliveryZone',
+      'BillingPlan', 'BillingInvoice', 'PrintJob',
     ];
     models = Object.fromEntries(names.map(name => [name, connection.model(name, schemas[name + 'Schema'])]));
     await Promise.all(Object.values(models).map(model => model.init()));
@@ -164,14 +177,15 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
         await proceed.promise;
       }
     });
-    const pending = tables.session(actor, sessionId);
+    const pending = tables.recalculate(new Types.ObjectId(sessionId));
     try {
       await Promise.race([entered.promise, pending]);
       await tables.addPayment(actor, sessionId, { method: 'PIX', amountCents: 1000 });
     } finally {
       proceed.resolve();
     }
-    const paid = await pending;
+    await pending;
+    const paid = await models.TableSession.findById(sessionId).lean();
     assert.equal(paid.paidCents, 1000);
     assert.equal(paid.balanceCents, 3000);
     assert.equal((await cash.current(actor)).summary.pixSalesCents, 1000);
@@ -239,6 +253,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     assert.equal((await checkout(key)).orderNumber, first.orderNumber);
     assert.equal((await models.Coupon.findById(coupon._id)).usageCount, 1);
     assert.equal(await models.Order.countDocuments({ restaurantId }), 1);
+    await waitFor(() => published.length === 1);
     assert.deepEqual(published, [first.orderNumber]);
   });
 
@@ -249,6 +264,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     assert.match(results.find(result => result.status === 'rejected').reason.message, /cupom/i);
     assert.equal((await models.Coupon.findById(coupon._id)).usageCount, 1);
     assert.equal(await models.Order.countDocuments({ restaurantId }), 1);
+    await waitFor(() => published.length === 1);
     assert.equal(published.length, 1);
   });
 
@@ -278,7 +294,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     const printed = [];
     const tables = new TablesService(RestaurantTable, TableSession, TableEvent, Order, User, RestaurantSettings,
       orders, {
-        queueProductionOrder: async (_restaurantId, orderId) => { printed.push(orderId); return { queued: true }; },
+        flushTableOrder: async (_restaurantId, orderId) => { printed.push(orderId); return { queued: true }; },
         queueBill: async () => {},
       }, { notifyTableBillRequested: async () => {} }, fixture.cash, Restaurant);
     const openSession = () => TableSession.create({
@@ -355,5 +371,223 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     );
     assert.equal(disabled.modifiedCount, 1);
     await assert.rejects(tables.qrContext(restaurantId, token), /indisponíveis/);
+  });
+
+  test('repeating a partial payment and a withdrawal only records each financial operation once', async () => {
+    const { actor, cash, tables, sessionId, shiftId } = await tableFixture();
+    const paymentKey = randomUUID();
+    const withdrawalKey = randomUUID();
+    const pay = () => tables.addPayment(actor, sessionId, { method: 'PIX', amountCents: 1500 }, paymentKey);
+    await Promise.all([pay(), pay()]);
+    await assert.rejects(tables.addPayment(actor, sessionId, { method: 'PIX', amountCents: 500 }, paymentKey), /outro pagamento/);
+    assert.equal((await pay()).paidCents, 1500);
+    assert.equal(await models.CashMovement.countDocuments({ shiftId, type: 'SALE' }), 1);
+
+    const withdraw = () => cash.withdrawal(actor, { amountCents: 2500 }, withdrawalKey);
+    await Promise.all([withdraw(), withdraw()]);
+    await assert.rejects(cash.withdrawal(actor, { amountCents: 500 }, withdrawalKey), /outra operação/);
+    assert.equal((await cash.current(actor)).summary.expectedCashCents, 7500);
+    await cash.close(actor, {});
+    const replayed = await withdraw();
+    assert.equal(String(replayed.shift._id), String(shiftId));
+    assert.equal(replayed.summary.withdrawalCents, 2500);
+    assert.equal(await models.CashMovement.countDocuments({ shiftId, type: 'WITHDRAWAL' }), 1);
+  });
+
+  test('a discount revalidates the paid total when payment commits first', { timeout: 15_000 }, async t => {
+    const { actor, cash, tables, sessionId } = await tableFixture();
+    const entered = Promise.withResolvers();
+    const proceed = Promise.withResolvers();
+    const save = models.TableSession.prototype.save;
+    t.mock.method(models.TableSession.prototype, 'save', async function (...args) {
+      if (this.isModified('discountCents') && this.discountCents === 2000) {
+        entered.resolve();
+        await proceed.promise;
+      }
+      return save.apply(this, args);
+    });
+    const discount = assert.rejects(tables.setDiscount(actor, sessionId, 2000), /menor que o valor já pago/);
+    try {
+      await Promise.race([entered.promise, discount]);
+      await tables.addPayment(actor, sessionId, { method: 'PIX', amountCents: 3000 });
+    } finally {
+      proceed.resolve();
+      await discount;
+    }
+    const current = await models.TableSession.findById(sessionId).lean();
+    assert.equal(current.discountCents, 0);
+    assert.equal(current.totalCents, 3000);
+    assert.equal(current.paidCents, 3000);
+    assert.equal((await cash.current(actor)).summary.pixSalesCents, 3000);
+  });
+
+  test('billing rejects an open month and still calculates a closed month from legacy orders', async () => {
+    const { BillingPlan, BillingInvoice, Restaurant, Order, TableSession } = models;
+    const billing = new BillingService(BillingPlan, BillingInvoice, {}, {}, {}, {}, Restaurant, Order, TableSession);
+    const { year, month } = billing.saoPauloCalendar();
+    const openPeriod = year + '-' + String(month).padStart(2, '0');
+    const closedPeriod = billing.previousPeriodFor(year, month);
+    const { start, end } = billing.periodRange(closedPeriod);
+    const store = await Restaurant.create({ name: 'Loja para faturamento', slug: randomUUID(), billingStartAt: start });
+    await assert.rejects(billing.generate(openPeriod), /após o encerramento/);
+    assert.equal(await BillingInvoice.countDocuments({ restaurantId: store._id, period: openPeriod }), 0);
+    await Order.collection.insertOne({
+      restaurantId: store._id, fulfillment: 'PICKUP', status: 'COMPLETED', completedAt: end,
+      subtotal: 1550, discount: 50,
+    });
+    await billing.generate(closedPeriod);
+    await billing.generate(closedPeriod);
+    const invoices = await BillingInvoice.find({ restaurantId: store._id, period: closedPeriod }).lean();
+    assert.equal(invoices.length, 1);
+    assert.equal(invoices[0].revenueCents, 150_000);
+    assert.equal(invoices[0].amountCents, 6990);
+  });
+
+  test('finalized Rappidex deliveries exit the queue and transient failures defer retries', async () => {
+    const { Restaurant, Order } = models;
+    const store = await Restaurant.create({ name: 'Loja da fila', slug: randomUUID() });
+    const firstTime = Date.now() - 120_000;
+    const entries = Array.from({ length: 22 }, (_, i) => ({
+      restaurantId: store._id, fulfillment: 'DELIVERY', status: 'CANCELLED',
+      rappidexSyncStatus: 'CANCEL_PENDING', rappidexCancelRequested: true,
+      rappidexDeliveryId: 'mock-remote-' + i, createdAt: new Date(firstTime + i),
+    }));
+    const created = await Order.collection.insertMany(entries);
+    const service = new RappidexIntegrationService(Order, Restaurant, {}, { publishOrderUpdated: () => {} });
+    const attempts = [];
+    service.requestDeliveryAction = async order => {
+      attempts.push(order.rappidexDeliveryId);
+      if (order.rappidexDeliveryId === 'mock-remote-20') return { found: false };
+      if (order.rappidexDeliveryId === 'mock-remote-21') return { cancelled: true, status: 'CANCELADO' };
+      return { found: true, finished: true, status: 'FINALIZADO' };
+    };
+    await service.retryPending();
+    await service.retryPending();
+    await service.retryPending();
+    assert.equal(attempts.length, 22);
+    assert.equal(await Order.countDocuments({ restaurantId: store._id, rappidexStatus: 'FINALIZADO', rappidexCancelRequested: false }), 20);
+    const postponed = await Order.findById(created.insertedIds[20]).lean();
+    assert.ok(postponed.rappidexCancelNextAttemptAt > new Date());
+    assert.equal(postponed.rappidexCancelRequested, true);
+    assert.equal((await Order.findById(created.insertedIds[21]).lean()).rappidexSyncStatus, 'CANCELLED');
+  });
+
+  test('checkout rolls back order and coupon on CRM failure, then retries push without repeating the purchase', async () => {
+    const { restaurantId, coupon, service, published, checkout } = await couponFixture();
+    const customerAccount = service.customers;
+    const customerUpdates = [];
+    const pushes = [];
+    service.customers = { findOneAndUpdate: async (...args) => {
+      customerUpdates.push(args[0].phone);
+      if (customerUpdates.length === 1) throw new Error('simulated transient CRM failure');
+      return customerAccount.findOneAndUpdate(...args);
+    } };
+    service.notifications = { notifyNewOrder: async input => {
+      pushes.push(input.deliveryKey);
+      if (pushes.length === 1) throw new Error('simulated transient push failure');
+    } };
+    const key = randomUUID();
+    await assert.rejects(checkout(key), /temporary|transient CRM failure/);
+    assert.equal(await models.Order.countDocuments({ restaurantId }), 0);
+    assert.equal((await models.Coupon.findById(coupon._id)).usageCount, 0);
+    const order = await checkout(key);
+    await waitFor(() => pushes.length === 1);
+    assert.deepEqual(published, [order.orderNumber]);
+    const durable = await models.Order.findOne({ restaurantId, idempotencyKey: key }).select('+checkoutNoticePending').lean();
+    assert.equal(durable.checkoutNoticePending, true);
+    await models.Order.updateOne({ _id: durable._id }, { $set: { checkoutNoticeNextAttemptAt: new Date(Date.now() - 1000) } });
+    await service.flushCheckoutNotices();
+    assert.deepEqual(pushes, [String(durable._id), String(durable._id)]);
+    assert.deepEqual(published, [order.orderNumber]);
+    assert.equal((await models.Customer.findOne({ restaurantId })).orderCount, 1);
+    assert.equal((await models.Coupon.findById(coupon._id)).usageCount, 1);
+    assert.equal((await checkout(key)).orderNumber, order.orderNumber);
+    assert.equal(customerUpdates.length, 2);
+  });
+
+  test('a failed print after QR approval is recovered as one job for the original order', async () => {
+    const { actor, restaurantId, token, tables, openSession, qrOrder } = await qrFixture(true);
+    const rid = new Types.ObjectId(restaurantId);
+    const tableSession = await openSession();
+    const sessionId = String(tableSession._id);
+    const { PrintJob, RestaurantSettings, Restaurant, Order, TableSession, RestaurantTable, User } = models;
+    await RestaurantSettings.updateOne({ restaurantId: rid }, { $set: { printerEnabled: true } });
+    const printer = new PrinterService(PrintJob, RestaurantSettings, Restaurant, Order, TableSession, RestaurantTable, User);
+    tables.printer = printer;
+    const original = printer.queueProductionOrder.bind(printer);
+    let attempted = 0;
+    printer.queueProductionOrder = async (...args) => {
+      if (++attempted === 1) throw new Error('simulated print queue failure');
+      return original(...args);
+    };
+    const placed = await tables.submitQrOrder(restaurantId, token, randomUUID(), qrOrder(sessionId));
+    const order = await Order.findOne({ orderNumber: placed.orderNumber });
+    await tables.approveQrOrder(actor, sessionId, String(order._id));
+    assert.equal(await PrintJob.countDocuments({ restaurantId: rid }), 0);
+    assert.equal((await Order.findById(order._id)).printerAutoPending, true);
+    await printer.recoverDigitalOrders(rid);
+    assert.equal((await Order.findById(order._id)).printerAutoPending, false);
+    const jobs = await PrintJob.find({ restaurantId: rid }).lean();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].payload.orderId, String(order._id));
+    await printer.flushTableOrder(restaurantId, String(order._id));
+    assert.equal(await PrintJob.countDocuments({ restaurantId: rid }), 1);
+  });
+
+  test('automatic cash closure prints the closed shift even after another shift opens', async () => {
+    const { actor, cash, shiftId } = await cashierFixture();
+    const entered = Promise.withResolvers();
+    const proceed = Promise.withResolvers();
+    const printed = [];
+    let calls = 0;
+    cash.printer = {
+      automaticSettings: async () => {
+        if (++calls !== 1) return { enabled: false };
+        entered.resolve();
+        await proceed.promise;
+        return { enabled: true, cashClose: true };
+      },
+      paperWidthForActor: async () => 80,
+      queueCashierTextForActor: async (_actor, type, _content, metadata) => printed.push({ type, metadata }),
+    };
+    const closing = cash.close(actor, {});
+    try {
+      await Promise.race([entered.promise, closing]);
+      const opened = await cash.open(actor, { openingAmountCents: 20_000 });
+      assert.notEqual(String(opened.shift._id), String(shiftId));
+    } finally {
+      proceed.resolve();
+      await closing;
+    }
+    assert.equal(printed.length, 1);
+    assert.equal(printed[0].type, 'CASH_CLOSE');
+    assert.equal(printed[0].metadata.shiftId, String(shiftId));
+  });
+
+  test('one dashboard refresh reads all table totals together without writing the sessions', async () => {
+    const { actor, store, staff, tables, openSession } = await qrFixture(true);
+    const rid = store._id;
+    const billable = await openSession();
+    await models.Order.collection.insertOne({ restaurantId: rid, tableSessionId: billable._id, status: 'PREPARING', totalCents: 1200 });
+    await models.RestaurantSettings.updateOne({ restaurantId: rid }, { $set: { qrOrderingEnabled: false } });
+    for (let number = 2; number <= 20; number++) {
+      const table = await models.RestaurantTable.create({
+        restaurantId: rid, number, name: 'Mesa ' + number, qrToken: randomBytes(18).toString('base64url'),
+      });
+      await models.TableSession.create({
+        restaurantId: rid, openedBy: staff._id, primaryTableId: table._id, tableIds: [table._id], status: 'OPEN',
+      });
+    }
+    const counts = { find: 0, update: 0 };
+    const monitor = event => {
+      if (event.databaseName === connection.name && event.commandName in counts) counts[event.commandName]++;
+    };
+    const driver = connection.getClient();
+    let context;
+    driver.on('commandStarted', monitor);
+    try { context = await tables.context(actor); } finally { driver.off('commandStarted', monitor); }
+    assert.equal(context.sessions.length, 20);
+    assert.equal(context.sessions.find(row => row._id.equals(billable._id)).totalCents, 1200);
+    assert.deepEqual(counts, { find: 4, update: 0 });
   });
 });

@@ -51,6 +51,17 @@ function setup(initialFeeCents = 125) {
       findOne: filter => query(orders.find(order => order.idempotencyKey === filter.idempotencyKey && (
         filter.customerId === null ? order.customerId == null : filter.customerId.$in.includes(order.customerId?.toString())
       ))),
+      findOneAndUpdate: (filter, update) => {
+        const order = orders.find(row => row._id.equals(filter._id) && row.checkoutNoticePending && !row.checkoutNoticeNextAttemptAt);
+        if (order) Object.assign(order, update.$set);
+        return query(order);
+      },
+      updateOne: async (filter, update) => {
+        const order = orders.find(row => row._id.equals(filter._id));
+        if (!order) return;
+        Object.assign(order, update.$set);
+        for (const field of Object.keys(update.$unset ?? {})) delete order[field];
+      },
       create: async (input, options) => {
         const inTransaction = Array.isArray(input);
         if (inTransaction) assert.equal(options.session, transactionSession);
@@ -66,7 +77,10 @@ function setup(initialFeeCents = 125) {
     },
     { find: () => query([product]) },
     { countDocuments: async () => 1, find: () => query([{ _id: categoryId, productionSector: 'KITCHEN' }]) },
-    { findOneAndUpdate: async () => { events.push('customer'); } },
+    { findOneAndUpdate: async (_filter, _update, options) => {
+      assert.equal(options.session, transactionSession);
+      events.push('customer');
+    } },
     { findOne: () => query({ _id: zoneId, coverageType: 'SPECIFIC', name: 'Centro', feeCents: 650 }) },
     { findById: () => query(restaurant) },
     { findOne: () => query({ deliveryEnabled: true, pickupEnabled: true, openingHours }) },
@@ -135,6 +149,7 @@ test('quote and create share add-on, coupon, delivery and development fee pricin
   assert.equal(order.expectedChangeCents, 85);
   assert.equal(order.totalCents, 4915);
   assert.deepEqual(order.items[0].addons.map(addon => addon.priceCents), [0, 300]);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(fixture.events, ['coupon', 'customer', 'publish', 'notify']);
   assert.deepEqual(fixture.feeSources, ['WEB', 'WEB']);
 });

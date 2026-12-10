@@ -9,8 +9,11 @@ import type { TablePermission } from './table-permissions';
 import { PrinterService } from '../printer/printer.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CashRegisterService } from '../cash-register/cash-register.service';
+import { financialOperationKey } from '../common/financial-operation-key';
 
 export type TableActor = { sub: string; role: Role; restaurantId: string };
+
+const nonBillableStatuses = ['REJECTED', 'CANCELLED', 'PENDING_TABLE_APPROVAL'];
 
 @Injectable()
 export class TablesService {
@@ -32,18 +35,16 @@ export class TablesService {
   async context(actor: TableActor) {
     await this.assertPermission(actor, 'TABLES_VIEW');
     const rid = this.rid(actor);
-    const [settings, tables, initialSessions] = await Promise.all([
+    const [settings, tables, sessions] = await Promise.all([
       this.settings.findOne({ restaurantId: rid }).select('tableServiceEnabled waiterAppEnabled serviceFeePercent qrOrderingEnabled qrRequireWaiterApproval').lean(),
       this.tables.find({ restaurantId: rid }).sort({ sortOrder: 1, number: 1 }).lean(),
       this.sessions.find({ restaurantId: rid, status: { $ne: 'CLOSED' } }).populate('waiterId', 'name').sort({ openedAt: 1 }).lean(),
     ]);
-    await Promise.all(initialSessions.map((session) => this.recalculate(session._id)));
-    const sessions = await this.sessions.find({ restaurantId: rid, status: { $ne: 'CLOSED' } }).populate('waiterId', 'name').sort({ openedAt: 1 }).lean();
     const sessionIds = sessions.map((session) => session._id);
     const orders = sessionIds.length
       ? await this.orders.find({ restaurantId: rid, tableSessionId: { $in: sessionIds } }).sort({ createdAt: 1 }).lean()
       : [];
-    const ordersBySession = new Map<string, any[]>();
+    const ordersBySession = new Map<string, typeof orders>();
     for (const order of orders) {
       const key = order.tableSessionId?.toString();
       if (!key) continue;
@@ -63,7 +64,11 @@ export class TablesService {
         qrRequireWaiterApproval: settings?.qrRequireWaiterApproval ?? true,
       },
       tables,
-      sessions: sessions.map((session) => ({ ...session, orders: ordersBySession.get(session._id.toString()) ?? [] })),
+      sessions: sessions.map((session) => {
+        const orders = ordersBySession.get(session._id.toString()) ?? [];
+        this.applyTotals(session, this.billableSubtotal(orders));
+        return { ...session, orders };
+      }),
     };
   }
 
@@ -156,14 +161,13 @@ export class TablesService {
     await this.assertPermission(actor, 'TABLES_VIEW');
     const rid = this.rid(actor);
     const sid = this.oid(sessionId, 'Comanda não encontrada.');
-    if (!(await this.sessions.exists({ _id: sid, restaurantId: rid }))) throw new NotFoundException('Comanda não encontrada.');
-    await this.recalculate(sid);
     const session = await this.sessions.findOne({ _id: sid, restaurantId: rid })
       .populate('waiterId', 'name email phone employeePosition')
       .populate('tableIds', 'number name capacity active qrToken')
       .lean();
     if (!session) throw new NotFoundException('Comanda não encontrada.');
     const orders = await this.orders.find({ restaurantId: rid, tableSessionId: session._id }).sort({ createdAt: 1 }).lean();
+    this.applyTotals(session, this.billableSubtotal(orders));
     return { ...session, orders };
   }
 
@@ -236,6 +240,10 @@ export class TablesService {
         requiresApproval: settings.qrRequireWaiterApproval !== false,
         confirmedSubtotalCents: input.confirmedSubtotalCents,
       });
+      if (order.status !== 'PENDING_TABLE_APPROVAL') {
+        await this.calculateTotals(tableSession, mongoSession);
+        await tableSession.save({ session: mongoSession });
+      }
       return { order, created: order, restaurant };
     });
     if (result.created && result.created.status !== 'PENDING_TABLE_APPROVAL') {
@@ -259,6 +267,7 @@ export class TablesService {
       const now = new Date();
       order.productionStates = this.productionStatesFromItems(order.items);
       order.status = order.productionStates.length ? 'PREPARING' : 'READY';
+      order.printerAutoPending = order.status === 'PREPARING';
       order.waiterId = session.waiterId ?? (actor.role === Role.EMPLOYEE ? actorId : undefined);
       order.acceptedAt = now;
       order.acceptedBy = actorId;
@@ -266,6 +275,8 @@ export class TablesService {
       else order.readyAt = now;
       order.statusHistory.push({ status: order.status, changedAt: now, changedBy: actorId });
       await order.save({ session: mongoSession });
+      await this.calculateTotals(session, mongoSession);
+      await session.save({ session: mongoSession });
       await this.event(actor, session._id, 'QR_ORDER_APPROVED', order.tableId, { orderNumber: order.orderNumber }, mongoSession);
       return order.toObject();
     });
@@ -295,7 +306,7 @@ export class TablesService {
 
   private async queueOrderProduction(restaurantId: string, order: { _id: Types.ObjectId; orderNumber?: string }) {
     try {
-      const printResult = await this.printer.queueProductionOrder(restaurantId, order._id.toString(), true);
+      const printResult = await this.printer.flushTableOrder(restaurantId, order._id.toString());
       if (!(printResult as any)?.queued && (printResult as any)?.reason && (printResult as any)?.reason !== 'NO_PRINTABLE_ITEMS') {
         this.logger.warn(`Pedido ${order.orderNumber || order._id} sem impressão automática: ${(printResult as any).reason}`);
       }
@@ -409,15 +420,26 @@ export class TablesService {
     return this.session(actor, sessionId);
   }
 
-  async addPayment(actor: TableActor, sessionId: string, input: { amountCents: number; method: string; note?: string }) {
+  async addPayment(actor: TableActor, sessionId: string, input: { amountCents: number; method: string; note?: string }, key?: string) {
     await this.assertPermission(actor, 'TABLES_PAYMENT');
+    const requestKey = financialOperationKey(key);
     await this.sessions.db.transaction(async (mongoSession) => {
-      const fresh = await this.activeSession(this.rid(actor), sessionId, mongoSession);
+      const fresh = await this.sessions.findOne({ restaurantId: this.rid(actor), _id: this.oid(sessionId, 'Comanda não encontrada.') }).session(mongoSession);
+      const previous = requestKey && fresh?.payments.find(payment =>
+        payment.requestKey === requestKey && String(payment.recordedBy) === actor.sub,
+      );
+      if (previous) {
+        if ((previous.receivedCents ?? previous.amountCents) !== input.amountCents ||
+            previous.method !== input.method || (previous.requestNote || undefined) !== (input.note?.trim() || undefined))
+          throw new ConflictException('A chave pertence a outro pagamento desta comanda.');
+        return;
+      }
+      if (!fresh || fresh.status === 'CLOSED') throw new NotFoundException('Comanda aberta não encontrada.');
       if (fresh.status !== 'AWAITING_PAYMENT') throw new ConflictException('Solicite a conta antes de registrar pagamentos.');
       await this.calculateTotals(fresh, mongoSession);
       if (!fresh.balanceCents) throw new BadRequestException('A comanda não tem saldo pendente.');
       if (input.method !== 'CASH' && input.amountCents > fresh.balanceCents) throw new BadRequestException('O pagamento não pode ser maior que o saldo pendente.');
-      await this.savePayment(actor, fresh, input, mongoSession);
+      await this.savePayment(actor, fresh, { ...input, requestKey }, mongoSession);
     });
     return this.session(actor, sessionId);
   }
@@ -425,7 +447,7 @@ export class TablesService {
   private async savePayment(
     actor: TableActor,
     fresh: HydratedDocument<TableSession>,
-    input: { amountCents: number; method: string; note?: string },
+    input: { amountCents: number; method: string; note?: string; requestKey?: string },
     mongoSession: ClientSession,
     quickClose = false,
   ) {
@@ -444,6 +466,7 @@ export class TablesService {
       recordedBy: this.oid(actor.sub, 'Responsável inválido.'),
       recordedAt: new Date(),
       note: paymentNote,
+      ...(input.requestKey ? { requestKey: input.requestKey, requestNote: input.note?.trim() || undefined } : {}),
     }];
     fresh.paidCents = fresh.payments.reduce((sum, payment) => sum + Number(payment.amountCents || 0), 0);
     fresh.balanceCents = Math.max(0, fresh.totalCents - fresh.paidCents);
@@ -494,54 +517,41 @@ export class TablesService {
 
   async setDiscount(actor: TableActor, sessionId: string, discountCents: number) {
     await this.assertPermission(actor, 'TABLES_DISCOUNT');
-    const session = await this.activeSession(this.rid(actor), sessionId);
-    await this.recalculate(session._id);
-    const fresh = await this.sessions.findById(session._id);
-    if (!fresh) throw new NotFoundException('Comanda não encontrada.');
-    const beforeDiscount = fresh.subtotalCents + fresh.serviceFeeCents;
-    const maximumDiscount = Math.max(0, beforeDiscount - fresh.paidCents);
-    if (discountCents > maximumDiscount) throw new BadRequestException('O desconto não pode deixar o total menor que o valor já pago.');
-    fresh.discountCents = discountCents;
-    await fresh.save();
-    await this.recalculate(fresh._id);
-    const updated = await this.sessions.findById(fresh._id).lean();
-    await this.event(actor, fresh._id, 'DISCOUNT_CHANGED', fresh.primaryTableId, { discountCents, totalCents: updated?.totalCents });
+    await this.sessions.db.transaction(async (mongoSession) => {
+      const fresh = await this.activeSession(this.rid(actor), sessionId, mongoSession);
+      await this.calculateTotals(fresh, mongoSession);
+      const beforeDiscount = fresh.subtotalCents + fresh.serviceFeeCents;
+      const maximumDiscount = Math.max(0, beforeDiscount - fresh.paidCents);
+      if (discountCents > maximumDiscount)
+        throw new BadRequestException('O desconto não pode deixar o total menor que o valor já pago.');
+      fresh.discountCents = discountCents;
+      this.applyTotals(fresh, fresh.subtotalCents);
+      await fresh.save({ session: mongoSession });
+      await this.event(actor, fresh._id, 'DISCOUNT_CHANGED', fresh.primaryTableId, {
+        discountCents, totalCents: fresh.totalCents,
+      }, mongoSession);
+    });
     return this.session(actor, sessionId);
   }
-
 
   async setServiceFee(actor: TableActor, sessionId: string, enabled: boolean) {
     await this.assertPermission(actor, 'TABLES_PAYMENT');
     const rid = this.rid(actor);
-    const session = await this.activeSession(rid, sessionId);
-    await this.recalculate(session._id);
-    const fresh = await this.sessions.findById(session._id);
-    if (!fresh) throw new NotFoundException('Comanda não encontrada.');
-
     const settings = await this.settings.findOne({ restaurantId: rid }).select('serviceFeePercent').lean();
-    const configuredPercent = Math.max(0, Number(settings?.serviceFeePercent ?? 10));
-    const nextPercent = enabled ? configuredPercent : 0;
-    const nextServiceFeeCents = Math.round(Number(fresh.subtotalCents || 0) * nextPercent / 100);
-    const nextBeforeDiscount = Number(fresh.subtotalCents || 0) + nextServiceFeeCents;
-    const nextDiscount = Math.min(Math.max(0, Number(fresh.discountCents || 0)), nextBeforeDiscount);
-    const nextTotalCents = nextBeforeDiscount - nextDiscount;
-    const paidCents = (fresh.payments ?? []).reduce((sum, payment) => sum + Number(payment.amountCents || 0), 0);
-
-    if (!enabled && paidCents > nextTotalCents) {
-      throw new ConflictException('Não é possível remover a taxa de serviço porque o valor já pago ficaria maior que o novo total da conta. Ajuste os pagamentos antes.');
-    }
-
-    const previousPercent = Number(fresh.serviceFeePercent || 0);
-    fresh.serviceFeePercent = nextPercent;
-    await fresh.save();
-    await this.recalculate(fresh._id);
-    const updated = await this.sessions.findById(fresh._id).lean();
-    await this.event(actor, fresh._id, 'SERVICE_FEE_CHANGED', fresh.primaryTableId, {
-      enabled,
-      previousPercent,
-      serviceFeePercent: nextPercent,
-      serviceFeeCents: updated?.serviceFeeCents ?? 0,
-      totalCents: updated?.totalCents ?? 0,
+    const nextPercent = enabled ? Math.max(0, Number(settings?.serviceFeePercent ?? 10)) : 0;
+    await this.sessions.db.transaction(async (mongoSession) => {
+      const fresh = await this.activeSession(rid, sessionId, mongoSession);
+      await this.calculateTotals(fresh, mongoSession);
+      const previousPercent = Number(fresh.serviceFeePercent || 0);
+      fresh.serviceFeePercent = nextPercent;
+      this.applyTotals(fresh, fresh.subtotalCents);
+      if (fresh.paidCents > fresh.totalCents && nextPercent < previousPercent)
+        throw new ConflictException('A taxa de serviço não pode deixar o total menor que o valor já pago.');
+      await fresh.save({ session: mongoSession });
+      await this.event(actor, fresh._id, 'SERVICE_FEE_CHANGED', fresh.primaryTableId, {
+        enabled, previousPercent, serviceFeePercent: nextPercent,
+        serviceFeeCents: fresh.serviceFeeCents, totalCents: fresh.totalCents,
+      }, mongoSession);
     });
     return this.session(actor, sessionId);
   }
@@ -627,11 +637,15 @@ export class TablesService {
     for (;;) {
       const session = await this.sessions.findById(sessionId).select('+qrOrderVersion');
       if (!session) throw new NotFoundException('Comanda não encontrada.');
+      const discount = session.$isDefault('discountCents') ? { $in: [null, session.discountCents] } : session.discountCents;
+      const serviceFee = session.$isDefault('serviceFeePercent') ? { $in: [null, session.serviceFeePercent] } : session.serviceFeePercent;
       await this.calculateTotals(session);
       // A concurrent payment changes the array before a stale recalculation can overwrite its balance.
       session.$where = {
         [`payments.${session.payments?.length ?? 0}`]: { $exists: false },
         qrOrderVersion: session.qrOrderVersion ?? { $exists: false },
+        discountCents: discount,
+        serviceFeePercent: serviceFee,
       };
       try {
         return await session.save();
@@ -642,8 +656,15 @@ export class TablesService {
   }
 
   private async calculateTotals(session: HydratedDocument<TableSession>, mongoSession?: ClientSession) {
-    const orders = await this.orders.find({ tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED', 'PENDING_TABLE_APPROVAL'] } }).session(mongoSession ?? null).select('totalCents').lean();
-    const subtotalCents = orders.reduce((sum, order) => sum + Number(order.totalCents || 0), 0);
+    const orders = await this.orders.find({ tableSessionId: session._id, status: { $nin: nonBillableStatuses } }).session(mongoSession ?? null).select('totalCents status').lean();
+    this.applyTotals(session, this.billableSubtotal(orders));
+  }
+
+  private billableSubtotal(orders: Array<Pick<Order, 'status' | 'totalCents'>>) {
+    return orders.reduce((sum, order) => sum + (nonBillableStatuses.includes(order.status) ? 0 : Number(order.totalCents || 0)), 0);
+  }
+
+  private applyTotals(session: TableSession, subtotalCents: number) {
     const serviceFeeCents = Math.round(subtotalCents * (session.serviceFeePercent || 0) / 100);
     const beforeDiscount = subtotalCents + serviceFeeCents;
     const discountCents = Math.min(Math.max(0, session.discountCents || 0), beforeDiscount);

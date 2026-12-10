@@ -4,6 +4,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { NotificationPreference, OneSignalSubscriptionRecord, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
+import { createHash } from 'node:crypto';
 
 export type NotificationPreferencesInput = {
   enabled?: boolean;
@@ -187,6 +188,7 @@ export class NotificationsService implements OnModuleInit {
     orderNumber?: string;
     totalCents: number;
     fulfillment: string;
+    deliveryKey?: string;
   }) {
     const users = await this.notificationRecipients(input.restaurantId);
     const number = this.orderNumber(input.orderNumber);
@@ -207,7 +209,7 @@ export class NotificationsService implements OnModuleInit {
         ? '/admin/pedidos'
         : input.fulfillment === 'TABLE' ? '/empresa/mesas' : '/empresa/pedidos?status=pending',
       kind: 'newOrder',
-    }));
+    }), false, false, input.deliveryKey);
   }
 
   async notifyOrderCancelled(input: {
@@ -327,6 +329,7 @@ export class NotificationsService implements OnModuleInit {
     payloadFor: (user: any) => PushPayload,
     ignoreTypePreference = false,
     ignoreMasterPreference = false,
+    deliveryKey?: string,
   ) {
     if (!this.oneSignalReady() || users.length === 0) return 0;
 
@@ -358,9 +361,11 @@ export class NotificationsService implements OnModuleInit {
     for (const group of groups.values()) {
       try {
         if (group.externalIds.length) {
-          sent += await this.sendOneSignalToAliases(group.externalIds, group.payload);
+          const key = deliveryKey ? this.notificationUuid(deliveryKey, group.payload.url) : undefined;
+          sent += await this.sendOneSignalToAliases(group.externalIds, group.payload, key);
         }
       } catch (error) {
+        if (deliveryKey) throw error;
         this.logger.warn(`Falha ao enviar notificação via OneSignal: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
@@ -420,7 +425,12 @@ export class NotificationsService implements OnModuleInit {
     return typeof data.recipients === 'number' ? data.recipients : subscriptionIds.length;
   }
 
-  private async sendOneSignalToAliases(externalIds: string[], payload: PushPayload) {
+  private notificationUuid(deliveryKey: string, destination: string) {
+    const hash = createHash('md5').update(`menu-flow:order:${deliveryKey}:${destination}`).digest('hex');
+    return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-3${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20)}`;
+  }
+
+  private async sendOneSignalToAliases(externalIds: string[], payload: PushPayload, idempotencyKey?: string) {
     if (!externalIds.length) return 0;
     const response = await fetch('https://api.onesignal.com/notifications?c=push', {
       method: 'POST',
@@ -434,6 +444,7 @@ export class NotificationsService implements OnModuleInit {
       body: JSON.stringify({
         ...this.oneSignalMessage(payload),
         target_channel: 'push',
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
         include_aliases: { external_id: externalIds },
       }),
     });

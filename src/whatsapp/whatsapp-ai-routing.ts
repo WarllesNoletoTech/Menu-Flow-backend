@@ -47,7 +47,11 @@ export function routeModel(mode:AiMode,configured:string,ctx:RoutingContext,usag
 // Standard short-context list prices as of 2026-12-07. Conservative estimate, without cache discounts.
 const standard:Record<string,[number,number]>={ [AI_MODELS.luna]:[0.10,0.50], [AI_MODELS.sol]:[2,10], [AI_MODELS.astra]:[8,40] };
 export function modelCost(model:string,input:number,output:number,env:Record<string,string|undefined>):number|null {
- const rates=Object.prototype.hasOwnProperty.call(standard,model)?standard[model]:[Number(env.WHATSAPP_AI_INPUT_USD_PER_MILLION),Number(env.WHATSAPP_AI_OUTPUT_USD_PER_MILLION)];
+ // Explicit rates belong to the configured model only; hybrid tiers retain their own
+ // list prices. Never silently disregard the operator's configured current tariff.
+ const configuredOverride=env.WHATSAPP_AI_MODEL?.trim()===model&&[env.WHATSAPP_AI_INPUT_USD_PER_MILLION,env.WHATSAPP_AI_OUTPUT_USD_PER_MILLION].some(value=>value?.trim());
+ const configuredRates=[env.WHATSAPP_AI_INPUT_USD_PER_MILLION,env.WHATSAPP_AI_OUTPUT_USD_PER_MILLION].map(value=>value?.trim()?Number(value):NaN);
+ const rates=configuredOverride?configuredRates:Object.prototype.hasOwnProperty.call(standard,model)?standard[model]:configuredRates;
  // Missing usage must not be treated as a free call.
  if(!Number.isSafeInteger(input)||!Number.isSafeInteger(output)||input<=0||output<0)return null;
  return estimatedAiCost(input,output,rates[0],rates[1],Number(env.WHATSAPP_AI_USD_BRL));

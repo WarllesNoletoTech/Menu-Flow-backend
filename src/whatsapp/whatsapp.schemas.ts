@@ -2,7 +2,7 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import { GreetingAttachment } from './whatsapp-greeting-menu';
 
-@Schema({ timestamps: true })
+@Schema({ timestamps: true, writeConcern:{w:'majority',j:true,wtimeout:10_000} })
 export class WhatsappConnection {
   @Prop({ type: Types.ObjectId, required: true, unique: true }) restaurantId!: Types.ObjectId;
   @Prop({ unique: true, sparse: true }) phoneNumberId?: string;
@@ -30,7 +30,7 @@ export class WhatsappConnection {
 }
 export const WhatsappConnectionSchema = SchemaFactory.createForClass(WhatsappConnection);
 
-@Schema({ timestamps: true })
+@Schema({ timestamps: true, writeConcern:{w:'majority',j:true,wtimeout:10_000} })
 export class WhatsappConversation {
   @Prop({ type: Types.ObjectId, required: true }) restaurantId!: Types.ObjectId;
   @Prop({ required: true }) phoneNumberId!: string;
@@ -53,6 +53,12 @@ export class WhatsappConversation {
   @Prop({ type: Object, select: false }) aiTurnMemory?: Record<string, unknown>;
   @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
   @Prop({ select: false }) aiCheckoutRetryKey?: string;
+  @Prop({ select: false }) aiTurnOwner?: string;
+  @Prop({ select: false }) aiTurnExpiresAt?: Date;
+  @Prop({ select: false }) aiStateRevision?: number;
+  @Prop({ select: false }) automationRevision?: number;
+  @Prop({ select: false }) automationResumedAt?: Date;
+  @Prop({ select: false }) lastHumanEchoKey?: string;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
 WhatsappConversationSchema.index({ restaurantId: 1, phoneNumberId: 1, customerPhone: 1 }, { unique: true });
@@ -60,7 +66,7 @@ WhatsappConversationSchema.index({ restaurantId: 1, updatedAt: -1 });
 WhatsappConversationSchema.index({ sessionClosedAt: 1, sessionCheckedAt: 1, restaurantId: 1 });
 WhatsappConversationSchema.index({ restaurantId: 1, human: 1, optedOut: 1, handoffRequestedAt: -1 });
 
-@Schema({ timestamps: true })
+@Schema({ timestamps: true, writeConcern:{w:'majority',j:true,wtimeout:10_000} })
 export class WhatsappMessage {
   @Prop({ type: Types.ObjectId, required: true }) restaurantId!: Types.ObjectId;
   @Prop({ type: Types.ObjectId, required: true }) conversationId!: Types.ObjectId;
@@ -76,6 +82,13 @@ export class WhatsappMessage {
   @Prop({ select: false }) turnStartedAt?: Date;
   @Prop({ type: Object, select: false }) turnReply?: Record<string, unknown>;
   @Prop({ select: false }) turnRetryAt?: Date;
+  @Prop({ select: false }) turnAttempts?: number;
+  @Prop({ select: false }) sendAttempts?: number;
+  @Prop({ enum: ['stop','handoff','forget'], select: false }) controlIntent?: string;
+  @Prop({ select: false }) sourceAutomationRevision?: number;
+  @Prop({ select: false }) sourceReceivedAt?: Date;
+  @Prop({ select: false }) echoAppliedAt?: Date;
+  @Prop({ select: false }) retentionExpiresAt?: Date;
   @Prop({ enum: ['audio'] }) mediaKind?: string;
   @Prop({ type: Object, select:false }) greetingMenu?: GreetingAttachment;
   @Prop({ type:[Object],default:undefined,select:false }) greetingMenus?: GreetingAttachment[];
@@ -102,7 +115,8 @@ WhatsappMessageSchema.index({ restaurantId:1, acceptedTextParts:1 }, { partialFi
 WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
 WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, status: 1, createdAt: 1, _id: 1 });
 WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });
-WhatsappMessageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+// Replacing an existing TTL requires the explicit check/apply migration shipped with this release.
+WhatsappMessageSchema.index({ retentionExpiresAt:1 }, { name:'whatsapp_completed_retention', expireAfterSeconds:0 });
 
 WhatsappMessageSchema.index({restaurantId:1,createdAt:-1,aiQualityEvents:1});
 

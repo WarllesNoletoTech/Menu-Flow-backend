@@ -35,7 +35,8 @@ test('atendimento pelo WhatsApp com fila, checkout e MongoDB', { skip: !uri }, a
   const app = await NestFactory.create(TestModule, { logger: false });
   await app.listen(0, '127.0.0.1');
   const service = app.get(WhatsappService);
-  service.onModuleDestroy();
+  // Pause automatic scheduling while exercising tick explicitly. Destroy now drains/stops workers.
+  clearInterval(service.timer); service.timer=undefined;
   const ai = app.get(WhatsappAiService);
   const model = (type) => app.get(getModelToken(type.name));
   const orders = model(Order);

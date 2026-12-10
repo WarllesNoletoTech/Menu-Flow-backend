@@ -6,6 +6,8 @@ import { corsOptions } from './common/cors';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { rawBody: true });
+  // Let workers stop admitting turns and release their leases during normal shutdown.
+  app.enableShutdownHooks(['SIGTERM', 'SIGINT']);
   app.enableCors(corsOptions());
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   const config = new DocumentBuilder().setTitle('Menu Flow API').setVersion('1.0').addBearerAuth().build();

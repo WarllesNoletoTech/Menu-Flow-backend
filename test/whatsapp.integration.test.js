@@ -10,7 +10,7 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
  Object.assign(process.env,{JWT_SECRET:'local-tests-only',WHATSAPP_APP_SECRET:'test-app-secret',WHATSAPP_VERIFY_TOKEN:'test-verify',WHATSAPP_ENCRYPTION_KEY:'01'.repeat(32),WHATSAPP_GRAPH_VERSION:'v25.0',WHATSAPP_PUBLIC_MENU_URL:'https://menu.example'});
  class TestModule{};Module({imports:[ConfigModule.forRoot({isGlobal:true,ignoreEnvFile:true}),MongooseModule.forRoot(process.env.WHATSAPP_TEST_MONGODB_URI,{dbName:'whatsapp_test_'+crypto.randomBytes(6).toString('hex')}),WhatsappModule]})(TestModule);
  const app=await NestFactory.create(TestModule,{logger:false,rawBody:true});app.useGlobalPipes(new ValidationPipe({whitelist:true,forbidNonWhitelisted:true,transform:true}));await app.listen(0,'127.0.0.1');
- const base=await app.getUrl();const service=app.get(WhatsappService);service.onModuleDestroy();
+ const base=await app.getUrl();const service=app.get(WhatsappService);clearInterval(service.timer);service.timer=undefined;
  const model=n=>app.get(getModelToken(n.name));const connections=model(WhatsappConnection),conversations=model(WhatsappConversation),messages=model(WhatsappMessage),restaurants=model(Restaurant),settings=model(RestaurantSettings),users=model(User);
  const nativeFetch=global.fetch;const sent=[],attempted=[];let mode='ok';
  global.fetch=async(url,options)=>{

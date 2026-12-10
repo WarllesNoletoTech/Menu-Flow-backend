@@ -1,4 +1,5 @@
 import { conversationalIntents } from './whatsapp-conversation';
+import { controlledResponsesRequest, ProviderControlError, type ProviderContext } from './whatsapp-provider-control';
 // Shared request contract for production and the administrator's synthetic test.
 export const intentSchema = {
  type:'object',additionalProperties:false,properties:{
@@ -16,6 +17,7 @@ export class AiRequestError extends Error {
  constructor(public readonly code:string,public readonly http?:number,public readonly param?:string,public readonly requestId?:string){super(code);this.name='AiRequestError';}
 }
 export function safeAiFailure(error:unknown){
+ if(error instanceof ProviderControlError)return {code:error.code};
  if(error instanceof AiRequestError){
   const codes=new Set(['unsupported_parameter','unsupported_value','invalid_api_key','invalid_request_error','invalid_value','missing_required_parameter','model_not_found','rate_limit_exceeded','insufficient_quota','server_error','internal_server_error','context_length_exceeded','content_filter','max_output_tokens','response_not_completed','model_refusal','missing_output_text','invalid_json','invalid_intent','invalid_conversational_payload','invalid_response_json','context_limit','agent_tool_limit','agent_turn_timeout','duplicate_tool_call','invalid_checkout_plan','invalid_checkout_proposal','invalid_configuration_plan','invalid_edit_plan','invalid_read_plan','invalid_review_plan','invalid_staged_cart','invalid_tool_arguments','invalid_tool_call','unknown_agent_tool']);
   const http=Number.isInteger(error.http)&&error.http!>=400&&error.http!<=599?error.http:undefined;
@@ -43,9 +45,8 @@ export function parseIntentResponse(data:any):Intent {
  if(conversationalIntents.some(i=>i===parsed.intent)&&(parsed.productIds.length||parsed.items.length))throw new AiRequestError('invalid_conversational_payload');
  return parsed;
 }
-export async function requestIntent(model:string,key:string,input:string,fetcher:typeof fetch=fetch){
- const response=await fetcher('https://api.openai.com/v1/responses',{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},signal:AbortSignal.timeout(18000),body:JSON.stringify(intentRequestBody(model,input))});
- const data:any=await response.json().catch(()=>null);
+export async function requestIntent(model:string,key:string,input:string,fetcher:typeof fetch=fetch,context:ProviderContext={}){
+ const {response,data}=await controlledResponsesRequest(model,key,intentRequestBody(model,input),fetcher,18000,context);
  if(!response.ok)throw new AiRequestError(safeField(data?.error?.code)||`http_${response.status}`,response.status,safeField(data?.error?.param),safeField(response.headers.get('x-request-id')));
  if(!data)throw new AiRequestError('invalid_response_json');
  const intent=parseIntentResponse(data);

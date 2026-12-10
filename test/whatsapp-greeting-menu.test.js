@@ -17,7 +17,7 @@ function fixture(opts={}){
  const stamp=new Date();const c={_id:cid,restaurantId:rid,phoneNumberId:phone,customerPhone:'5594999999999',lastIncomingAt:stamp,...opts.conversation};
  const parent={_id:'parent',restaurantId:rid,conversationId:cid,key,direction:'OUT',text:'Oi! Cardápio digital: https://menuflowapps.com/loja',status:'pending',...(opts.noMenu?{}:{greetingMenu:menu}),...opts.parent};
  const rows=[parent],calls=[];let id=0;
- const matches=(r,q)=>Object.entries(q).every(([k,v])=>r[k]===v);
+ const matches=(r,q)=>Object.entries(q).every(([k,v])=>v&&typeof v==='object'&&'$in' in v?v.$in.includes(r[k]):r[k]===v);
  const chain=v=>({select(){return this},lean:async()=>v?structuredClone(v):v});
  const messages={exists:async(q)=>rows.some(r=>matches(r,q)),findOne(q){return chain(rows.find(r=>matches(r,q)));},updateOne:async(q,u,o)=>{let r=rows.find(x=>matches(x,q));if(!r&&o?.upsert){r={_id:'child'+(++id),...u.$setOnInsert};rows.push(r);return {modifiedCount:0,upsertedCount:1};}if(!r)return {modifiedCount:0};Object.assign(r,u.$set);return {modifiedCount:1};}};
  const connection={_id:'connection',restaurantId:rid,phoneNumberId:phone,enabled:true,greetingMenuType:'document',greetingMenuUrl:url,encryptedToken:encryptToken('token','1'.repeat(64)),...opts.connection};

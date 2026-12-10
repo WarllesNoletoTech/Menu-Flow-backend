@@ -17,7 +17,6 @@ export function commercialQuery(raw:string):CommercialQuery|undefined{
  if(/^(?:ta caro|esta caro|ficou caro|muito caro|tem (?:algo|alguma coisa|alguma opcao|uma opcao)?\s*mais barat[oa]|(?:alguma|uma) opcao mais barata|(?:quero|prefiro) algo mais barato|tem como economizar|da para economizar)$/.test(s))return {kind:'cheaper'};
 }
 const blocked=/\b(?:cerveja|chopp|vinho|vodka|whisky|whiskey|cachaca|alcool|alcoolica|alcoolico|gin|licor|medicamento|cigarro|tabaco|energetico|heineken|budweiser|brahma|skol|corona|amstel|stella|spaten|itaipava)\b/;
-const meal=/\b(?:pizzas?|hamburguer(?:es)?|burger[s]?|lanches?|x[- ]?tudo|x[- ]?salada|x[- ]?bacon|sanduiches?|marmitas?|refeic(?:ao|oes)|almocos?|jantar|pratos?|massas?|macarrao|lasanha|esfihas?|pastel|pasteis|churrasco|assados?|combos?|yakisoba|sushi|temaki|tapiocas?)\b/;
 const validMoney=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0;
 /** Minimum selectable price, not a final quote. Required group choices cannot be silently assumed. */
 export function minimumCommercialPrice(p:AiProduct):number|undefined{
@@ -36,7 +35,9 @@ export function commercialOptions(pool:AiProduct[],query:CommercialQuery,exclude
  const byId=new Map(pool.map(p=>[p.id,p]));
  return [...byId.values()].flatMap(p=>{
   const label=foldLanguage(p.name+' '+(p.category||'')+' '+p.description),name=foldLanguage(p.name+' '+(p.category||''));
-  if(excluded.includes(p.id)||blocked.test(label)||!meal.test(name))return [];
+  // The customer's explicit consultation applies to the actual tenant catalogue,
+  // including açaí, ice cream, bakery goods and merchant-specific product names.
+  if(excluded.includes(p.id)||blocked.test(label))return [];
   if(query.kind==='combos'&&!/\bcombos?\b/.test(name))return [];
   if(category&&foldLanguage(p.category||'')!==foldLanguage(category))return [];
   const cents=minimumCommercialPrice(p);

@@ -5,13 +5,13 @@ export const aiOid=(s:unknown):s is string=>typeof s==='string'&&/^[a-f0-9]{24}$
 export function aiLimit(value:unknown,fallback:number,max:number){const n=Number(value);return Number.isSafeInteger(n)&&n>0&&n<=max?n:fallback;}
 export function aiWords(text:string){return [...new Set(commerceLanguage(text).split(/[^a-z0-9]+/).filter(w=>w.length>=3&&!['quero','gostaria','uma','para','com','tem','qual','quanto','por','favor','pedido','adicionar','remover','trocar','mais','meu','fazer','voces','voce','sem','quais','produtos','produto','opcoes','opcao','cardapio','precos','preco','disponiveis','disponivel','algum','alguma','lista','listar','mostrar','mostra','vendem','vende','hoje','sao','todos','todas','comprar','conhecer','pode','poderia','mandar','enviar','saber','aqui','loja','seus','suas','estao','que','como','sobre','bom','boa','noite','tarde','dia','ola','quaisquer','nao','isso','mesmo','prefiro','escolho','pedi','gosto','manda','mande','mandar','envia','veja','ve','capricha','capriche','vou','queria','dois','duas','tres','quatro','cinco','reais','preciso','desejo','desejaria','gostaria','obrigado','obrigada','saber','valeu','tambem','agora','arruma','traz','bota','coloca','separa','ai','aquela','aquele','dessa','desse','nesse','nessa','pra','pro','tipo','manda','mandem','manda','preparo'].includes(w)))].slice(0,10);}
 export function escapeAIRegex(s:string){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
-export type AiProduct={id:string;name:string;description:string;category?:string;approximate?:boolean;priceCents:number;groups:{id:string;name:string;min:number;max:number;mode:string;addons:{id:string;name:string;priceCents:number}[]}[]};
+export type AiProduct={id:string;name:string;description:string;category?:string;approximate?:boolean;optionsTruncated?:boolean;priceCents:number;groups:{id:string;name:string;min:number;max:number;mode:string;totalOptions?:number;addons:{id:string;name:string;priceCents:number}[]}[]};
 // The full checkout catalog allows 20 groups with up to 50 options each.
 export const maxCheckoutAddons = 20 * 50;
 export function modelCatalogProduct(product:AiProduct,preferred:ReadonlySet<string>=new Set()):AiProduct {
  if(product.groups.reduce((total,group)=>total+group.addons.length,0)<=100)return product;
- return {...product,groups:product.groups.map(group=>({
-  ...group,
+ return {...product,optionsTruncated:true,groups:product.groups.map(group=>({
+  ...group,totalOptions:group.addons.length,
   addons:group.addons.filter((addon,index)=>index<4||preferred.has(addon.id)),
  }))};
 }
@@ -72,17 +72,20 @@ export function addonChoices(product:AiProduct){
 
 // A natural confirmation is only interpreted by the checkout state machine.
 export function affirmative(text:string){return /^(sim|sim pode|sim por favor|pode|pode sim|pode confirmar|pode finalizar|pode fazer|pode mandar|confirmo|confirmado|confirmar|fechado|isso|isso mesmo|tudo certo|esta certo|ta certo|correto|ok|okay|beleza|combinado|manda ver|pode enviar|sim pode enviar|pode enviar o pedido|pode fechar|sim pode fechar|pode mandar o pedido|sim pode mandar|sim pode confirmar|blz|bora|pode fechar sim|pode mandar sim|sim obrigado|sim obrigada)$/.test(checkoutCommand(text).replace(/[,;]+\s*/g,' ').replace(/\s+/g,' '));}
+// A sentence asking the service to act is not a name or an unlabelled address field.
+// Leave it to the semantic turn instead of silently saving the request as personal data.
+const requestsServiceAction=(text:string)=>/^(?:me |pode |podem |poderia |consegue |conseguem |tem como |gostaria |preciso |queria |quero |nao |por favor |alguem |sera |voce |voces |vcs |chama |chame |transfere |transfira |passa |passe )/.test(checkoutCommand(text));
 export function naturalName(text:string){
  const name=text.trim().replace(/[.!?]+$/g,'').replace(/^(?:meu nome (?:é|e)|nome(?:\s*:)?|pode colocar(?: no nome de)?|(?:é|e) no nome de)\s+/i,'').trim();
  const v=checkoutCommand(name);
- if(casualThanks(name)||name.length>100||!/^\p{L}[\p{L}\p{M}'’ -]{1,99}$/u.test(name)||name.split(/\s+/).length>6||affirmative(name)||/\b(nao|quero|pizza|esfiha|hamburguer|lanche|cardapio|retirada|entrega|pix|dinheiro|cartao|pedido|atendente|trocar|adicionar|cancelar|obrigado|obrigada|tchau|menu|oi|ola|bom dia|boa noite|boa tarde)\b/.test(v))return null;
+ if(casualThanks(name)||requestsServiceAction(name)||name.length>100||!/^\p{L}[\p{L}\p{M}'’ -]{1,99}$/u.test(name)||name.split(/\s+/).length>6||affirmative(name)||/\b(nao|quero|pizza|esfiha|hamburguer|lanche|cardapio|retirada|entrega|pix|dinheiro|cartao|pedido|atendente|trocar|adicionar|cancelar|obrigado|obrigada|tchau|menu|oi|ola|bom dia|boa noite|boa tarde)\b/.test(v))return null;
  return name;
 }
 export function categoryWords(name:string){return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=4).map(w=>w.endsWith('ueres')?w.slice(0,-2):w.endsWith('s')?w.slice(0,-1):w);}
 export function categoryMatch(text:string,name:string){const words=new Set(categoryWords(expandCatalogAliases(text)));return categoryWords(expandCatalogAliases(name)).some(w=>words.has(w));}
 export function splitCategoryCorrection(text:string){const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();const m=v.match(/^(.*?)\s+(?:e\s+)?(?:nao|em vez de|ao inves de)\s+(.*)$/);return m?{positive:m[1],negative:m[2]}:{positive:v,negative:''};}
 export function nextAddressField(address:Record<string,string>={}){return (['street','number','neighborhood'] as const).find(k=>!address[k]);}
-export function addressAnswer(field:string,text:string){const v=text.trim().replace(/[.!?]+$/g,'');if(!v||v.length>100)return null;if(field==='zipCode')return /^\d{5}-?\d{3}$/.test(v.replace(/^cep\s*:?\s*/i,''))?v.replace(/^cep\s*:?\s*/i,''):null;if(field==='number')return /^(?:n[º°o.]?\s*)?(?:\d+[a-zA-Z]?(?:[ /-]\d+)?|s\/?n|sem n[uú]mero)$/i.test(v)?v.replace(/^n[º°o.]?\s*/i,''):null;if(!/\p{L}/u.test(v)||casualThanks(v)||affirmative(v)||/^(?:nao|quero|cancelar|trocar|adicionar|pix|dinheiro|menu|oi|ola)\b/.test(checkoutCommand(v)))return null;return v.replace(field==='neighborhood'?/^bairro\s*:?\s*/i:/^endere[çc]o\s*:?\s*/i,'').trim()||null;}
+export function addressAnswer(field:string,text:string){const v=text.trim().replace(/[.!?]+$/g,'');if(!v||v.length>100)return null;if(field==='zipCode')return /^\d{5}-?\d{3}$/.test(v.replace(/^cep\s*:?\s*/i,''))?v.replace(/^cep\s*:?\s*/i,''):null;if(field==='number')return /^(?:n[º°o.]?\s*)?(?:\d+[a-zA-Z]?(?:[ /-]\d+)?|s\/?n|sem n[uú]mero)$/i.test(v)?v.replace(/^n[º°o.]?\s*/i,''):null;if(!/\p{L}/u.test(v)||casualThanks(v)||requestsServiceAction(v)||affirmative(v)||/^(?:nao|quero|cancelar|trocar|adicionar|pix|dinheiro|menu|oi|ola)\b/.test(checkoutCommand(v)))return null;return v.replace(field==='neighborhood'?/^bairro\s*:?\s*/i:/^endere[çc]o\s*:?\s*/i,'').trim()||null;}
 
 // Variant aliases are grounded in the catalog and only resolved when a product context exists.
 const sizeAliases:Record<string,string>={pp:'pp',p:'p',pequena:'p',pequeno:'p',m:'m',media:'m',medio:'m',g:'g',grande:'g',gg:'gg',gigante:'gg','extra grande':'gg',xg:'gg',xgg:'xgg',eg:'gg',familia:'familia',individual:'individual',broto:'broto'};

@@ -15,7 +15,21 @@ export function preferences(v:unknown):AiPreferences{
  return {name:clean(r.name,40).replace(/[^\p{L}\p{N} .-]/gu,''),tone,emojis:typeof r.emojis==='boolean'?r.emojis:d.emojis,memory:typeof r.memory==='boolean'?r.memory:d.memory,repeat:typeof r.repeat==='boolean'?r.repeat:d.repeat,retentionDays:typeof r.retentionDays==='number'&&[30,60,90,180].includes(r.retentionDays)?r.retentionDays:d.retentionDays,sales:typeof r.sales==='boolean'?r.sales:d.sales,drinks:typeof r.drinks==='boolean'?r.drinks:d.drinks,desserts:typeof r.desserts==='boolean'?r.desserts:d.desserts,sides:typeof r.sides==='boolean'?r.sides:d.sides,priorityIds:ids(r.priorityIds),excludedIds:ids(r.excludedIds),faq,instructions:clean(r.instructions,600),greeting:clean(r.greeting,140)};
 }
 export function effectiveConfig(s:unknown){const r=record(s)?s:{};const allowed=flags(r.aiFeatures),saved=preferences(r.aiPersonalization);const p=allowed.personalization?saved:{...DEFAULT_PREFERENCES,memory:saved.memory,sales:saved.sales,repeat:saved.repeat,retentionDays:saved.retentionDays,drinks:saved.drinks,desserts:saved.desserts,sides:saved.sides,priorityIds:saved.priorityIds,excludedIds:saved.excludedIds};return {enabled:r.aiEnabled===true,allowed,saved,p,memory:r.aiEnabled===true&&allowed.memory&&p.memory,sales:r.aiEnabled===true&&allowed.sales&&p.sales,personalization:r.aiEnabled===true&&allowed.personalization};}
-export const privacyCommand=(s:string)=>/^(?:pode lembrar meus pedidos|aceito a memoria|ativar memoria)$/.test(norm(s))?'ALLOW':/^(?:esqueca meus dados|esquecer meus dados|nao lembre meus pedidos|desativar memoria|apagar memoria|esquecer minhas preferencias)$/.test(norm(s))?'FORGET':null;
+const memoryObject='(?:meus dados|minhas informacoes|minhas preferencias|meu historico(?: de pedidos)?|(?:a |minha )?memoria)';
+const revokeMemoryClause=new RegExp(`^(?:(?:pode |podem )?(?:esqueca|esquece|esquecer|apague|apaga|apagar|remova|remove|remover|exclua|excluir|desative|desativa|desativar) ${memoryObject}|nao (?:use|usa|usar|utilize|utiliza|utilizar|reutilize|reutiliza|reutilizar|lembre|lembra|lembrar|guarde|guarda|guardar|salve|salva|salvar) (?:mais )?(?:os )?(?:meus pedidos(?: antigos| anteriores)?|${memoryObject}))$`);
+const memoryPurpose=/\s+(?:para|pra) (?:me )?(?:recomendar(?: (?:nada|algo|produtos|pedidos))?|fazer (?:recomendacoes|sugestoes)|personalizar(?: (?:o |meu )?atendimento)?)$/;
+/** Recognize explicit objections without sending personal history to a model.
+ * Every clause must be a revocation or courtesy: a quotation, negated erasure,
+ * hypothetical discussion or conflicting follow-up is not an instruction. */
+export function privacyCommand(s:string):'ALLOW'|'FORGET'|null {
+ const text=norm(s);
+ // Granting permission remains confined to the existing affirmative commands.
+ if(/^(?:pode lembrar meus pedidos|aceito a memoria|ativar memoria)$/.test(text))return 'ALLOW';
+ if(/[?？]/u.test(s))return null;
+ const clauses=text.split(/\s+e\s+|[,;.!]+/u).map(value=>value.trim().replace(/^(?:por favor|pfv)\s+/,'').replace(/\s+(?:por favor|pfv|obrigad[oa])$/,'').replace(memoryPurpose,'')).filter(Boolean);
+ const courtesy=(value:string)=>/^(?:por favor|pfv|obrigad[oa])$/.test(value);
+ return clauses.some(value=>revokeMemoryClause.test(value))&&clauses.every(value=>courtesy(value)||revokeMemoryClause.test(value))?'FORGET':null;
+}
 // Automatic order history within enabled stores; an explicit objection always wins.
 export function canRememberHistory(c:{memoryAllowedAt?:unknown;memoryForgotAt?:unknown}|null|undefined):boolean {
  if(!c)return false;

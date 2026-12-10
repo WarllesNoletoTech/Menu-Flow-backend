@@ -16,7 +16,14 @@ export class AiRequestError extends Error {
  constructor(public readonly code:string,public readonly http?:number,public readonly param?:string,public readonly requestId?:string){super(code);this.name='AiRequestError';}
 }
 export function safeAiFailure(error:unknown){
- if(error instanceof AiRequestError)return {code:error.code,http:error.http,param:error.param,requestId:error.requestId};
+ if(error instanceof AiRequestError){
+  const codes=new Set(['unsupported_parameter','unsupported_value','invalid_api_key','invalid_request_error','invalid_value','missing_required_parameter','model_not_found','rate_limit_exceeded','insufficient_quota','server_error','internal_server_error','context_length_exceeded','content_filter','max_output_tokens','response_not_completed','model_refusal','missing_output_text','invalid_json','invalid_intent','invalid_conversational_payload','invalid_response_json','context_limit','agent_tool_limit','agent_turn_timeout','duplicate_tool_call','invalid_checkout_plan','invalid_checkout_proposal','invalid_configuration_plan','invalid_edit_plan','invalid_read_plan','invalid_review_plan','invalid_staged_cart','invalid_tool_arguments','invalid_tool_call','unknown_agent_tool']);
+  const http=Number.isInteger(error.http)&&error.http!>=400&&error.http!<=599?error.http:undefined;
+  const code=codes.has(error.code)?error.code:http?`http_${http}`:'provider_error';
+  const param=typeof error.param==='string'&&/^(?:model|input|instructions|store|reasoning|text|tools|tool_choice|parallel_tool_calls|max_output_tokens|include)(?:\.[a-z_]{1,30}|\[\d{1,3}\]){0,5}$/.test(error.param)?error.param:undefined;
+  const requestId=typeof error.requestId==='string'&&/^req_[a-zA-Z0-9_-]{1,64}$/.test(error.requestId)?error.requestId:undefined;
+  return {code,http,param,requestId};
+ }
  return {code:error instanceof Error&&['TimeoutError','AbortError'].includes(error.name)?'timeout':'internal_or_network_error'};
 }
 export function intentRequestBody(model:string,input:string){
@@ -37,7 +44,7 @@ export function parseIntentResponse(data:any):Intent {
  return parsed;
 }
 export async function requestIntent(model:string,key:string,input:string,fetcher:typeof fetch=fetch){
- const response=await fetcher('https://api.openai.com/v1/responses',{method:'POST',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},signal:AbortSignal.timeout(18000),body:JSON.stringify(intentRequestBody(model,input))});
+ const response=await fetcher('https://api.openai.com/v1/responses',{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${key}`,'Content-Type':'application/json'},signal:AbortSignal.timeout(18000),body:JSON.stringify(intentRequestBody(model,input))});
  const data:any=await response.json().catch(()=>null);
  if(!response.ok)throw new AiRequestError(safeField(data?.error?.code)||`http_${response.status}`,response.status,safeField(data?.error?.param),safeField(response.headers.get('x-request-id')));
  if(!data)throw new AiRequestError('invalid_response_json');

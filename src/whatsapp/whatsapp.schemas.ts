@@ -26,6 +26,7 @@ export class WhatsappConnection {
   @Prop() lastReceivedAt?: Date;
   @Prop() lastError?: string;
   @Prop() leaseUntil?: Date;
+  @Prop({ select: false }) leaseOwner?: string;
 }
 export const WhatsappConnectionSchema = SchemaFactory.createForClass(WhatsappConnection);
 
@@ -69,6 +70,10 @@ export class WhatsappMessage {
   @Prop({ enum: ['text','location_unavailable','unsupported','non_text'] }) incomingKind?: string;
   @Prop({ type: [String], default: undefined, select: false }) batchMemberKeys?: string[];
   @Prop({ select: false }) batchedInto?: string;
+  // Durable turn journal: an interrupted turn must never be interpreted a second time.
+  @Prop({ select: false }) turnStartedAt?: Date;
+  @Prop({ type: Object, select: false }) turnReply?: Record<string, unknown>;
+  @Prop({ select: false }) turnRetryAt?: Date;
   @Prop({ enum: ['audio'] }) mediaKind?: string;
   @Prop({ type: Object, select:false }) greetingMenu?: GreetingAttachment;
   @Prop({ type:[Object],default:undefined,select:false }) greetingMenus?: GreetingAttachment[];
@@ -78,7 +83,7 @@ export class WhatsappMessage {
   @Prop({ enum: ['OFFERED','ACCEPTED','DECLINED','UNAVAILABLE'], select:false }) aiSaleEvent?: string;
   @Prop({ select:false }) aiSaleProductId?: string;
   @Prop({ select:false }) aiSessionStartedAt?: Date;
-  @Prop({ type:[String], default:undefined, enum:['CLARIFICATION','CART_COMPLAINT','CART_EDIT','CONFIRMATION_REVIEW','FALLBACK','ADDON_CLARIFICATION'] }) aiQualityEvents?: string[];
+  @Prop({ type:[String], default:undefined, enum:['CLARIFICATION','CART_COMPLAINT','CART_EDIT','CONFIRMATION_REVIEW','FALLBACK','ADDON_CLARIFICATION','UNVERIFIED_LANGUAGE','PROVIDER_FAILURE'] }) aiQualityEvents?: string[];
   @Prop({ type:[String], default:undefined, select:false }) aiMilestones?: string[];
   @Prop({ enum: ['TRANSCRIBED','UNAVAILABLE'] }) transcriptionStatus?: string;
   @Prop({ default: 'pending' }) status!: string;
@@ -96,3 +101,5 @@ WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversation
 WhatsappMessageSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 WhatsappMessageSchema.index({restaurantId:1,createdAt:-1,aiQualityEvents:1});
+
+WhatsappMessageSchema.index({ status:1, restaurantId:1, createdAt:1 });

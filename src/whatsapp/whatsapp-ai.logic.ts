@@ -16,7 +16,18 @@ export function parseAiItems(value:unknown,products:AiProduct[]):CheckoutItem[]|
  items.push({productId:row.productId,quantity:row.quantity,addons:row.addons.map((a:any)=>({groupId:a.groupId,addonId:a.addonId})),observation:typeof row.observation==='string'?row.observation.slice(0,150):undefined});}
  return items;
 }
-export function redactAI(text:string){return text.slice(0,600).replace(/https?:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\btoken=[A-Za-z0-9_-]+/gi,'[link omitido]').replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,'[dado omitido]').replace(/\b(?:\d[ .()-]?){8,}\b/g,'[número omitido]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[e-mail omitido]');}
+// Redact before truncating or normalizing. Raw checkout input remains local.
+export function redactAI(text:string){
+ return text.replace(/https?:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\btoken\s*=\s*[A-Za-z0-9_-]+/gi,'[link omitido]')
+ .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[e-mail omitido]')
+ .replace(/\b(?:sk-(?:proj-)?[\w-]{8,}|Bearer\s+[\w.\-]{8,})\b/gi,'[credencial omitida]')
+ .replace(/[-+]?\d{1,3}\.\d{3,}\s*[,; ]\s*[-+]?\d{1,3}\.\d{3,}/g,'[localização omitida]')
+ .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g,'[dado omitido]')
+ .replace(/\b(?:\d[ .()-]?){8,}\b/g,'[número omitido]')
+ .replace(/\b(?:rua|avenida|travessa|alameda|rodovia|estrada|r\.|av\.)\s+(?!de\s+entrega\b)[\p{L}\d][^;\n!?]*/giu,'[endereço omitido]')
+ .replace(/\b(?:meu nome\s*(?:é|e|:)|nome\s*:|(?:meu |novo )?endere[cç]o\s*(?:é|e|:)|(?:meu |no )?bairro\s*(?:é|e|:)|complemento\s*:|refer[eê]ncia\s*:|cep\s*:|(?:senha|chave pix|cvv|cvc|c[oó]digo de seguran[cç]a)\s*(?:é|e|:|=)?)\s*[^;\n!?]+/giu,'[dado omitido]')
+ .slice(0,600);
+}
 export function estimatedAiCost(input:number,output:number,rateIn:number,rateOut:number,fx:number){return [input,output,rateIn,rateOut,fx].every(n=>Number.isFinite(n)&&n>=0)&&fx>0&&(rateIn>0||rateOut>0)?(input*rateIn+output*rateOut)/1e6*fx:null;}
 
 // Only generic catalog requests browse; a named product remains a targeted search.

@@ -65,7 +65,7 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
    const count=await messages.countDocuments();const old=incoming('111111','old');old.entry[0].changes[0].value.messages[0].timestamp='1';await webhook(old);assert.equal(await messages.countDocuments(),count);
   });
   await t.test('network failure is unknown and never automatically resent',async()=>{
-   await webhook(incoming('111111','timeout','1'));await service.tick();mode='timeout';await service.tick();mode='ok';const before=sent.length;await drain();assert.equal(sent.length,before);assert.equal(await messages.countDocuments({status:'unknown'}),1);
+   mode='timeout';await webhook(incoming('111111','timeout','1'));await drain();mode='ok';const before=sent.length;await drain();assert.equal(sent.length,before);assert.equal(await messages.countDocuments({status:'unknown'}),1);
   });
   await t.test('test recipient fallback works for bot and manual replies without creating duplicate conversations',async()=>{
    const previous=process.env.WHATSAPP_TEST_BR_RECIPIENTS, previousSenders=process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS;

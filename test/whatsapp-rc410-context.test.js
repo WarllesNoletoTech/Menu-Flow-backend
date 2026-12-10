@@ -39,3 +39,5 @@ test('worker with incomplete claimed group fails closed instead of sending parti
 test('already claimed fragment cannot become another AI request',async()=>{const rows=oldRows();rows[1].batchedInto='m0';const f=worker(rows);assert.equal(await f.prepare(rows[1]),null);assert.equal(rows[1].status,'received');});
 for(const conversation of [{human:true},{optedOut:true},{sessionClosedAt:new Date()},{aiDraft:{stage:'confirm'}},{phoneNumberId:'other'}])test('worker does not group when ineligible: '+JSON.stringify(conversation),async()=>{const rows=oldRows(),f=worker(rows,{conversation});assert.equal((await f.prepare(rows[0])).text,rows[0].text);assert.equal(f.updates.length,0);});
 test('AI disabled retains conventional queue',async()=>{const rows=oldRows(),f=worker(rows,{enabled:false});assert.equal((await f.prepare(rows[0])).text,rows[0].text);assert.equal(f.updates.length,0);});
+
+test('RC10 never batches a message during a pending operational proposal',()=>assert.equal(burstStage({operationProposal:{items:[]}}),false));

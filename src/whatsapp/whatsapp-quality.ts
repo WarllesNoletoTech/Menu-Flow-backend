@@ -8,6 +8,8 @@ export const QUALITY_LESSONS = {
  CART_EDIT: 'Trocar significa substituir, não adicionar. Remover um adicional não remove o produto nem os outros adicionais.',
  CONFIRMATION_REVIEW: 'Só interprete confirmação no contexto da revisão atual. Preserve o resumo quando a resposta for ambígua.',
  FALLBACK: 'Não reinicie o pedido ao falhar. Preserve o contexto e peça apenas a informação indispensável.',
+ UNVERIFIED_LANGUAGE: 'Use somente linguagem social neutra e perguntas genéricas; fatos comerciais são apresentados pelo backend.',
+ PROVIDER_FAILURE: 'Preserve o estado do atendimento em caso de falha técnica e retome a informação pendente.',
  ADDON_CLARIFICATION: 'Consulte o grupo de opções pendente. Se o nome for inequívoco, não peça que o cliente confirme a mesma escolha novamente.',
 } as const;
 export type QualityCode=keyof typeof QUALITY_LESSONS;

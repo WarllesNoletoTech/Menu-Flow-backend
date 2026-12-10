@@ -14,18 +14,19 @@ export function burstStage(draft:unknown):boolean {
  if(draft==null)return true;
  if(typeof draft!=='object'||Array.isArray(draft))return false;
  const d=draft as Record<string,unknown>;
- return !d.pendingKey&&!d.quote&&!d.cartEditProposal&&!d.reviewingCart&&!d.agentProposal&&!d.pendingOfferId&&(!d.stage||d.stage==='choice');
+ return !d.pendingKey&&!d.quote&&!d.cartEditProposal&&!d.operationProposal&&!d.reviewingCart&&!d.agentProposal&&!d.pendingOfferId&&(!d.stage||d.stage==='choice');
 }
-export type BurstRow={key:string;direction:string;text:string;incomingKind?:string;mediaKind?:string;sentAt?:unknown;createdAt?:unknown;status:string;batchedInto?:string};
+export type BurstRow={key:string;direction:string;text:string;incomingKind?:string;mediaKind?:string;sentAt?:unknown;createdAt?:unknown;status:string;batchedInto?:string;turnStartedAt?:unknown};
 const stamp=(v:unknown)=>v==null?NaN:new Date(v as string|number|Date).getTime();
 export function burstText(row:BurstRow):boolean {
- if(row.direction!=='IN'||row.incomingKind!=='text'||row.mediaKind||row.status!=='pending'||row.batchedInto||typeof row.text!=='string'||!row.text.trim()||row.text.length>MAX_BURST_CHARS)return false;
+ if(row.direction!=='IN'||row.incomingKind!=='text'||row.mediaKind||row.status!=='pending'||row.batchedInto||row.turnStartedAt||typeof row.text!=='string'||!row.text.trim()||row.text.length>MAX_BURST_CHARS)return false;
  const s=checkoutCommand(row.text);
  // Never merge numbered choices, confirmations, payment/address commands, privacy, opt-out, handoff, or links.
  if(privacyCommand(row.text)||affirmative(row.text)||choiceNumbers(row.text)||wantsHuman(row.text)||casualThanks(row.text)||casualWait(row.text)||conversationalQuestion(row.text))return false;
  if(isFixedBotCommand(row.text)&&!casualGreeting(row.text))return false;
  if(/\?|https?:|www\.|@|\[|\b(?:confirm\w*|finaliz\w*|cancel\w*|fechar|fecha|feche|concluir|conclua|enviar o pedido|sair|parar|stop|atendente|humano|suporte|esquec\w*|memoria|endereco|localizacao|cep|cpf|cnpj|pagamento|pix|dinheiro|cartao|troco|entrega|retirada|retirar|delivery|rua|avenida|bairro)\b/i.test(s))return false;
  if(/^(?:nao|nn|n|s|sim|ok|blz|isso|beleza|combinado|nao quero mais|desisti|sem troco|sem localizacao)$/.test(s))return false;
+ if(process.env.WHATSAPP_AI_COMMERCIAL_V2!=='false'&&/\b(?:orcamento|(?:quero|posso) gastar|meu limite|no maximo|mais barat[oa]|ta caro|esta caro|ficou caro|economizar)\b/.test(s))return false;
  return true;
 }
 export function selectBurst(rows:readonly BurstRow[],window:number,now:number):{rows:BurstRow[];wait:boolean}{

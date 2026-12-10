@@ -1,3 +1,4 @@
+import { markCheckoutPrewriteRejection } from './checkout-prewrite';
 import { PrinterService } from '../printer/printer.service';
 import { safeDeliveryMap } from '../common/delivery-map';
 import {
@@ -474,18 +475,26 @@ export class OrdersService {
       }
     }
     if (!input.customerName?.trim() || !input.phone?.trim())
-      throw new BadRequestException("Nome e telefone são obrigatórios.");
-    if (input.fulfillment === "DELIVERY") this.validateAddress(input.address, source);
+      throw markCheckoutPrewriteRejection(new BadRequestException("Nome e telefone são obrigatórios."));
+    if (input.fulfillment === "DELIVERY") {
+      try { this.validateAddress(input.address, source); } catch (error) {
+        if (error instanceof BadRequestException) markCheckoutPrewriteRejection(error);
+        throw error;
+      }
+    }
 
-    const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source);
+    const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source).catch((error: unknown) => {
+      if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ConflictException) markCheckoutPrewriteRejection(error);
+      throw error;
+    });
     const { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents } = pricing;
     const confirmation = input.confirmedPricing;
     if (confirmation ? confirmation.developmentFeeCents !== developmentFeeCents || confirmation.totalCents !== totalCents : developmentFeeCents > 0)
-      throw new ConflictException({
+      throw markCheckoutPrewriteRejection(new ConflictException({
         code: "CHECKOUT_QUOTE_CHANGED",
         message: "Revise o resumo atualizado e confirme o pedido novamente.",
         quote: pricing,
-      });
+      }));
 
     const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
     const customerAddress = deliveryAddress && Object.fromEntries(Object.entries(deliveryAddress).filter(([key]) => key !== "mapUrl"));

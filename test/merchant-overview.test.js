@@ -58,11 +58,13 @@ test('Resumo do lojista agrega dados reais do estabelecimento e não expõe iden
     const tableB = new Types.ObjectId();
     const tableC = new Types.ObjectId();
     const inactive = new Types.ObjectId();
-    await model(RestaurantTable).collection.insertMany([
-      { _id: tableA, restaurantId: own._id, active: true, number: 1 },
-      { _id: tableB, restaurantId: own._id, active: true, number: 2 },
-      { _id: tableC, restaurantId: own._id, active: true, number: 3 },
-      { _id: inactive, restaurantId: own._id, active: false, number: 4 },
+    const tables = model(RestaurantTable);
+    await tables.init();
+    await tables.insertMany([
+      { _id: tableA, restaurantId: own._id, active: true, number: 1, name: 'Mesa 1', qrToken: randomUUID() },
+      { _id: tableB, restaurantId: own._id, active: true, number: 2, name: 'Mesa 2', qrToken: randomUUID() },
+      { _id: tableC, restaurantId: own._id, active: true, number: 3, name: 'Mesa 3', qrToken: randomUUID() },
+      { _id: inactive, restaurantId: own._id, active: false, number: 4, name: 'Mesa 4', qrToken: randomUUID() },
     ]);
     await model(TableSession).collection.insertOne({ restaurantId: own._id, status: 'OPEN', tableIds: [tableA, tableB, inactive] });
     await model(Product).collection.insertMany([

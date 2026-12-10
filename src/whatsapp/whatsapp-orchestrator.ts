@@ -15,12 +15,13 @@ export const unifiedEnabled=()=>process.env.WHATSAPP_AI_UNIFIED!=='false';
 export const contextualYes=(text:string)=>!/[?？]/u.test(text)&&(affirmative(text)||shortYes(text)||/^(?:ss|sim sim|simm+)[.! ]*$/.test(checkoutCommand(text)));
 export const contextualNo=(text:string)=>!/[?？]/u.test(text)&&(decline(text)||checkoutCommand(text)==='nao');
 export const newAddressRequest=(text:string)=>!/[?？]/u.test(text)&&/^(?:(?:quero|vou|prefiro) )?(?:(?:informar|usar|mandar|passar) )?(?:outro|novo) endereco$|^(?:trocar|mudar|corrigir|alterar) (?:o )?endereco$|^vou informar outro$/.test(checkoutCommand(text));
+export const newOrderCommand=(command:string)=>/^(?:novo pedido|quero fazer outro pedido|comecar de novo|quero comecar de novo|reiniciar pedido)$/.test(command);
 type State=Parameters<typeof resumeQuestion>[0]&{pendingKey?:string;operationProposal?:unknown;agentProposal?:unknown;quote?:unknown;fulfillment?:string;paymentMethod?:string;checkoutChoices?:readonly string[];address?:unknown};
 /** One routing decision. Local answers never depend on an LLM response. This is not authorization to mutate a cart/order. */
 export function localTurnReason(text:string,d:State):string|undefined {
  const cmd=checkoutCommand(text), active=!!d.stage||!!d.items?.length||!!d.operationProposal||!!d.pendingLine;
  if(d.pendingKey)return 'PENDING_ORDER';
- if(globalCartCommand(text))return 'CART_COMMAND';
+ if(globalCartCommand(text)||!/[?？]/u.test(text)&&newOrderCommand(cmd))return 'CART_COMMAND';
  if(!active)return undefined;
  if(casualGreeting(text)||casualThanks(text)||casualWait(text))return 'SOCIAL_RESUME';
  if(operationalQuestion(text))return 'STORE_INFO';

@@ -61,8 +61,12 @@ export function appendTurnMemory(value:unknown,session:unknown,state:unknown):Tu
 
 // Meta timestamps have second precision. A number sent before the last prompt
 // was even sent cannot safely select a newly displayed option.
-export function arrivedBeforePrompt(incoming:{sentAt?:unknown;createdAt?:unknown},prompt:{status?:string;sentAt?:unknown;createdAt?:unknown}|null|undefined):boolean{
+export function arrivedBeforePrompt(incoming:{sentAt?:unknown;createdAt?:unknown},prompt:{status?:string;sentAt?:unknown;createdAt?:unknown;acceptedTextParts?:string[]}|null|undefined,numberedChoice=false):boolean{
  if(!prompt)return false;const inbound=stamp(incoming.sentAt),sent=stamp(prompt.sentAt);
  if(prompt.status==='pending'||prompt.status==='sending'||prompt.status==='unknown'||prompt.status==='failed'||prompt.status==='cancelled')return true;
+ // The local timestamp protects a new numbered list or final summary part even
+ // when both WhatsApp timestamps share a second.
+ const received=stamp(incoming.createdAt);
+ if((numberedChoice||prompt.acceptedTextParts?.length)&&Number.isFinite(received)&&Number.isFinite(sent)&&received<sent)return true;
  return Number.isFinite(inbound)&&Number.isFinite(sent)&&Math.floor(inbound/1000)<Math.floor(sent/1000);
 }

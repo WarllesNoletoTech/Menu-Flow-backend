@@ -1,3 +1,4 @@
+import { splitWhatsappText, whatsappTextLimit } from './whatsapp-text';
 import { queueEnabled, queueLimit, queueLeaseMs, queueHeartbeatMs, queueRetryMs, parallelQueue, rotateQueue, interruptedTurnText } from './whatsapp-queue';
 import { operationalCoreEnabled } from './whatsapp-operational-state';
 import { unifiedEnabled, contextualYes } from './whatsapp-orchestrator';
@@ -219,7 +220,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       for (const status of Array.isArray(value.statuses) ? value.statuses : []) {
         if (typeof status?.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
         const previous = status.status === 'read' ? ['sending','sent','delivered','unknown'] : status.status === 'delivered' ? ['sending','sent','unknown'] : status.status === 'sent' ? ['sending','unknown'] : ['sending','sent','unknown'];
-        await this.messages.updateOne({ restaurantId: connection.restaurantId, metaId: status.id, status: { $in: previous } }, { $set: { status: status.status, ...(status.status === 'failed' ? { error: `Falha de entrega Meta (${Number(status.errors?.[0]?.code) || 'sem código'}).` } : {}) } });
+        const error = `Falha de entrega Meta (${Number(status.errors?.[0]?.code) || 'sem código'}).`;
+        await this.messages.updateOne({ restaurantId: connection.restaurantId, metaId: status.id, status: { $in: previous } }, { $set: { status: status.status, ...(status.status === 'failed' ? { error } : {}) } });
+        if (status.status === 'failed') {
+          await this.messages.updateOne({ restaurantId: connection.restaurantId, acceptedTextParts: status.id, status: { $in: ['pending','sending','sent','delivered','read','unknown'] } }, { $set: { status: 'failed', error } });
+        }
       }
       for (const message of Array.isArray(value.messages) ? value.messages : []) {
         if (typeof message?.id !== 'string' || !message.id || message.id.length > 500 || !/^\d{8,15}$/.test(message.from || '')) continue;
@@ -342,7 +347,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async processConversation(connection:any,cid:Types.ObjectId,leaseValid:()=>boolean=()=>true){
     const scope={restaurantId:connection.restaurantId,conversationId:cid,status:'pending'};
-    const select='+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey +turnStartedAt +turnReply +turnRetryAt';
+    const select='+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey +turnStartedAt +turnReply +turnRetryAt +acceptedTextParts';
     const oldest=await this.messages.findOne(scope).select(select).sort({createdAt:1,_id:1}).lean();
     if(!oldest)return;
     // An interrupted input must finish its journal/control effects first. Otherwise send queued
@@ -440,7 +445,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (!connection) continue;
         try {
           if(sweep&&sweepIds.some(id=>String(id)===String(rid)))await this.sweepSessions(rid);
-          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey +turnStartedAt +turnReply +turnRetryAt').sort({ createdAt: 1, _id: 1 }).lean();
+          const message = await this.messages.findOne({ restaurantId: rid, status: 'pending' }).select('+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey +turnStartedAt +turnReply +turnRetryAt +acceptedTextParts').sort({ createdAt: 1, _id: 1 }).lean();
           if (!message) continue;
           if(message.turnRetryAt&&new Date(message.turnRetryAt).getTime()>Date.now())continue;
           try { if(message.direction==='IN'&&message.turnStartedAt)await this.recoverTurn(connection,message);else {const turn=await this.prepareBurst(connection,message); if(turn)await this.process(connection,turn);} }
@@ -532,15 +537,25 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if (!claim.modifiedCount) return;
       const token = decryptToken(connection.encryptedToken, process.env.WHATSAPP_ENCRYPTION_KEY!);
       const mediaPayload=message.greetingMenuParentKey&&attachment?(isUploaded(attachment)?uploadedGreetingPayload(attachment,await this.uploadGreetingToMeta(connection,attachment,token)):greetingMenuPayload(attachment)):undefined;
+      const parts = !mediaPayload && message.text.length > whatsappTextLimit ? splitWhatsappText(message.text) : null;
+      const partIndex = message.acceptedTextParts?.length ?? 0;
+      const body = parts ? parts[partIndex] : message.text;
+      if (!mediaPayload && !body) throw new BadRequestException('Parte da mensagem indisponível.');
       const data = await sendWithTestRecipientFallback(
         connection.phoneNumberId, c.customerPhone,
         testSenderIds(process.env.WHATSAPP_TEST_PHONE_NUMBER_IDS, process.env.WHATSAPP_TEST_BR_RECIPIENTS),
-        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, ...(mediaPayload || {type:'text',text:{preview_url:false,body:message.text}}) }),
+        (recipient) => this.graph(`${connection.phoneNumberId}/messages`, token, { messaging_product: 'whatsapp', recipient_type: 'individual', to: recipient, ...(mediaPayload || {type:'text',text:{preview_url:false,body}}) }),
         (error) => error instanceof MetaRecipientNotAllowedException,
         () => this.logger.log('WhatsApp: erro 131030; tentando uma vez o formato brasileiro alternativo no remetente de teste.'),
       );
       if (!data.messages?.[0]?.id) throw new ServiceUnavailableException('Meta não confirmou o identificador da mensagem.');
-      await this.messages.updateOne({ _id: message._id }, { $set: { status: 'sent', metaId: data.messages[0].id, sentAt: new Date() } });
+      const metaId = data.messages[0].id;
+      if (parts && partIndex < parts.length - 1) {
+        await this.messages.updateOne({ _id: message._id, status: 'sending' }, { $set: { status: 'pending' }, $push: { acceptedTextParts: metaId } });
+        return;
+      }
+      const sent = await this.messages.updateOne({ _id: message._id, status: 'sending' }, { $set: { status: 'sent', metaId, sentAt: new Date() } });
+      if (parts && sent.matchedCount === 0) return;
       await this.connections.updateOne({ _id: connection._id }, { $set: { lastError: '' } });
       const followupStart=Date.now();
       for(const followupKey of followupKeys){
@@ -613,13 +628,18 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const menuRequest = requestedMenuKind(effectiveText);
       const numericCheckout = !!choiceNumbers(command) && await this.ai.expectsNumber(c);
       const confirming = !numericCheckout&&(orderAuthorization(effectiveText)||unifiedEnabled()&&contextualYes(effectiveText)||(!/[?？]/u.test(effectiveText)&&/^confirmar\s+[a-f0-9]{8}$/.test(command)))&&await this.ai.expectsConfirmation(c);
-      const prompt = numericCheckout||confirming ? await this.messages.findOne({restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT',key:{$regex:'^bot:'}}).sort({createdAt:-1,_id:-1}).select('key status sentAt createdAt').lean() : null;
+      const outboundScope={restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT'};
+      const promptFields='key status sentAt createdAt +acceptedTextParts +relatedConfirmation';
+      const latestPrompt = numericCheckout||confirming ? await this.messages.findOne({...outboundScope,key:{$regex:'^bot:'}}).sort({createdAt:-1,_id:-1}).select(promptFields).lean() : null;
       const expectedPrompt=confirming?await this.ai.confirmationPromptKey(c):undefined;
+      const prompt=expectedPrompt&&latestPrompt?.relatedConfirmation===expectedPrompt
+        ? await this.messages.findOne({...outboundScope,key:expectedPrompt}).select(promptFields).lean()
+        : latestPrompt;
       const wrongPrompt=expectedPrompt===null||!!expectedPrompt&&prompt?.key!==expectedPrompt;
-      const staleNumber = numericCheckout && (operationalCoreEnabled()&&!prompt || arrivedBeforePrompt(message,prompt));
+      const staleNumber = numericCheckout && (operationalCoreEnabled()&&!prompt || arrivedBeforePrompt(message,prompt,true));
       const staleConfirmation=confirming&&(operationalCoreEnabled()&&!prompt||arrivedBeforePrompt(message,prompt));
       const track = ['5','acompanhar pedido','status do pedido','onde esta meu pedido'].includes(command);
-      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean;sendRequestedMenu?:boolean} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
+      let reply: {text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean;sendRequestedMenu?:boolean;relatedConfirmation?:string} = {...fixed,source:'RULE',sendGreetingMenu:isGreeting(effectiveText)};
       if(locationReply)reply={text:locationReply,source:'RULE'};
       else if(wrongPrompt&&(!staleConfirmation||operationalCoreEnabled()&&!prompt)){const review=await this.ai.respond(c,{...message,text:'resumo',aiSafetyReview:true},store,botData);reply=review?{...review,source:review.source||'RULE'}:{text:'Vamos revisar o pedido antes de enviar.',source:'RULE'};}
       else if (staleConfirmation) reply={text:'Recebi sua resposta antes de enviar a revisão do pedido. Confira a última mensagem e confirme novamente, por favor.',source:'RULE'};
@@ -661,7 +681,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       // Deterministic key prevents duplicate replies after a worker restart.
       const greetingMenus=(reply.sendGreetingMenu||reply.sendRequestedMenu)&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
       const greetingMenu=greetingMenus.length===1&&!isUploaded(greetingMenus[0])?greetingMenus[0]:undefined;
-      await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:reply.text,source:reply.source||'RULE',controlReply:reply.optedOut?'stop':reply.human?'handoff':'',status:'pending',...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{})});
+      await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:reply.text,source:reply.source||'RULE',controlReply:reply.optedOut?'stop':reply.human?'handoff':'',status:'pending',...(reply.relatedConfirmation?{relatedConfirmation:reply.relatedConfirmation}:{}),...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{})});
       if (reply.human || (nonText&&!locationReply)) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
     }
     if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1, aiTurnMemory:1 } });

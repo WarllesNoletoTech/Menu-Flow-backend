@@ -6,10 +6,19 @@ export function aiLimit(value:unknown,fallback:number,max:number){const n=Number
 export function aiWords(text:string){return [...new Set(commerceLanguage(text).split(/[^a-z0-9]+/).filter(w=>w.length>=3&&!['quero','gostaria','uma','para','com','tem','qual','quanto','por','favor','pedido','adicionar','remover','trocar','mais','meu','fazer','voces','voce','sem','quais','produtos','produto','opcoes','opcao','cardapio','precos','preco','disponiveis','disponivel','algum','alguma','lista','listar','mostrar','mostra','vendem','vende','hoje','sao','todos','todas','comprar','conhecer','pode','poderia','mandar','enviar','saber','aqui','loja','seus','suas','estao','que','como','sobre','bom','boa','noite','tarde','dia','ola','quaisquer','nao','isso','mesmo','prefiro','escolho','pedi','gosto','manda','mande','mandar','envia','veja','ve','capricha','capriche','vou','queria','dois','duas','tres','quatro','cinco','reais','preciso','desejo','desejaria','gostaria','obrigado','obrigada','saber','valeu','tambem','agora','arruma','traz','bota','coloca','separa','ai','aquela','aquele','dessa','desse','nesse','nessa','pra','pro','tipo','manda','mandem','manda','preparo'].includes(w)))].slice(0,10);}
 export function escapeAIRegex(s:string){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 export type AiProduct={id:string;name:string;description:string;category?:string;approximate?:boolean;priceCents:number;groups:{id:string;name:string;min:number;max:number;mode:string;addons:{id:string;name:string;priceCents:number}[]}[]};
+// The full checkout catalog allows 20 groups with up to 50 options each.
+export const maxCheckoutAddons = 20 * 50;
+export function modelCatalogProduct(product:AiProduct,preferred:ReadonlySet<string>=new Set()):AiProduct {
+ if(product.groups.reduce((total,group)=>total+group.addons.length,0)<=100)return product;
+ return {...product,groups:product.groups.map(group=>({
+  ...group,
+  addons:group.addons.filter((addon,index)=>index<4||preferred.has(addon.id)),
+ }))};
+}
 export function parseAiItems(value:unknown,products:AiProduct[]):CheckoutItem[]|null{
  if(!Array.isArray(value)||!value.length||value.length>15)return null;
  const items:CheckoutItem[]=[];let count=0;
- for(const row of value){if(!row||!aiOid(row.productId)||!Number.isSafeInteger(row.quantity)||row.quantity<1||row.quantity>20||!Array.isArray(row.addons)||row.addons.length>30)return null;count+=row.quantity;if(count>50)return null;
+ for(const row of value){if(!row||!aiOid(row.productId)||!Number.isSafeInteger(row.quantity)||row.quantity<1||row.quantity>20||!Array.isArray(row.addons)||row.addons.length>maxCheckoutAddons)return null;count+=row.quantity;if(count>50)return null;
  const product=products.find(p=>p.id===row.productId);if(!product)return null;const seen=new Set<string>();
  for(const a of row.addons){if(!a||!aiOid(a.groupId)||!aiOid(a.addonId)||!product.groups.find(g=>g.id===a.groupId)?.addons.some(x=>x.id===a.addonId)||seen.has(a.groupId+':'+a.addonId))return null;seen.add(a.groupId+':'+a.addonId);}
  for(const group of product.groups){const n=row.addons.filter((a:any)=>a.groupId===group.id).length;if(n<group.min||n>group.max)return null;}

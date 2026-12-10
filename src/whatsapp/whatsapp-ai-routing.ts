@@ -25,16 +25,23 @@ export function complexity(ctx:RoutingContext):'SIMPLE'|'COMPLEX'|'EXCEPTIONAL' 
  return 'SIMPLE';
 }
 // Monthly share ceilings for text/simulation reservations, including unconfirmed calls.
-// Floor, not round: at most 18% Sol and 2% Astra after admitting this call.
+// Reserve room for the entire tool turn. The final call is the strictest point
+// of the turn for each paid tier, so every prefix also fits the monthly share.
 // Explicit fixed modes are intentional exceptions and still obey the existing call quotas.
-export function routeModel(mode:AiMode,configured:string,ctx:RoutingContext,usage:ModelUsage):string {
+export function hybridCapacityAllows(model:string,usage:ModelUsage,calls=1):boolean {
+ const projected=Math.max(0,usage.total)+calls;
+ if(model===AI_MODELS.sol)return usage.sol+calls<=Math.floor(projected*18/100);
+ if(model===AI_MODELS.astra)return usage.astra+calls<=Math.floor(projected*2/100);
+ return true;
+}
+export function routeModel(mode:AiMode,configured:string,ctx:RoutingContext,usage:ModelUsage,calls=1):string {
  if(mode==='CONFIGURED')return configured;
  if(mode==='ECONOMY')return AI_MODELS.luna;
  if(mode==='ADVANCED')return AI_MODELS.sol;
  if(mode==='PREMIUM')return AI_MODELS.astra;
- const level=complexity(ctx),next=Math.max(0,usage.total)+1;
- if(level==='EXCEPTIONAL'&&usage.astra<Math.floor(next*2/100))return AI_MODELS.astra;
- if(level!=='SIMPLE'&&usage.sol<Math.floor(next*18/100))return AI_MODELS.sol;
+ const level=complexity(ctx);
+ if(level==='EXCEPTIONAL'&&hybridCapacityAllows(AI_MODELS.astra,usage,calls))return AI_MODELS.astra;
+ if(level!=='SIMPLE'&&hybridCapacityAllows(AI_MODELS.sol,usage,calls))return AI_MODELS.sol;
  return AI_MODELS.luna;
 }
 // Standard short-context list prices as of 2026-12-07. Conservative estimate, without cache discounts.

@@ -88,7 +88,12 @@ test('MongoDB separa a taxa em vendas concluídas, mensalidade, pagamentos e can
   });
 
   const model = (schema) => app.get(getModelToken(schema.name));
-  const { _id: restaurantId } = await model(Restaurant).create({ name: 'Loja', slug: 'loja' });
+  const { _id: restaurantId } = await model(Restaurant).create({
+    name: 'Loja',
+    slug: 'loja',
+    timezone: 'America/Sao_Paulo',
+    createdAt: new Date('2026-09-01T03:00:00.000Z'),
+  });
   const tableSessionId = new Types.ObjectId();
   await model(TableSession).collection.insertOne({
     _id: tableSessionId, restaurantId, waiterId: new Types.ObjectId(),

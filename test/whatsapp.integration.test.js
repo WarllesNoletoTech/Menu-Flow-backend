@@ -54,7 +54,7 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
    await webhook(incoming('111111','h3','MENU'));await drain();assert.equal(sent.length,before+2);assert.equal((await conversations.findById(ca._id)).human,false);
   });
   await t.test('SAIR gets one confirmation then suppresses replies until MENU',async()=>{
-   const before=sent.length;await webhook(incoming('111111','stop1','SAIR'));await drain();assert.equal(sent.length,before+1);assert.match(sent.at(-1).text.body,/pausado/);
+   const before=sent.length;await webhook(incoming('111111','stop1','SAIR'));await drain();assert.equal(sent.length,before+1);assert.match(sent.at(-1).text.body,/pausei|pausado/i);
    await webhook(incoming('111111','stop2','Oi'));await drain();assert.equal(sent.length,before+1);
    assert.equal((await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',{text:'Olá',requestId:crypto.randomUUID()})).status,400);
    await webhook(incoming('111111','stop3','MENU'));await drain();assert.equal(sent.length,before+2);

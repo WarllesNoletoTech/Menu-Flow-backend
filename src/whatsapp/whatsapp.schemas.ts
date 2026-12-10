@@ -52,6 +52,7 @@ export class WhatsappConversation {
   @Prop({ select: false }) memoryForgotAt?: Date;
   @Prop({ type: Object, select: false }) aiTurnMemory?: Record<string, unknown>;
   @Prop({ type: Object, select: false }) aiDraft?: Record<string, unknown>;
+  @Prop({ select: false }) aiCheckoutRetryKey?: string;
 }
 export const WhatsappConversationSchema = SchemaFactory.createForClass(WhatsappConversation);
 WhatsappConversationSchema.index({ restaurantId: 1, phoneNumberId: 1, customerPhone: 1 }, { unique: true });
@@ -67,6 +68,7 @@ export class WhatsappMessage {
   @Prop({ enum: ['IN', 'OUT'], required: true }) direction!: string;
   @Prop({ required: true }) text!: string;
   @Prop() metaId?: string;
+  @Prop({ type:[String],default:undefined,select:false }) acceptedTextParts?: string[];
   @Prop({ enum: ['text','location_unavailable','unsupported','non_text'] }) incomingKind?: string;
   @Prop({ type: [String], default: undefined, select: false }) batchMemberKeys?: string[];
   @Prop({ select: false }) batchedInto?: string;
@@ -91,10 +93,12 @@ export class WhatsappMessage {
   @Prop({ enum: ['AI','RULE','FALLBACK','MANUAL'] }) source?: string;
   @Prop() error?: string;
   @Prop() sentAt?: Date;
+  @Prop({ select:false }) relatedConfirmation?: string;
 }
 export const WhatsappMessageSchema = SchemaFactory.createForClass(WhatsappMessage);
 WhatsappMessageSchema.index({ restaurantId: 1, status: 1, createdAt: 1 });
 WhatsappMessageSchema.index({ restaurantId: 1, metaId: 1 });
+WhatsappMessageSchema.index({ restaurantId:1, acceptedTextParts:1 }, { partialFilterExpression:{ acceptedTextParts:{$exists:true} } });
 WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
 WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, status: 1, createdAt: 1, _id: 1 });
 WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });

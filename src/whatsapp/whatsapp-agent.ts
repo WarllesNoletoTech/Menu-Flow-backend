@@ -3,7 +3,7 @@ import { checkoutAgentEnabled, checkoutTools, checkoutGuide, validCheckoutArgs, 
 import { applyAddonPricing } from '../orders/addon-pricing';
 import { checkoutIntents } from './whatsapp-checkout-context';
 import { AiRequestError, intentRequestBody, intentSchema, parseIntentResponse } from './whatsapp-ai.provider';
-import { aiOid, aiLimit, parseAiItems, redactAI, type AiProduct } from './whatsapp-ai.logic';
+import { aiOid, aiLimit, parseAiItems, redactAI, type AiProduct, maxCheckoutAddons, modelCatalogProduct } from './whatsapp-ai.logic';
 
 /** A stateless, bounded Responses API agent. Tools never accept a restaurant ID or write data. */
 export const AGENT_MAX_STEPS = 2; // legacy contract
@@ -81,7 +81,7 @@ export function parseAgentPlan(data:any,onBlockedLanguage?:()=>void):AgentPlan{
  return {intent:p.intent,productIds:p.productIds,items:p.items,...(question?{question}:{}),...(social?{social}:{})};
 }
 const compactProduct=(p:AiProduct)=>({id:p.id,name:p.name,category:p.category,priceCents:p.priceCents,description:p.description,groups:p.groups.map(g=>({id:g.id,name:g.name,min:g.min,max:g.max,mode:g.mode,addons:g.addons}))});
-function boundProducts(products:AiProduct[]){const result:ReturnType<typeof compactProduct>[]=[];for(const p of products.slice(0,12)){const row=compactProduct(p);if(JSON.stringify([...result,row]).length>18000)break;result.push(row);}return result;}
+function boundProducts(products:AiProduct[]){const result:ReturnType<typeof compactProduct>[]=[];for(const p of products.slice(0,12)){const row=compactProduct(modelCatalogProduct(p));if(JSON.stringify([...result,row]).length>18000)break;result.push(row);}return result;}
 export async function runAgent(input:string,ctx:AgentToolContext,step:(input:AgentInput,index:number,lastStep:boolean)=>Promise<AgentStep|null>):Promise<AgentPlan|null>{
  if(input.length>36000)throw new AiRequestError('context_limit');
  const known=new Map(ctx.products.map(p=>[p.id,p]));const discovered=new Map<string,AiProduct>();let next:AgentInput=input;
@@ -166,7 +166,7 @@ export async function runAgent(input:string,ctx:AgentToolContext,step:(input:Age
 export type PendingConfiguration={productId:string;quantity:number;addons:{groupId:string;addonId:string}[];doneGroups:string[];observation:string};
 // Validate an incomplete line without allowing the model to invent groups, skip mandatory options or complete the checkout.
 export function validateConfiguration(plan:AgentPlan,product:AiProduct,groupId?:string,quantity?:number):PendingConfiguration|null{
- const row=plan.items[0] as any;if(plan.items.length!==1||plan.productIds.length!==1||plan.productIds[0]!==product.id||!row||row.productId!==product.id||!Number.isSafeInteger(row.quantity)||row.quantity<1||row.quantity>20||(quantity!==undefined&&row.quantity!==quantity)||!Array.isArray(row.addons)||row.addons.length>30)return null;
+ const row=plan.items[0] as any;if(plan.items.length!==1||plan.productIds.length!==1||plan.productIds[0]!==product.id||!row||row.productId!==product.id||!Number.isSafeInteger(row.quantity)||row.quantity<1||row.quantity>20||(quantity!==undefined&&row.quantity!==quantity)||!Array.isArray(row.addons)||row.addons.length>maxCheckoutAddons)return null;
  const seen=new Set<string>();const addons:PendingConfiguration['addons']=[];
  for(const a of row.addons){if(!a||!aiOid(a.groupId)||!aiOid(a.addonId)||groupId&&a.groupId!==groupId||!product.groups.some(g=>g.id===a.groupId&&g.addons.some(x=>x.id===a.addonId))||seen.has(a.groupId+':'+a.addonId))return null;seen.add(a.groupId+':'+a.addonId);addons.push({groupId:a.groupId,addonId:a.addonId});}
  const doneGroups:string[]=[];

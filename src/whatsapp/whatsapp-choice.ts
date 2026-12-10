@@ -101,8 +101,17 @@ export function splitOrderRequest(text:string):string[]{
 }
 
 // Keep the visible number mapping identical to the options offered. Names can select any live add-on.
-export function compactGroup(group:AiProduct['groups'][number],expanded=false):AiProduct['groups'][number]{
- return {...group,addons:group.addons.slice(0,expanded?20:6)};
+export const addonPageSize = 20;
+export function compactGroup(group:AiProduct['groups'][number],expanded=false,page=0):AiProduct['groups'][number]{
+ const size = expanded ? addonPageSize : 6;
+ return {...group,addons:group.addons.slice(page*size,(page+1)*size)};
+}
+export function requestedAddonPage(text:string):number|'next'|'previous'|undefined {
+ const command=checkoutCommand(text);
+ if(/^(?:proxima pagina|pagina seguinte)$/.test(command))return 'next';
+ if(/^(?:pagina anterior|voltar pagina)$/.test(command))return 'previous';
+ const match=/^pagina ([1-9][0-9]?)$/.exec(command);
+ return match?Number(match[1])-1:undefined;
 }
 export function addonListRequest(text:string):boolean{
  const v=commerceLanguage(text).replace(/[?!.,]+$/g,'').trim();
@@ -126,9 +135,14 @@ export function pizzaSliceReply(text:string):number|undefined{
 }
 export function isPizza(p:AiProduct){return /\bpizzas?\b/i.test(p.name+' '+(p.category||''));}
 export function productSlices(p:AiProduct){return isPizza(p)?sliceCount(p.name)||sliceCount(p.description):undefined;}
-export function compactAddonText(group:AiProduct['groups'][number],expanded=false){
- const visible=compactGroup(group,expanded);const label=group.name.toLowerCase();
- const more=group.addons.length>visible.addons.length?(expanded?'\nHá outras opções no cardápio; pode escrever o nome.':`\nHá mais ${/sabor/.test(label)?'sabores':'opções'}. Pode pedir ou dizer o nome.`):'';
+export function compactAddonText(group:AiProduct['groups'][number],expanded=false,page=0){
+ const visible=compactGroup(group,expanded,page);const label=group.name.toLowerCase();
+ const pageCount=Math.ceil(group.addons.length/addonPageSize);
+ const more=expanded&&pageCount>1
+  ? `\nPágina ${page+1} de ${pageCount}. ${page+1<pageCount?'Digite “próxima página” para ver mais. ':''}${page>0?'Digite “página anterior” para voltar. ':''}Você também pode dizer o nome.`
+  : !expanded&&group.addons.length>visible.addons.length
+    ? `\nHá mais ${/sabor/.test(label)?'sabores':'opções'}. Pode pedir ou dizer o nome.`:'';
+
  const lines=renderAddonChoices(visible).split('\n');
  return (expanded?lines.reduce<string[]>((rows,line,i)=>{if(i%2===0)rows.push(line);else rows[rows.length-1]+=' | '+line;return rows;},[]).join('\n'):lines.join('\n'))+more;
 }

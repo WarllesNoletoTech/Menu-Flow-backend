@@ -15,7 +15,7 @@ import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
 import { randomBytes } from "crypto";
 import { nextOrderNumber } from "./order-number";
-import { Model, Types } from "mongoose";
+import { ClientSession, Model, Types } from "mongoose";
 import {
   Category,
   Coupon,
@@ -70,8 +70,15 @@ export type TableOrderInput = {
   tableName: string;
   items: CheckoutItem[];
 };
+type TableQrCheckout = {
+  session: ClientSession;
+  idempotencyKey: string;
+  requiresApproval: boolean;
+  confirmedSubtotalCents: number;
+};
 export const transitions: Record<string, string[]> = {
   PENDING: ["ACCEPTED", "REJECTED", "CANCELLED"],
+  PENDING_TABLE_APPROVAL: ["CANCELLED"],
   ACCEPTED: ["PREPARING", "CANCELLED"],
   PREPARING: ["READY", "CANCELLED"],
   READY: ["DELIVERED_TO_TABLE", "OUT_FOR_DELIVERY", "COMPLETED", "CANCELLED"],
@@ -191,6 +198,8 @@ export function addressBelongsToRestaurant(
     (!state || state === restaurant.state?.trim().toUpperCase())
   );
 }
+
+class CheckoutCouponUnavailableException extends BadRequestException {}
 
 @Injectable()
 export class OrdersService {
@@ -483,37 +492,37 @@ export class OrdersService {
       }
     }
 
-    const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source).catch((error: unknown) => {
-      if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ConflictException) markCheckoutPrewriteRejection(error);
-      throw error;
-    });
-    const { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents } = pricing;
-    const confirmation = input.confirmedPricing;
-    if (confirmation ? confirmation.developmentFeeCents !== developmentFeeCents || confirmation.totalCents !== totalCents : developmentFeeCents > 0)
-      throw markCheckoutPrewriteRejection(new ConflictException({
-        code: "CHECKOUT_QUOTE_CHANGED",
-        message: "Revise o resumo atualizado e confirme o pedido novamente.",
-        quote: pricing,
-      }));
-
-    const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
-    const customerAddress = deliveryAddress && Object.fromEntries(Object.entries(deliveryAddress).filter(([key]) => key !== "mapUrl"));
-    const needsChange =
-      input.paymentMethod === "CASH" && Boolean(input.needsChange);
-    const calculatedChangeCents = expectedChangeCents(
-      input.paymentMethod,
-      input.needsChange,
-      input.changeForCents,
-      totalCents,
-    );
-    const publicToken = randomBytes(32).toString("base64url");
     try {
+      const { restaurant, items, couponId, pricing } = await this.priceCheckout(rid, input, source).catch((error: unknown) => {
+        if (error instanceof BadRequestException || error instanceof NotFoundException || error instanceof ConflictException) markCheckoutPrewriteRejection(error);
+        throw error;
+      });
+      const { subtotalCents, deliveryFeeCents, discountCents, customerServiceFeeCents, developmentFeeCents, totalCents } = pricing;
+      const confirmation = input.confirmedPricing;
+      if (confirmation ? confirmation.developmentFeeCents !== developmentFeeCents || confirmation.totalCents !== totalCents : developmentFeeCents > 0)
+        throw markCheckoutPrewriteRejection(new ConflictException({
+          code: "CHECKOUT_QUOTE_CHANGED",
+          message: "Revise o resumo atualizado e confirme o pedido novamente.",
+          quote: pricing,
+        }));
+
+      const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
+      const customerAddress = deliveryAddress && Object.fromEntries(Object.entries(deliveryAddress).filter(([key]) => key !== "mapUrl"));
+      const needsChange =
+        input.paymentMethod === "CASH" && Boolean(input.needsChange);
+      const calculatedChangeCents = expectedChangeCents(
+        input.paymentMethod,
+        input.needsChange,
+        input.changeForCents,
+        totalCents,
+      );
+      const publicToken = randomBytes(32).toString("base64url");
       // customerId links "Meus pedidos" to the authenticated User CUSTOMER.
       // The restaurant-scoped Customer document below remains CRM data and must not replace it.
       let order;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
-          order = await this.orders.create({
+          const values = {
             restaurantId: rid,
             ...(authenticatedCustomerId ? { customerId: authenticatedCustomerId } : {}),
             idempotencyKey,
@@ -558,7 +567,16 @@ export class OrdersService {
                   : {}),
               },
             ],
-          });
+          };
+          if (couponId) {
+            order = await this.orders.db.transaction(async (session) => {
+              const [created] = await this.orders.create([values], { session });
+              await this.consumeCoupon(couponId, session);
+              return created;
+            });
+          } else {
+            order = await this.orders.create(values);
+          }
           break;
         } catch (error) {
           if (
@@ -574,7 +592,6 @@ export class OrdersService {
         throw new ConflictException(
           "Não foi possível gerar um código único para o pedido.",
         );
-      if (couponId) await this.consumeCoupon(couponId, order._id);
       await this.customers.findOneAndUpdate(
         { restaurantId: rid, phone: input.phone.trim() },
         {
@@ -600,10 +617,12 @@ export class OrdersService {
       return this.checkoutResponse(order.toObject(), restaurant);
     } catch (error) {
       const mongoError = error as { code?: number; keyPattern?: Record<string, number> };
-      if (mongoError.code === 11000 && retryFilter) {
+      if (retryFilter && (mongoError.code === 11000 || error instanceof CheckoutCouponUnavailableException)) {
         const existing = await this.orders.findOne(retryFilter).lean();
         if (existing) {
           this.assertCheckoutRetry(existing, input, source);
+          const restaurant = await this.restaurants.findById(rid).lean();
+          if (!restaurant) throw new NotFoundException("Estabelecimento não encontrado.");
           return this.checkoutResponse(existing, restaurant);
         }
         if (mongoError.keyPattern?.idempotencyKey === 1)
@@ -613,25 +632,32 @@ export class OrdersService {
     }
   }
 
-  async createTableOrder(restaurantId: string, input: TableOrderInput, actorId: string) {
+  async createTableOrder(restaurantId: string, input: TableOrderInput, actorId?: string, qr?: TableQrCheckout) {
     const rid = this.objectId(restaurantId, "Estabelecimento inválido.");
     const tableId = this.objectId(input.tableId, "Mesa inválida.");
     const tableSessionId = this.objectId(input.tableSessionId, "Comanda inválida.");
-    const actor = this.objectId(actorId, "Responsável inválido.");
+    const actor = actorId ? this.objectId(actorId, "Responsável inválido.") : undefined;
     const waiter = input.waiterId ? this.objectId(input.waiterId, "Garçom inválido.") : actor;
-    const restaurant = await this.restaurants.findById(rid).lean();
+    const restaurantQuery = this.restaurants.findById(rid);
+    if (qr) restaurantQuery.session(qr.session);
+    const restaurant = await restaurantQuery.lean();
     if (!restaurant || restaurant.blocked) throw new NotFoundException("Estabelecimento não encontrado.");
-    const items = await this.priceItemsForRestaurant(rid, input.items);
+    const items = await this.priceItemsForRestaurant(rid, input.items, qr?.session);
     const subtotalCents = items.reduce(
       (sum, item) => sum + item.quantity * (item.unitPriceCents + item.addons.reduce((n, addon) => n + addon.priceCents, 0)),
       0,
     );
+    if (!Number.isSafeInteger(subtotalCents) || subtotalCents < 0)
+      throw new BadRequestException("Não foi possível calcular o total do pedido.");
+    if (qr && qr.confirmedSubtotalCents !== subtotalCents)
+      throw new ConflictException("Os preços mudaram. Atualize o cardápio e confira o carrinho.");
     const productionSectors = [...new Set(items.map((item: any) => item.productionSector).filter((sector: string) => sector === 'KITCHEN' || sector === 'BAR'))] as Array<'KITCHEN' | 'BAR'>;
     const hasProduction = productionSectors.length > 0;
+    const orderStatus = qr?.requiresApproval ? "PENDING_TABLE_APPROVAL" : hasProduction ? "PREPARING" : "READY";
     let order;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        order = await this.orders.create({
+        const values = {
           restaurantId: rid,
           orderNumber: await this.newOrderNumber(),
           publicToken: randomBytes(32).toString("base64url"),
@@ -640,11 +666,12 @@ export class OrdersService {
           fulfillment: "TABLE",
           tableId,
           tableSessionId,
+          ...(qr ? { idempotencyKey: qr.idempotencyKey } : {}),
           waiterId: waiter,
           paymentMethod: "TABLE",
           needsChange: false,
           items,
-          productionStates: productionSectors.map((sector) => ({ sector, status: 'PREPARING' })),
+          productionStates: qr?.requiresApproval ? [] : productionSectors.map((sector) => ({ sector, status: 'PREPARING' })),
           subtotal: subtotalCents / 100,
           subtotalCents,
           deliveryFee: 0,
@@ -659,26 +686,32 @@ export class OrdersService {
           rappidexSyncAttempts: 0,
           rappidexReleaseRequested: false,
           rappidexCancelRequested: false,
-          status: hasProduction ? "PREPARING" : "READY",
-          preparingAt: hasProduction ? new Date() : undefined,
-          readyAt: hasProduction ? undefined : new Date(),
-          statusHistory: [{ status: hasProduction ? "PREPARING" : "READY", changedAt: new Date(), changedBy: actor }],
-        });
+          status: orderStatus,
+          preparingAt: orderStatus === "PREPARING" ? new Date() : undefined,
+          readyAt: orderStatus === "READY" ? new Date() : undefined,
+          statusHistory: [{ status: orderStatus, changedAt: new Date(), ...(actor ? { changedBy: actor } : {}) }],
+        };
+        if (qr) [order] = await this.orders.create([values], { session: qr.session });
+        else order = await this.orders.create(values);
         break;
       } catch (error) {
-        if ((error as any).code !== 11000 || (error as any).keyPattern?.orderNumber !== 1 || attempt === 4) throw error;
+        if (qr || (error as any).code !== 11000 || (error as any).keyPattern?.orderNumber !== 1 || attempt === 4) throw error;
       }
     }
     if (!order) throw new ConflictException("Não foi possível gerar um código único para o pedido.");
-    this.gateway.publishNewOrder(rid.toHexString(), { ...order.toJSON(), restaurantName: restaurant.tradeName || restaurant.name });
+    if (!qr) this.announceTableOrder(rid.toHexString(), restaurant.tradeName || restaurant.name, order.toJSON());
+    return order.toObject();
+  }
+
+  announceTableOrder(restaurantId: string, restaurantName: string, order: Order) {
+    this.gateway.publishNewOrder(restaurantId, { ...order, restaurantName });
     void this.notifications.notifyNewOrder({
-      restaurantId: rid.toHexString(),
-      restaurantName: restaurant.tradeName || restaurant.name,
+      restaurantId,
+      restaurantName,
       orderNumber: order.orderNumber,
       totalCents: order.totalCents,
       fulfillment: order.fulfillment,
     }).catch(() => undefined);
-    return order.toObject();
   }
 
   list(restaurantId: string) {
@@ -972,16 +1005,20 @@ export class OrdersService {
         "O bairro deve ter no máximo 100 caracteres.",
       );
   }
-  private async priceItemsForRestaurant(rid: Types.ObjectId, inputItems: CheckoutItem[]) {
+  private async priceItemsForRestaurant(rid: Types.ObjectId, inputItems: CheckoutItem[], session?: ClientSession) {
     const productIds = inputItems.map(({ productId }) => productId);
     if (!inputItems.length || productIds.some((id) => !Types.ObjectId.isValid(id)))
       throw new BadRequestException("Pedido sem produtos válidos.");
-    const products = await this.products.find({
+    const productQuery = this.products.find({
       _id: { $in: productIds }, restaurantId: rid, available: true, archivedAt: { $exists: false },
-    }).lean();
+    });
+    if (session) productQuery.session(session);
+    const products = await productQuery.lean();
     if (products.length !== new Set(productIds).size) throw new BadRequestException("Um ou mais produtos estão indisponíveis.");
     const categoryIds = [...new Set(products.map((p) => p.categoryId.toString()))].map((id) => new Types.ObjectId(id));
-    const categories = await this.categories.find({ _id: { $in: categoryIds }, restaurantId: rid, archivedAt: { $exists: false }, active: true }).select('_id name productionSector').lean();
+    const categoryQuery = this.categories.find({ _id: { $in: categoryIds }, restaurantId: rid, archivedAt: { $exists: false }, active: true }).select('_id name productionSector');
+    if (session) categoryQuery.session(session);
+    const categories = await categoryQuery.lean();
     if (categories.length !== categoryIds.length)
       throw new BadRequestException("Um produto pertence a uma categoria indisponível.");
     const sectorByCategory = new Map(categories.map((category: any) => [category._id.toString(), category.productionSector ?? 'KITCHEN']));
@@ -1087,10 +1124,10 @@ export class OrdersService {
       (coupon.usageLimit !== undefined &&
         coupon.usageCount >= coupon.usageLimit)
     )
-      throw new BadRequestException("Cupom inválido.");
+      throw new CheckoutCouponUnavailableException("Cupom inválido.");
     return coupon;
   }
-  private async consumeCoupon(id: Types.ObjectId, orderId: Types.ObjectId) {
+  private async consumeCoupon(id: Types.ObjectId, session: ClientSession) {
     const now = new Date();
     const used = await this.coupons.updateOne(
       {
@@ -1103,11 +1140,10 @@ export class OrdersService {
         ],
       },
       { $inc: { usageCount: 1 } },
+      { session },
     );
-    if (used.modifiedCount !== 1) {
-      await this.orders.deleteOne({ _id: orderId });
-      throw new BadRequestException("O cupom não está mais disponível ou atingiu o limite de usos.");
-    }
+    if (used.modifiedCount !== 1)
+      throw markCheckoutPrewriteRejection(new CheckoutCouponUnavailableException("O cupom não está mais disponível ou atingiu o limite de usos."));
   }
 }
 function escapeRegex(value: string) {

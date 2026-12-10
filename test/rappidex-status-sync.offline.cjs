@@ -13,3 +13,54 @@ test('delivery identity and pickup are protected',async()=>{const f=fixture();aw
 test('release response cannot overwrite a newer callback',async()=>{const f=fixture();f.svc.requestDeliveryAction=async()=>{await f.send('COLETADO',10);return {found:true,delivery:{status:'PENDENTE'}}};await f.svc.requestRelease(id);assert.equal(f.order.rappidexStatus,'COLETADO');assert.equal(f.order.status,'OUT_FOR_DELIVERY');});
 test('release response for a free delivery publishes updated status',async()=>{const f=fixture();f.svc.requestDeliveryAction=async()=>({found:true,delivery:{status:'PENDENTE'}});await f.svc.requestRelease(id);assert.equal(f.order.rappidexStatus,'PENDENTE');assert.equal(f.events.at(-1)[2].rappidexStatus,'PENDENTE');});
 test('missing release is not falsely marked successful',async()=>{const f=fixture();f.svc.requestDeliveryAction=async()=>({found:false});await assert.rejects(f.svc.requestRelease(id),/não encontrada/);assert.equal(f.order.rappidexReleaseRequested,true);});
+
+test('a cancelled order reconciles a delivery whose create request is still in flight', async () => {
+  const { order, svc } = fixture({
+    status: 'ACCEPTED', rappidexSyncRequested: true, rappidexSyncStatus: 'PENDING',
+    rappidexDeliveryId: undefined, rappidexStatus: undefined,
+  });
+  svc.restaurants = { findById: () => ({ lean: async () => ({ name: 'Loja de teste' }) }) };
+  const started = Promise.withResolvers();
+  const creation = Promise.withResolvers();
+  let calls = [];
+  svc.request = async path => {
+    calls.push(path);
+    if (path.endsWith('/deliveries')) {
+      started.resolve();
+      return creation.promise;
+    }
+    if (path.endsWith(`/${id}/cancel`)) return { found: false };
+    if (path.endsWith('/late-delivery/cancel')) return { cancelled: true, status: 'CANCELADO' };
+    assert.fail(`Unexpected Rappidex call: ${path}`);
+  };
+  const syncing = svc.syncOrder(id);
+  await started.promise;
+  try {
+    order.status = 'CANCELLED';
+    await assert.rejects(svc.requestCancellation(id), /não foi encontrada/);
+    assert.equal(order.rappidexCancelRequested, true);
+    assert.equal(order.rappidexSyncStatus, 'CANCEL_PENDING');
+  } finally {
+    creation.resolve({ accepted: true, delivery: { id: 'late-delivery', status: 'AGUARDANDO_LIBERACAO' } });
+    await syncing;
+  }
+  assert.equal(order.rappidexDeliveryId, 'late-delivery');
+  assert.equal(order.rappidexSyncStatus, 'CANCELLED');
+  assert.equal(order.rappidexCancelRequested, false);
+  assert.deepEqual(calls.map(path => path.replace('/integrations/menuflow/deliveries', '')),
+    ['', `/${id}/cancel`, '/late-delivery/cancel']);
+});
+
+test('cancel queue can find a delivery by order ID after the create response was lost', async () => {
+  const { order, svc } = fixture({
+    status: 'CANCELLED', rappidexDeliveryId: undefined, rappidexStatus: undefined,
+    rappidexSyncStatus: 'FAILED', rappidexLastAttemptAt: new Date(),
+  });
+  svc.request = async path => {
+    assert.ok(path.endsWith(`/${id}/cancel`));
+    return { cancelled: true, status: 'CANCELADO' };
+  };
+  await svc.requestCancellation(id);
+  assert.equal(order.rappidexSyncStatus, 'CANCELLED');
+  assert.equal(order.rappidexCancelRequested, false);
+});

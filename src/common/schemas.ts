@@ -323,6 +323,7 @@ export class Order {
   @Prop({
     enum: [
       "PENDING",
+      "PENDING_TABLE_APPROVAL",
       "ACCEPTED",
       "PREPARING",
       "READY",
@@ -732,6 +733,7 @@ export class TableSession {
   @Prop({ type: [{ type: Types.ObjectId, ref: "RestaurantTable" }], default: [] }) tableIds!: Types.ObjectId[];
   @Prop({ enum: ["OPEN", "AWAITING_PAYMENT", "CLOSED"], default: "OPEN", index: true }) status!: TableSessionStatus;
   @Prop({ default: true, index: true }) active!: boolean;
+  @Prop({ select: false }) qrOrderVersion?: number;
   @Prop({ type: Types.ObjectId, ref: "User", required: true }) openedBy!: Types.ObjectId;
   @Prop({ type: Types.ObjectId, ref: "User", index: true }) waiterId?: Types.ObjectId;
   @Prop({ trim: true }) customerName?: string;
@@ -784,6 +786,7 @@ export class CashRegisterShift {
   @Prop({ min: 0 }) declaredCashCents?: number;
   @Prop({ min: 0 }) expectedCashCents?: number;
   @Prop({ default: 0 }) differenceCents?: number;
+  @Prop({ default: 0, select: false }) movementVersion!: number;
   @Prop({ trim: true, maxlength: 500 }) note?: string;
 }
 export const CashRegisterShiftSchema = SchemaFactory.createForClass(CashRegisterShift);

@@ -38,22 +38,30 @@ function setup(initialFeeCents = 125) {
   const orders = [];
   const feeSources = [];
   const events = [];
+  const transactionSession = {};
   let feeCents = initialFeeCents;
   let sequence = 0;
 
   const service = new OrdersService(
     {
-      db: { db: { collection: () => ({ findOneAndUpdate: async () => ({ sequence: ++sequence }) }) } },
+      db: {
+        db: { collection: () => ({ findOneAndUpdate: async () => ({ sequence: ++sequence }) }) },
+        transaction: callback => callback(transactionSession),
+      },
       findOne: filter => query(orders.find(order => order.idempotencyKey === filter.idempotencyKey && (
         filter.customerId === null ? order.customerId == null : filter.customerId.$in.includes(order.customerId?.toString())
       ))),
-      create: async values => {
+      create: async (input, options) => {
+        const inTransaction = Array.isArray(input);
+        if (inTransaction) assert.equal(options.session, transactionSession);
+        const values = inTransaction ? input[0] : input;
         if (values.idempotencyKey && orders.some(order => order.idempotencyKey === values.idempotencyKey)) {
           throw Object.assign(new Error('Duplicate confirmation key'), { code: 11000, keyPattern: { idempotencyKey: 1 } });
         }
         const order = { ...values, _id: new Types.ObjectId() };
         orders.push(order);
-        return { ...order, toJSON: () => order, toObject: () => order };
+        const document = { ...order, toJSON: () => order, toObject: () => order };
+        return inTransaction ? [document] : document;
       },
     },
     { find: () => query([product]) },
@@ -64,7 +72,11 @@ function setup(initialFeeCents = 125) {
     { findOne: () => query({ deliveryEnabled: true, pickupEnabled: true, openingHours }) },
     {
       findOne: () => query({ _id: couponId, type: 'PERCENTAGE', value: 10 }),
-      updateOne: async () => { events.push('coupon'); return { modifiedCount: 1 }; },
+      updateOne: async (_filter, _update, options) => {
+        assert.equal(options.session, transactionSession);
+        events.push('coupon');
+        return { modifiedCount: 1 };
+      },
     },
     { exists: async () => true },
     { publishNewOrder: () => { events.push('publish'); } },

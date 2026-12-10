@@ -51,7 +51,7 @@ export class OrdersController {
   @Post()
   @UseGuards(OptionalJwtGuard)
   create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user?: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
-    if (key !== undefined && (!key.trim() || key.length > 128 || /^wa-ai:/i.test(key)))
+    if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|table-qr):/i.test(key)))
       throw new BadRequestException("Chave de confirmação inválida.");
     return this.orders.create(id, body, req.user?.sub, key);
   }

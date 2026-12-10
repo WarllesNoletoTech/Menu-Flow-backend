@@ -1,9 +1,9 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { randomBytes } from 'crypto';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Error as MongooseError, HydratedDocument, Model, Types } from 'mongoose';
 import { Role } from '../common/roles';
-import { Order, RestaurantSettings, RestaurantTable, TableEvent, TableSession, User } from '../common/schemas';
+import { Order, Restaurant, RestaurantSettings, RestaurantTable, TableEvent, TableSession, User } from '../common/schemas';
 import { OrdersService, type CheckoutItem } from '../orders/orders.service';
 import type { TablePermission } from './table-permissions';
 import { PrinterService } from '../printer/printer.service';
@@ -26,6 +26,7 @@ export class TablesService {
     private readonly printer: PrinterService,
     private readonly notifications: NotificationsService,
     private readonly cashRegister: CashRegisterService,
+    @InjectModel(Restaurant.name) private readonly restaurants: Model<Restaurant>,
   ) {}
 
   async context(actor: TableActor) {
@@ -51,6 +52,9 @@ export class TablesService {
       ordersBySession.set(key, list);
     }
     return {
+      restaurantSlug: settings?.tableServiceEnabled && settings.qrOrderingEnabled
+        ? (await this.restaurants.findById(rid).select('slug').lean())?.slug
+        : undefined,
       settings: {
         tableServiceEnabled: settings?.tableServiceEnabled ?? false,
         waiterAppEnabled: settings?.waiterAppEnabled ?? false,
@@ -187,16 +191,117 @@ export class TablesService {
       items,
     }, actor.sub);
     await this.recalculate(session._id);
-    await this.event(actor, session._id, 'ORDER_ADDED', table._id, { orderId: (order as any)._id?.toString(), orderNumber: (order as any).orderNumber, totalCents: (order as any).totalCents });
+    await this.event(actor, session._id, 'ORDER_ADDED', table._id, { orderId: order._id.toString(), orderNumber: order.orderNumber, totalCents: order.totalCents });
+    await this.queueOrderProduction(actor.restaurantId, order);
+    return this.session(actor, session._id.toString());
+  }
+
+  async qrContext(restaurantId: string, token: string) {
+    const rid = this.oid(restaurantId, 'Mesa não encontrada.');
+    const { table, settings } = await this.qrTable(rid, token);
+    const session = await this.sessions.exists({ restaurantId: rid, tableIds: table._id, status: 'OPEN' });
+    return { tableName: table.name, sessionId: session?._id.toString() ?? null, requiresApproval: settings.qrRequireWaiterApproval !== false };
+  }
+
+  async submitQrOrder(restaurantId: string, token: string, key: string | undefined, input: {
+    sessionId: string;
+    items: CheckoutItem[];
+    confirmedSubtotalCents: number;
+  }) {
+    const rid = this.oid(restaurantId, 'Mesa não encontrada.');
+    const sessionId = this.oid(input.sessionId, 'Comanda não encontrada.');
+    if (!key || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(key))
+      throw new BadRequestException('Chave de confirmação inválida.');
+    if (input.items.reduce((quantity, item) => quantity + item.quantity, 0) > 100 ||
+        input.items.some(item => (item.addons?.length ?? 0) > 50))
+      throw new BadRequestException('O pedido ultrapassa o limite de itens ou adicionais.');
+
+    const result = await this.sessions.db.transaction(async (mongoSession) => {
+      const { table, settings, restaurant } = await this.qrTable(rid, token, mongoSession);
+      const idempotencyKey = `table-qr:${table._id}:${sessionId}:${key.toLowerCase()}`;
+      const existing = await this.orders.findOne({ restaurantId: rid, tableSessionId: sessionId, idempotencyKey })
+        .session(mongoSession).select('orderNumber status').lean();
+      if (existing) return { order: existing };
+
+      const tableSession = await this.lockQrSession(rid, sessionId, mongoSession, table._id);
+      const order = await this.ordersService.createTableOrder(restaurantId, {
+        tableId: table._id.toString(),
+        tableSessionId: sessionId.toString(),
+        waiterId: tableSession.waiterId?.toString(),
+        tableName: table.name,
+        items: input.items,
+      }, undefined, {
+        session: mongoSession,
+        idempotencyKey,
+        requiresApproval: settings.qrRequireWaiterApproval !== false,
+        confirmedSubtotalCents: input.confirmedSubtotalCents,
+      });
+      return { order, created: order, restaurant };
+    });
+    if (result.created && result.created.status !== 'PENDING_TABLE_APPROVAL') {
+      this.ordersService.announceTableOrder(restaurantId, result.restaurant.tradeName || result.restaurant.name, result.created);
+      await this.queueOrderProduction(restaurantId, result.created);
+    }
+    return { orderNumber: result.order.orderNumber, status: result.order.status };
+  }
+
+  async approveQrOrder(actor: TableActor, sessionId: string, orderId: string) {
+    await this.assertPermission(actor, 'TABLES_ORDER');
+    const rid = this.rid(actor);
+    const actorId = this.oid(actor.sub, 'Responsável inválido.');
+    const approved = await this.sessions.db.transaction(async (mongoSession) => {
+      const session = await this.lockQrSession(rid, this.oid(sessionId, 'Comanda não encontrada.'), mongoSession);
+      const order = await this.orders.findOne({
+        _id: this.oid(orderId, 'Pedido não encontrado.'), restaurantId: rid,
+        tableSessionId: session._id, fulfillment: 'TABLE', status: 'PENDING_TABLE_APPROVAL',
+      }).session(mongoSession);
+      if (!order) throw new ConflictException('Este pedido já foi analisado ou não pertence a esta comanda.');
+      const now = new Date();
+      order.productionStates = this.productionStatesFromItems(order.items);
+      order.status = order.productionStates.length ? 'PREPARING' : 'READY';
+      order.waiterId = session.waiterId ?? (actor.role === Role.EMPLOYEE ? actorId : undefined);
+      order.acceptedAt = now;
+      order.acceptedBy = actorId;
+      if (order.status === 'PREPARING') order.preparingAt = now;
+      else order.readyAt = now;
+      order.statusHistory.push({ status: order.status, changedAt: now, changedBy: actorId });
+      await order.save({ session: mongoSession });
+      await this.event(actor, session._id, 'QR_ORDER_APPROVED', order.tableId, { orderNumber: order.orderNumber }, mongoSession);
+      return order.toObject();
+    });
+    await this.queueOrderProduction(actor.restaurantId, approved);
+    return this.session(actor, sessionId);
+  }
+
+  private async qrTable(rid: Types.ObjectId, token: string, mongoSession?: ClientSession) {
+    if (!/^[A-Za-z0-9_-]{24}$/.test(token)) throw new NotFoundException('Mesa não encontrada.');
+    const table = await this.tables.findOne({ restaurantId: rid, qrToken: token, active: true }).session(mongoSession ?? null).select('name').lean();
+    if (!table) throw new NotFoundException('Mesa não encontrada.');
+    const restaurant = await this.restaurants.findOne({ _id: rid, blocked: { $ne: true } }).session(mongoSession ?? null).select('name tradeName').lean();
+    const settings = await this.settings.findOne({ restaurantId: rid, tableServiceEnabled: true, qrOrderingEnabled: true }).session(mongoSession ?? null).select('qrRequireWaiterApproval').lean();
+    if (!restaurant || !settings) throw new NotFoundException('Pedidos por QR indisponíveis para esta mesa.');
+    return { table, settings, restaurant };
+  }
+
+  private async lockQrSession(rid: Types.ObjectId, sessionId: Types.ObjectId, mongoSession: ClientSession, tableId?: Types.ObjectId) {
+    const session = await this.sessions.findOneAndUpdate(
+      { _id: sessionId, restaurantId: rid, status: 'OPEN', ...(tableId ? { tableIds: tableId } : {}) },
+      { $inc: { qrOrderVersion: 1 } },
+      { session: mongoSession, new: true },
+    );
+    if (!session) throw new ConflictException('A comanda mudou ou deixou de aceitar pedidos. Atualize a página ou chame o garçom.');
+    return session;
+  }
+
+  private async queueOrderProduction(restaurantId: string, order: { _id: Types.ObjectId; orderNumber?: string }) {
     try {
-      const printResult = await this.printer.queueProductionOrder(actor.restaurantId, (order as any)._id.toString(), true);
+      const printResult = await this.printer.queueProductionOrder(restaurantId, order._id.toString(), true);
       if (!(printResult as any)?.queued && (printResult as any)?.reason && (printResult as any)?.reason !== 'NO_PRINTABLE_ITEMS') {
-        this.logger.warn(`Pedido ${(order as any).orderNumber || (order as any)._id} sem impressão automática: ${(printResult as any).reason}`);
+        this.logger.warn(`Pedido ${order.orderNumber || order._id} sem impressão automática: ${(printResult as any).reason}`);
       }
     } catch (error) {
-      this.logger.error(`Falha ao enfileirar impressão automática do pedido ${(order as any).orderNumber || (order as any)._id}`, error instanceof Error ? error.stack : String(error));
+      this.logger.error(`Falha ao enfileirar impressão automática do pedido ${order.orderNumber || order._id}`, error instanceof Error ? error.stack : String(error));
     }
-    return this.session(actor, session._id.toString());
   }
 
   async markOrderReady(actor: TableActor, sessionId: string, orderId: string, sector?: 'KITCHEN' | 'BAR') {
@@ -273,12 +378,21 @@ export class TablesService {
     const session = await this.activeSession(rid, sessionId);
     if (session.status === 'AWAITING_PAYMENT') return this.session(actor, sessionId);
     await this.recalculate(session._id);
-    const billableOrders = await this.orders.countDocuments({ restaurantId: rid, tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED'] } });
-    const fresh = await this.sessions.findById(session._id);
+    const fresh = await this.sessions.findById(session._id).select('+qrOrderVersion');
     if (!fresh) throw new NotFoundException('Comanda não encontrada.');
-    if (billableOrders === 0 || fresh.subtotalCents <= 0) throw new ConflictException('Adicione pelo menos um pedido à mesa antes de solicitar a conta.');
+    if (fresh.status === 'AWAITING_PAYMENT') return this.session(actor, sessionId);
+    if (await this.orders.exists({ restaurantId: rid, tableSessionId: session._id, status: 'PENDING_TABLE_APPROVAL' }))
+      throw new ConflictException('Aprove ou cancele os pedidos por QR antes de solicitar a conta.');
+    if (fresh.subtotalCents <= 0) throw new ConflictException('Adicione pelo menos um pedido à mesa antes de solicitar a conta.');
+    fresh.$where = { status: 'OPEN', qrOrderVersion: fresh.qrOrderVersion ?? { $exists: false } };
     fresh.status = 'AWAITING_PAYMENT';
-    await fresh.save();
+    try {
+      await fresh.save();
+    } catch (error) {
+      if (error instanceof MongooseError.DocumentNotFoundError)
+        throw new ConflictException('A comanda foi atualizada. Confira os pedidos e solicite a conta novamente.');
+      throw error;
+    }
     const updatedSession = fresh;
     await this.event(actor, updatedSession._id, 'BILL_REQUESTED', updatedSession.primaryTableId, { totalCents: updatedSession.totalCents, balanceCents: updatedSession.balanceCents });
     const primaryTable = await this.tables.findById(updatedSession.primaryTableId).select('name').lean();
@@ -297,24 +411,34 @@ export class TablesService {
 
   async addPayment(actor: TableActor, sessionId: string, input: { amountCents: number; method: string; note?: string }) {
     await this.assertPermission(actor, 'TABLES_PAYMENT');
-    const session = await this.activeSession(this.rid(actor), sessionId);
-    if (session.status !== 'AWAITING_PAYMENT') throw new ConflictException('Solicite a conta antes de registrar pagamentos.');
-    await this.recalculate(session._id);
-    const fresh = await this.sessions.findById(session._id);
-    if (!fresh) throw new NotFoundException('Comanda não encontrada.');
-    await this.cashRegister.assertOpen(actor);
-    const receivedCents = input.amountCents;
-    const isCash = input.method === 'CASH';
-    if (!isCash && receivedCents > fresh.balanceCents) throw new BadRequestException('O pagamento não pode ser maior que o saldo pendente.');
-    const appliedCents = Math.min(receivedCents, fresh.balanceCents);
-    const changeCents = isCash ? Math.max(0, receivedCents - fresh.balanceCents) : 0;
+    await this.sessions.db.transaction(async (mongoSession) => {
+      const fresh = await this.activeSession(this.rid(actor), sessionId, mongoSession);
+      if (fresh.status !== 'AWAITING_PAYMENT') throw new ConflictException('Solicite a conta antes de registrar pagamentos.');
+      await this.calculateTotals(fresh, mongoSession);
+      if (!fresh.balanceCents) throw new BadRequestException('A comanda não tem saldo pendente.');
+      if (input.method !== 'CASH' && input.amountCents > fresh.balanceCents) throw new BadRequestException('O pagamento não pode ser maior que o saldo pendente.');
+      await this.savePayment(actor, fresh, input, mongoSession);
+    });
+    return this.session(actor, sessionId);
+  }
+
+  private async savePayment(
+    actor: TableActor,
+    fresh: HydratedDocument<TableSession>,
+    input: { amountCents: number; method: string; note?: string },
+    mongoSession: ClientSession,
+    quickClose = false,
+  ) {
+    const receivedCents = input.method === 'CASH' ? input.amountCents : undefined;
+    const appliedCents = Math.min(input.amountCents, fresh.balanceCents);
+    const changeCents = Math.max(0, (receivedCents ?? 0) - fresh.balanceCents);
     const paymentNote = [
       input.note?.trim(),
-      changeCents > 0 ? `Recebido ${this.money(receivedCents)} · Troco ${this.money(changeCents)}` : undefined,
+      changeCents > 0 ? `Recebido ${this.money(receivedCents!)} · Troco ${this.money(changeCents)}` : undefined,
     ].filter(Boolean).join(' · ') || undefined;
     fresh.payments = [...(fresh.payments ?? []), {
       amountCents: appliedCents,
-      receivedCents: isCash ? receivedCents : undefined,
+      receivedCents,
       changeCents: changeCents || undefined,
       method: input.method,
       recordedBy: this.oid(actor.sub, 'Responsável inválido.'),
@@ -323,54 +447,38 @@ export class TablesService {
     }];
     fresh.paidCents = fresh.payments.reduce((sum, payment) => sum + Number(payment.amountCents || 0), 0);
     fresh.balanceCents = Math.max(0, fresh.totalCents - fresh.paidCents);
-    await fresh.save();
+    await fresh.save({ session: mongoSession });
     await this.cashRegister.recordSale(actor, {
       amountCents: appliedCents,
       method: input.method,
       sourceId: fresh._id.toString(),
       sourceKey: `TABLE_PAYMENT:${fresh._id.toString()}:${fresh.payments.length}`,
-      note: `Comanda ${fresh._id.toString().slice(-6).toUpperCase()}${paymentNote ? ` · ${paymentNote}` : ''}`,
-    });
-    await this.event(actor, fresh._id, 'PAYMENT_ADDED', fresh.primaryTableId, { amountCents: appliedCents, receivedCents: isCash ? receivedCents : undefined, changeCents, method: input.method, balanceCents: fresh.balanceCents });
-    return this.session(actor, sessionId);
+      note: `${quickClose ? 'Fechamento rápido · ' : ''}Comanda ${fresh._id.toString().slice(-6).toUpperCase()}${paymentNote ? ` · ${paymentNote}` : ''}`,
+    }, mongoSession);
+    await this.event(actor, fresh._id, 'PAYMENT_ADDED', fresh.primaryTableId, {
+      amountCents: appliedCents, receivedCents, changeCents, method: input.method, balanceCents: fresh.balanceCents,
+      ...(quickClose ? { quickClose: true } : {}),
+    }, mongoSession);
   }
 
   async settleAndClose(actor: TableActor, sessionId: string, input: { method: string; receivedCents?: number }) {
     await this.assertPermission(actor, 'TABLES_PAYMENT');
     await this.assertPermission(actor, 'TABLES_CLOSE');
     const rid = this.rid(actor);
-    const session = await this.activeSession(rid, sessionId);
-    if (session.status !== 'AWAITING_PAYMENT') throw new ConflictException('Solicite a conta antes de fechar a mesa.');
-    await this.recalculate(session._id);
-    const fresh = await this.sessions.findById(session._id);
-    if (!fresh) throw new NotFoundException('Comanda não encontrada.');
-    const activeOrders = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: { $in: ['PENDING', 'ACCEPTED', 'PREPARING', 'READY'] } }).select('orderNumber status').lean();
-    if (activeOrders.length) throw new ConflictException('Ainda existem pedidos em preparo ou aguardando entrega. Entregue os pedidos antes de fechar a mesa.');
-
-    if (fresh.balanceCents > 0) {
-      await this.cashRegister.assertOpen(actor);
-      const amountCents = fresh.balanceCents;
-      if (input.method === 'CASH' && input.receivedCents != null && input.receivedCents < fresh.balanceCents) throw new BadRequestException('O valor recebido em dinheiro é menor que o saldo da conta.');
-      const changeCents = input.method === 'CASH' && input.receivedCents ? Math.max(0, input.receivedCents - fresh.balanceCents) : 0;
-      fresh.payments = [...(fresh.payments ?? []), {
-        amountCents,
-        method: input.method,
-        recordedBy: this.oid(actor.sub, 'Responsável inválido.'),
-        recordedAt: new Date(),
-        note: changeCents > 0 ? `Recebido ${this.money(input.receivedCents!)} · Troco ${this.money(changeCents)}` : undefined,
-      }];
-      fresh.paidCents = fresh.payments.reduce((sum, payment) => sum + Number(payment.amountCents || 0), 0);
-      fresh.balanceCents = 0;
-      await fresh.save();
-      await this.cashRegister.recordSale(actor, {
-        amountCents,
-        method: input.method,
-        sourceId: fresh._id.toString(),
-        sourceKey: `TABLE_PAYMENT:${fresh._id.toString()}:${fresh.payments.length}`,
-        note: `Fechamento rápido · Comanda ${fresh._id.toString().slice(-6).toUpperCase()}`,
-      });
-      await this.event(actor, fresh._id, 'PAYMENT_ADDED', fresh.primaryTableId, { amountCents, method: input.method, balanceCents: 0, quickClose: true });
-    }
+    const fresh = await this.sessions.db.transaction(async (mongoSession) => {
+      const fresh = await this.activeSession(rid, sessionId, mongoSession);
+      if (fresh.status !== 'AWAITING_PAYMENT') throw new ConflictException('Solicite a conta antes de fechar a mesa.');
+      const activeOrder = await this.orders.exists({ restaurantId: rid, tableSessionId: fresh._id, status: { $in: ['PENDING', 'PENDING_TABLE_APPROVAL', 'ACCEPTED', 'PREPARING', 'READY'] } }).session(mongoSession);
+      if (activeOrder) throw new ConflictException('Ainda existem pedidos em preparo ou aguardando entrega. Entregue os pedidos antes de fechar a mesa.');
+      await this.calculateTotals(fresh, mongoSession);
+      if (fresh.balanceCents > 0) {
+        const amountCents = input.method === 'CASH' ? input.receivedCents ?? fresh.balanceCents : fresh.balanceCents;
+        if (amountCents < fresh.balanceCents) throw new BadRequestException('O valor recebido em dinheiro é menor que o saldo da conta.');
+        await this.savePayment(actor, fresh, { amountCents, method: input.method }, mongoSession, true);
+      }
+      return fresh;
+    });
+    fresh.$session(null);
 
     const delivered = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: 'DELIVERED_TO_TABLE' }).select('_id').lean();
     for (const order of delivered) await this.ordersService.updateStatus(actor.restaurantId, order._id.toString(), 'COMPLETED', actor.sub);
@@ -501,7 +609,7 @@ export class TablesService {
     const fresh = await this.sessions.findById(session._id);
     if (!fresh) throw new NotFoundException('Comanda não encontrada.');
     if (fresh.balanceCents !== 0) throw new ConflictException('Ainda existe saldo pendente nesta mesa.');
-    const activeOrders = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: { $in: ['PENDING', 'ACCEPTED', 'PREPARING', 'READY'] } }).select('orderNumber status').lean();
+    const activeOrders = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: { $in: ['PENDING', 'PENDING_TABLE_APPROVAL', 'ACCEPTED', 'PREPARING', 'READY'] } }).select('orderNumber status').lean();
     if (activeOrders.length) throw new ConflictException('Existem pedidos que ainda não foram entregues na mesa.');
     const delivered = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: 'DELIVERED_TO_TABLE' }).select('_id').lean();
     for (const order of delivered) await this.ordersService.updateStatus(actor.restaurantId, order._id.toString(), 'COMPLETED', actor.sub);
@@ -516,9 +624,25 @@ export class TablesService {
   }
 
   private async recalculate(sessionId: Types.ObjectId) {
-    const session = await this.sessions.findById(sessionId);
-    if (!session) throw new NotFoundException('Comanda não encontrada.');
-    const orders = await this.orders.find({ tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED'] } }).select('totalCents').lean();
+    for (;;) {
+      const session = await this.sessions.findById(sessionId).select('+qrOrderVersion');
+      if (!session) throw new NotFoundException('Comanda não encontrada.');
+      await this.calculateTotals(session);
+      // A concurrent payment changes the array before a stale recalculation can overwrite its balance.
+      session.$where = {
+        [`payments.${session.payments?.length ?? 0}`]: { $exists: false },
+        qrOrderVersion: session.qrOrderVersion ?? { $exists: false },
+      };
+      try {
+        return await session.save();
+      } catch (error) {
+        if (!(error instanceof MongooseError.DocumentNotFoundError)) throw error;
+      }
+    }
+  }
+
+  private async calculateTotals(session: HydratedDocument<TableSession>, mongoSession?: ClientSession) {
+    const orders = await this.orders.find({ tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED', 'PENDING_TABLE_APPROVAL'] } }).session(mongoSession ?? null).select('totalCents').lean();
     const subtotalCents = orders.reduce((sum, order) => sum + Number(order.totalCents || 0), 0);
     const serviceFeeCents = Math.round(subtotalCents * (session.serviceFeePercent || 0) / 100);
     const beforeDiscount = subtotalCents + serviceFeeCents;
@@ -531,12 +655,10 @@ export class TablesService {
     session.totalCents = totalCents;
     session.paidCents = paidCents;
     session.balanceCents = Math.max(0, totalCents - paidCents);
-    await session.save();
-    return session;
   }
 
-  private async activeSession(rid: Types.ObjectId, sessionId: string) {
-    const session = await this.sessions.findOne({ _id: this.oid(sessionId, 'Comanda não encontrada.'), restaurantId: rid, status: { $ne: 'CLOSED' } });
+  private async activeSession(rid: Types.ObjectId, sessionId: string, mongoSession?: ClientSession) {
+    const session = await this.sessions.findOne({ _id: this.oid(sessionId, 'Comanda não encontrada.'), restaurantId: rid, status: { $ne: 'CLOSED' } }).session(mongoSession ?? null);
     if (!session) throw new NotFoundException('Comanda aberta não encontrada.');
     return session;
   }
@@ -580,8 +702,9 @@ export class TablesService {
     return `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`;
   }
 
-  private event(actor: TableActor, sessionId: Types.ObjectId, action: string, tableId?: Types.ObjectId, metadata: Record<string, unknown> = {}) {
-    return this.tableEvents.create({ restaurantId: this.rid(actor), tableSessionId: sessionId, tableId, actorId: this.oid(actor.sub, 'Responsável inválido.'), action, metadata });
+  private event(actor: TableActor, sessionId: Types.ObjectId, action: string, tableId?: Types.ObjectId, metadata: Record<string, unknown> = {}, mongoSession?: ClientSession) {
+    const event = { restaurantId: this.rid(actor), tableSessionId: sessionId, tableId, actorId: this.oid(actor.sub, 'Responsável inválido.'), action, metadata };
+    return mongoSession ? this.tableEvents.create([event], { session: mongoSession }) : this.tableEvents.create(event);
   }
 
   private rid(actor: TableActor) {

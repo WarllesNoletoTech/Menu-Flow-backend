@@ -45,6 +45,9 @@ import { renderBillingInvoicePdf, renderBillingReportPdf, renderMerchantSalesRep
 import { zonedDateRange } from "../common/date-range";
 import { effectiveRevenuePlan } from "./billing-plan-selection";
 
+const cents = (modern: number | undefined, legacy: number | undefined) =>
+  modern ?? Math.round((legacy ?? 0) * 100);
+
 export function sumOrderServiceFees(
   orders: Array<{ customerServiceFeeCents?: number }>,
 ) {
@@ -809,7 +812,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           status: "COMPLETED",
           completedAt: { $gte: lower, $lte: end },
         })
-        .select("subtotalCents discountCents")
+        .select("subtotal subtotalCents discount discountCents")
         .lean(),
       this.tableSessions
         .find({
@@ -822,7 +825,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     ]);
     const orderRevenueCents = orders.reduce(
       (sum, order) =>
-        sum + Math.max(0, Number(order.subtotalCents ?? 0) - Number(order.discountCents ?? 0)),
+        sum + Math.max(0, cents(order.subtotalCents, order.subtotal) - cents(order.discountCents, order.discount)),
       0,
     );
     const tableRevenueCents = sessions.reduce(
@@ -1263,7 +1266,6 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     const hourlyMap = new Map<number, { hour: number; orders: number; salesCents: number }>();
     const waiterMap = new Map<string, { waiterId: string; waiterName: string; tables: number; orders: number; subtotalCents: number; serviceFeeCents: number; discountCents: number; salesCents: number }>();
 
-    const cents = (modern: number | undefined, legacy: number | undefined) => modern ?? Math.round((legacy ?? 0) * 100);
     const dateFormatter = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" });
     const hourFormatter = new Intl.DateTimeFormat("pt-BR", { timeZone: timezone, hour: "2-digit", hourCycle: "h23" });
     const dayKey = (value: Date | string) => {

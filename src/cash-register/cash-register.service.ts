@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, HydratedDocument, Model, Types } from 'mongoose';
 import { Role } from '../common/roles';
 import { CashMovement, CashRegisterShift, Restaurant, User } from '../common/schemas';
 import { PrinterService } from '../printer/printer.service';
@@ -49,47 +49,52 @@ export class CashRegisterService {
     if (input.openingAmountCents < 0) throw new BadRequestException('O valor inicial do caixa não pode ser negativo.');
     if (await this.shifts.exists({ restaurantId: rid, status: 'OPEN' })) throw new ConflictException('Já existe um caixa aberto neste estabelecimento.');
 
-    let shift: any;
+    let shiftId: Types.ObjectId;
+    let openingMovementId: Types.ObjectId;
     try {
-      shift = await this.shifts.create({
-        restaurantId: rid,
-        status: 'OPEN',
-        openedBy: this.uid(actor),
-        openingAmountCents: input.openingAmountCents,
-        openedAt: new Date(),
-        note: input.note?.trim() || undefined,
-      });
+      ({ shiftId, openingMovementId } = await this.shifts.db.transaction(async (session) => {
+        const [shift] = await this.shifts.create([{
+          restaurantId: rid,
+          status: 'OPEN',
+          openedBy: this.uid(actor),
+          openingAmountCents: input.openingAmountCents,
+          openedAt: new Date(),
+          note: input.note?.trim() || undefined,
+        }], { session });
+        const [openingMovement] = await this.movements.create([{
+          restaurantId: rid,
+          shiftId: shift._id,
+          type: 'OPENING',
+          amountCents: input.openingAmountCents,
+          method: 'CASH',
+          recordedBy: this.uid(actor),
+          recordedAt: new Date(),
+          note: input.note?.trim() || 'Abertura do caixa',
+          sourceType: 'CASH_OPEN',
+          sourceId: shift._id.toString(),
+          sourceKey: `CASH_OPEN:${shift._id}`,
+        }], { session });
+        return { shiftId: shift._id, openingMovementId: openingMovement._id };
+      }));
     } catch (error) {
       if ((error as { code?: number }).code === 11000) throw new ConflictException('Já existe um caixa aberto neste estabelecimento.');
       throw error;
     }
 
-    const openingMovement = await this.movements.create({
-      restaurantId: rid,
-      shiftId: shift._id,
-      type: 'OPENING',
-      amountCents: input.openingAmountCents,
-      method: 'CASH',
-      recordedBy: this.uid(actor),
-      recordedAt: new Date(),
-      note: input.note?.trim() || 'Abertura do caixa',
-      sourceType: 'CASH_OPEN',
-      sourceId: shift._id.toString(),
-      sourceKey: `CASH_OPEN:${shift._id.toString()}`,
-    });
-
-    await this.autoPrintCash(actor, 'OPEN', openingMovement._id.toString());
-    const populated = await this.shifts.findById(shift._id).populate('openedBy', 'name').lean();
+    await this.autoPrintCash(actor, 'OPEN', openingMovementId.toString());
+    const populated = await this.shifts.findById(shiftId).populate('openedBy', 'name').lean();
     return this.contextForShift(rid, populated as any);
   }
 
   async supply(actor: CashActor, input: { amountCents: number; note?: string }) {
     await this.assertAccess(actor);
     if (input.amountCents <= 0) throw new BadRequestException('Informe um valor de suprimento maior que zero.');
-    const shift = await this.openShift(actor);
-    const movement = await this.movements.create({
-      restaurantId: this.rid(actor), shiftId: shift._id, type: 'SUPPLY', amountCents: input.amountCents, method: 'CASH',
-      recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Suprimento de caixa', sourceType: 'MANUAL_SUPPLY',
+    const { shift, movement } = await this.withOpenShift(actor, async (shift, session) => {
+      const [movement] = await this.movements.create([{
+        restaurantId: this.rid(actor), shiftId: shift._id, type: 'SUPPLY', amountCents: input.amountCents, method: 'CASH',
+        recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Suprimento de caixa', sourceType: 'MANUAL_SUPPLY',
+      }], { session });
+      return { shift, movement };
     });
     await this.autoPrintCash(actor, 'SUPPLY', movement._id.toString());
     return this.contextForShift(this.rid(actor), shift as any);
@@ -98,12 +103,14 @@ export class CashRegisterService {
   async withdrawal(actor: CashActor, input: { amountCents: number; note?: string }) {
     await this.assertAccess(actor);
     if (input.amountCents <= 0) throw new BadRequestException('Informe um valor de sangria maior que zero.');
-    const shift = await this.openShift(actor);
-    const summary = await this.summaryForShift(shift._id);
-    if (input.amountCents > summary.expectedCashCents) throw new BadRequestException('A sangria não pode ser maior que o dinheiro esperado no caixa.');
-    const movement = await this.movements.create({
-      restaurantId: this.rid(actor), shiftId: shift._id, type: 'WITHDRAWAL', amountCents: input.amountCents, method: 'CASH',
-      recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Sangria de caixa', sourceType: 'MANUAL_WITHDRAWAL',
+    const { shift, movement } = await this.withOpenShift(actor, async (shift, session) => {
+      const summary = await this.summaryForShift(shift._id, session);
+      if (input.amountCents > summary.expectedCashCents) throw new BadRequestException('A sangria não pode ser maior que o dinheiro esperado no caixa.');
+      const [movement] = await this.movements.create([{
+        restaurantId: this.rid(actor), shiftId: shift._id, type: 'WITHDRAWAL', amountCents: input.amountCents, method: 'CASH',
+        recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || 'Sangria de caixa', sourceType: 'MANUAL_WITHDRAWAL',
+      }], { session });
+      return { shift, movement };
     });
     await this.autoPrintCash(actor, 'WITHDRAWAL', movement._id.toString());
     return this.contextForShift(this.rid(actor), shift as any);
@@ -112,47 +119,37 @@ export class CashRegisterService {
   async close(actor: CashActor, input: { declaredCashCents?: number; note?: string }) {
     await this.assertAccess(actor);
     const rid = this.rid(actor);
-    const shift = await this.openShift(actor);
-    const summary = await this.summaryForShift(shift._id);
-    const declared = input.declaredCashCents == null ? summary.expectedCashCents : input.declaredCashCents;
-    if (declared < 0) throw new BadRequestException('O valor conferido não pode ser negativo.');
-    const difference = declared - summary.expectedCashCents;
-
-    const closed = await this.shifts.findOneAndUpdate(
-      { _id: shift._id, restaurantId: rid, status: 'OPEN' },
-      { $set: { status: 'CLOSED', closedAt: new Date(), closedBy: this.uid(actor), declaredCashCents: declared, expectedCashCents: summary.expectedCashCents, differenceCents: difference, note: input.note?.trim() || shift.note } },
-      { new: true, runValidators: true },
-    ).populate('openedBy', 'name').populate('closedBy', 'name').lean();
-    if (!closed) throw new ConflictException('Este caixa já foi fechado.');
-
-    const movements = await this.movements.find({ shiftId: shift._id }).populate('recordedBy', 'name').sort({ recordedAt: -1 }).lean();
+    const { shiftId, summary } = await this.withOpenShift(actor, async (shift, session) => {
+      const summary = await this.summaryForShift(shift._id, session);
+      const declared = input.declaredCashCents ?? summary.expectedCashCents;
+      if (declared < 0) throw new BadRequestException('O valor conferido não pode ser negativo.');
+      const difference = declared - summary.expectedCashCents;
+      await this.shifts.updateOne(
+        { _id: shift._id, restaurantId: rid, status: 'OPEN' },
+        { $set: { status: 'CLOSED', closedAt: new Date(), closedBy: this.uid(actor), declaredCashCents: declared, expectedCashCents: summary.expectedCashCents, differenceCents: difference, note: input.note?.trim() || shift.note } },
+        { runValidators: true, session },
+      );
+      return { shiftId: shift._id, summary: { ...summary, declaredCashCents: declared, differenceCents: difference } };
+    });
+    const [closed, movements] = await Promise.all([
+      this.shifts.findById(shiftId).populate('openedBy', 'name').populate('closedBy', 'name').lean(),
+      this.movements.find({ shiftId }).populate('recordedBy', 'name').sort({ recordedAt: -1 }).lean(),
+    ]);
     await this.autoPrintCash(actor, 'CLOSE');
-    return { shift: closed, summary: { ...summary, declaredCashCents: declared, differenceCents: difference }, movements };
+    return { shift: closed, summary, movements };
   }
 
-  async assertOpen(actor: CashActor) {
-    await this.assertAccess(actor);
-    return this.openShift(actor);
-  }
-
-  async recordSale(actor: CashActor, input: { amountCents: number; method: string; sourceId?: string; sourceKey: string; note?: string }) {
+  async recordSale(actor: CashActor, input: { amountCents: number; method: string; sourceId?: string; sourceKey: string; note?: string }, session: ClientSession) {
     await this.assertAccess(actor);
     const method = input.method as PaymentMethod;
     if (!['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD'].includes(method)) throw new BadRequestException('Forma de pagamento inválida para o caixa.');
     if (input.amountCents <= 0) return;
-    const shift = await this.openShift(actor);
-    const existing = await this.movements.findOne({ sourceKey: input.sourceKey }).lean();
-    if (existing) return existing;
-    try {
-      return await this.movements.create({
-        restaurantId: this.rid(actor), shiftId: shift._id, type: 'SALE', amountCents: input.amountCents, method,
-        recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || undefined,
-        sourceType: 'TABLE_PAYMENT', sourceId: input.sourceId, sourceKey: input.sourceKey,
-      });
-    } catch (error) {
-      if ((error as { code?: number }).code === 11000) return this.movements.findOne({ sourceKey: input.sourceKey }).lean();
-      throw error;
-    }
+    const shift = await this.lockOpenShift(actor, session);
+    await this.movements.create([{
+      restaurantId: this.rid(actor), shiftId: shift._id, type: 'SALE', amountCents: input.amountCents, method,
+      recordedBy: this.uid(actor), recordedAt: new Date(), note: input.note?.trim() || undefined,
+      sourceType: 'TABLE_PAYMENT', sourceId: input.sourceId, sourceKey: input.sourceKey,
+    }], { session });
   }
 
   async printCurrent(actor: CashActor) {
@@ -204,8 +201,8 @@ export class CashRegisterService {
     return { shift, summary };
   }
 
-  private async summaryForShift(shiftId: Types.ObjectId) {
-    const rows = await this.movements.find({ shiftId }).select('type amountCents method').lean();
+  private async summaryForShift(shiftId: Types.ObjectId, session?: ClientSession) {
+    const rows = await this.movements.find({ shiftId }).session(session ?? null).select('type amountCents method').lean();
     const summary = this.emptySummary();
     for (const row of rows) {
       const amount = Number(row.amountCents || 0);
@@ -228,8 +225,25 @@ export class CashRegisterService {
     return { openingAmountCents: 0, supplyCents: 0, withdrawalCents: 0, salesCents: 0, cashSalesCents: 0, pixSalesCents: 0, creditSalesCents: 0, debitSalesCents: 0, expectedCashCents: 0 };
   }
 
-  private async openShift(actor: CashActor) {
-    const shift = await this.shifts.findOne({ restaurantId: this.rid(actor), status: 'OPEN' });
+  private async withOpenShift<T>(
+    actor: CashActor,
+    operation: (shift: HydratedDocument<CashRegisterShift>, session: ClientSession) => Promise<T>,
+  ) {
+    const shift = await this.shifts.exists({ restaurantId: this.rid(actor), status: 'OPEN' });
+    if (!shift) throw new ConflictException('Abra o caixa antes de registrar pagamentos ou operações.');
+    return this.shifts.db.transaction(async (session) => {
+      const locked = await this.lockOpenShift(actor, session, shift._id);
+      return operation(locked, session);
+    });
+  }
+
+  private async lockOpenShift(actor: CashActor, session: ClientSession, shiftId?: Types.ObjectId) {
+    // Every movement writes to the shift so concurrent transactions retry against the latest ledger.
+    const shift = await this.shifts.findOneAndUpdate(
+      { restaurantId: this.rid(actor), status: 'OPEN', ...(shiftId ? { _id: shiftId } : {}) },
+      { $inc: { movementVersion: 1 } },
+      { new: true, session },
+    );
     if (!shift) throw new ConflictException('Abra o caixa antes de registrar pagamentos ou operações.');
     return shift;
   }

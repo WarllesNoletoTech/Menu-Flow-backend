@@ -126,6 +126,7 @@ export class PrinterService {
     if (!setting?.printerEnabled) return { queued: false, reason: 'PRINTER_DISABLED' };
     const order = await this.orders.findOne({ _id: this.oid(orderId, 'Pedido não encontrado.'), restaurantId: rid, fulfillment: 'TABLE' }).lean();
     if (!order) throw new NotFoundException('Pedido de mesa não encontrado.');
+    if (order.status === 'PENDING_TABLE_APPROVAL') return { queued: false, reason: 'WAITING_TABLE_APPROVAL' };
     const items = (order.items || []).filter((item: any) => (item.productionSector ?? 'KITCHEN') === sector);
     if (!items.length) return { queued: false, reason: 'NO_PRINTABLE_ITEMS' };
     const content = await this.productionContent(rid, order, sector, items, setting.printerPaperWidth ?? 80);
@@ -148,6 +149,7 @@ export class PrinterService {
     if (!setting?.printerEnabled) return { queued: false, reason: 'PRINTER_DISABLED', jobs: [] };
     const order = await this.orders.findOne({ _id: this.oid(orderId, 'Pedido não encontrado.'), restaurantId: rid, fulfillment: 'TABLE' }).lean();
     if (!order) throw new NotFoundException('Pedido de mesa não encontrado.');
+    if (order.status === 'PENDING_TABLE_APPROVAL') return { queued: false, reason: 'WAITING_TABLE_APPROVAL', jobs: [] };
 
     const sectors: Array<'KITCHEN' | 'BAR'> = ['KITCHEN', 'BAR'];
     const jobs: Array<{ sector: 'KITCHEN' | 'BAR'; jobId: string }> = [];
@@ -424,7 +426,7 @@ export class PrinterService {
     const [restaurant, tables, orders, waiter] = await Promise.all([
       this.restaurants.findById(rid).select('name tradeName').lean(),
       this.tables.find({ _id: { $in: session.tableIds || [] } }).select('name').lean(),
-      this.orders.find({ restaurantId: rid, tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED'] } }).sort({ createdAt: 1 }).lean(),
+      this.orders.find({ restaurantId: rid, tableSessionId: session._id, status: { $nin: ['REJECTED', 'CANCELLED', 'PENDING_TABLE_APPROVAL'] } }).sort({ createdAt: 1 }).lean(),
       session.waiterId ? this.users.findById(session.waiterId).select('name').lean() : null,
     ]);
     const w = thermalColumns(paper);

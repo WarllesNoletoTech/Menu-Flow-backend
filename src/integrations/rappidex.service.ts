@@ -365,8 +365,14 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (['PENDING', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(order.status)) return;
     if (order.rappidexDeliveryId) return;
 
-    await this.orders.updateOne(
-      { _id: order._id },
+    const activated = await this.orders.updateOne(
+      {
+        _id: order._id,
+        status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
+        rappidexDeliveryId: { $in: [null, ''] },
+        rappidexCancelRequested: { $ne: true },
+        rappidexSyncStatus: { $ne: 'CANCELLED' },
+      },
       {
         $set: {
           rappidexSyncRequested: true,
@@ -375,7 +381,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         },
       },
     );
-    await this.syncOrder(orderId);
+    if (activated.matchedCount) await this.syncOrder(orderId);
   }
 
   private async syncOrder(orderId: string) {
@@ -386,7 +392,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
 
     if (order.rappidexDeliveryId) {
       await this.orders.updateOne(
-        { _id: order._id },
+        { _id: order._id, rappidexCancelRequested: { $ne: true }, rappidexSyncStatus: { $ne: 'CANCELLED' } },
         { $set: { rappidexSyncRequested: false, rappidexSyncStatus: 'SYNCED' } },
       );
       return;
@@ -398,13 +404,23 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    await this.orders.updateOne(
-      { _id: order._id },
+    const claimed = await this.orders.updateOne(
+      {
+        _id: order._id,
+        status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
+        rappidexSyncRequested: true,
+        rappidexCancelRequested: { $ne: true },
+        $or: [
+          { rappidexLastAttemptAt: null },
+          { rappidexLastAttemptAt: { $lt: new Date(Date.now() - 20_000) } },
+        ],
+      },
       {
         $set: { rappidexLastAttemptAt: new Date(), rappidexSyncStatus: 'PENDING' },
         $inc: { rappidexSyncAttempts: 1 },
       },
     );
+    if (!claimed.matchedCount) return;
 
     try {
       const response = await this.request<RappidexCreateResponse>('/integrations/menuflow/deliveries', {
@@ -445,11 +461,12 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       if (response?.accepted === false) {
         const reason = String(response.reason || 'NOT_LINKED').trim() || 'NOT_LINKED';
         await this.orders.updateOne(
-          { _id: order._id },
+          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' }, rappidexDeliveryId: { $in: [null, ''] } },
           {
             $set: {
               rappidexSyncRequested: false,
               rappidexReleaseRequested: false,
+              rappidexCancelRequested: false,
               rappidexSyncStatus: reason,
               rappidexSyncError: response.message || '',
               rappidexLastUpdateAt: new Date(),
@@ -465,8 +482,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       const deliveryId = String(response?.delivery?.id || '').trim();
       if (!deliveryId) throw new Error('A Rappidex não retornou o identificador da entrega.');
 
-      await this.orders.updateOne(
-        { _id: order._id, $or: [{ rappidexDeliveryId: { $exists: false } }, { rappidexDeliveryId: null }, { rappidexDeliveryId: '' }] },
+      const linked = await this.orders.updateOne(
+        { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' }, rappidexDeliveryId: { $in: [null, ''] } },
         {
           $set: {
             rappidexSyncRequested: false,
@@ -482,26 +499,28 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
           },
         },
       );
-
-      const fresh = await this.orders.findById(order._id).lean();
-      if (fresh) {
-        this.gateway.publishOrderUpdated(
-          fresh.restaurantId.toString(),
-          fresh.customerId?.toString(),
-          fresh,
+      if (!linked.matchedCount) {
+        await this.orders.updateOne(
+          { _id: order._id, rappidexSyncStatus: 'CANCELLED', rappidexDeliveryId: { $in: [null, ''] } },
+          { $set: { rappidexDeliveryId: deliveryId, rappidexSyncedAt: new Date() } },
         );
       }
 
       this.logger.log(
         `Menu Flow -> Rappidex order=${order.orderNumber || order._id} deliveryId=${deliveryId}`,
       );
-
-      if (fresh?.rappidexReleaseRequested || fresh?.status === 'READY') {
-        await this.requestRelease(order._id.toString());
-      }
     } catch (error) {
       await this.markFailure(order._id, error instanceof Error ? error.message : String(error));
       throw error;
+    }
+
+    const fresh = await this.orders.findById(order._id).lean();
+    if (!fresh) return;
+    this.gateway.publishOrderUpdated(fresh.restaurantId.toString(), fresh.customerId?.toString(), fresh);
+    if (fresh.rappidexCancelRequested || ['CANCELLED', 'REJECTED'].includes(fresh.status)) {
+      await this.requestCancellation(orderId);
+    } else if (fresh.rappidexReleaseRequested || fresh.status === 'READY') {
+      await this.requestRelease(orderId);
     }
   }
 
@@ -509,7 +528,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY') return;
-    if (['COMPLETED', 'REJECTED', 'CANCELLED'].includes(order.status)) return;
+    if (order.rappidexCancelRequested || ['COMPLETED', 'REJECTED', 'CANCELLED'].includes(order.status)) return;
 
     if (!order.rappidexDeliveryId) {
       if (order.rappidexSyncRequested || ['PENDING', 'FAILED'].includes(order.rappidexSyncStatus || '')) {
@@ -597,10 +616,9 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    const integrationWasCreated = Boolean(
-      order.rappidexDeliveryId || order.rappidexSyncStatus === 'SYNCED',
-    );
-    if (!integrationWasCreated) {
+    const creationMayHaveReachedRappidex = Boolean(order.rappidexLastAttemptAt) &&
+      ['PENDING', 'FAILED', 'CANCEL_PENDING'].includes(order.rappidexSyncStatus ?? '');
+    if (!order.rappidexDeliveryId && order.rappidexSyncStatus !== 'SYNCED' && !creationMayHaveReachedRappidex) {
       await this.orders.updateOne(
         { _id: order._id },
         {
@@ -614,10 +632,16 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    await this.orders.updateOne(
-      { _id: order._id },
-      { $set: { rappidexCancelRequested: true, rappidexSyncStatus: 'CANCEL_PENDING' } },
+    const cancellation = await this.orders.updateOne(
+      { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
+      { $set: {
+        rappidexSyncRequested: false,
+        rappidexReleaseRequested: false,
+        rappidexCancelRequested: true,
+        rappidexSyncStatus: 'CANCEL_PENDING',
+      } },
     );
+    if (!cancellation.matchedCount) return;
 
     try {
       const response = await this.requestDeliveryAction<RappidexCancelResponse>(
@@ -628,7 +652,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
 
       if (response?.locked) {
         await this.orders.updateOne(
-          { _id: order._id },
+          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
           {
             $set: {
               rappidexCancelRequested: false,
@@ -686,7 +710,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     } catch (error) {
       if (error instanceof ConflictException) throw error;
       await this.orders.updateOne(
-        { _id: order._id },
+        { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
         {
           $set: {
             rappidexCancelRequested: retryOnFailure,
@@ -780,7 +804,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
 
   private async markFailure(orderId: Types.ObjectId, message: string) {
     await this.orders.updateOne(
-      { _id: orderId },
+      { _id: orderId, rappidexSyncRequested: true, rappidexCancelRequested: { $ne: true } },
       {
         $set: {
           rappidexSyncStatus: 'FAILED',

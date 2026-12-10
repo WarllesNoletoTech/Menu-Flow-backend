@@ -11,7 +11,9 @@ const defaultPlan = {
   tiers: [{ minRevenueCents: 0, maxRevenueCents: null, amountCents: 4990 }],
 };
 
-function harness(plan, mode) {
+function harness(plan, mode, orderRows = [
+  { subtotalCents: 1200, discountCents: 200, deliveryFeeCents: 500, developmentFeeCents: 100, totalCents: 1600 },
+]) {
   const restaurantId = new Types.ObjectId();
   const filters = [];
   const assignedPlans = [];
@@ -35,7 +37,7 @@ function harness(plan, mode) {
   const orders = {
     find(filter) {
       filters.push(filter);
-      return query([{ subtotalCents: 1200, discountCents: 200, deliveryFeeCents: 500, developmentFeeCents: 100, totalCents: 1600 }]);
+      return query(orderRows);
     },
   };
   const tableSessions = { find: () => query([]) };
@@ -84,4 +86,16 @@ test('vínculo legado não congela a mensalidade em um modelo anterior', async (
   assert.equal(estimate.amountCents,4990);
   assert.deepEqual(estimate.availableTiers,defaultPlan.tiers);
   assert.deepEqual(assignedPlans,[]);
+});
+
+test('faturamento da mensalidade converte campos legados e respeita valores em centavos', async () => {
+  const { service, restaurantId } = harness(undefined, undefined, [
+    { subtotal: 80.01, discount: 5.05, deliveryFee: 9, total: 83.96 },
+    { subtotal: 100, subtotalCents: 1500, discount: 7.99, discountCents: 0 },
+    { subtotal: 20, discountCents: 200 },
+    { subtotal: 100, subtotalCents: 0 },
+  ]);
+  const value = await service.estimateRestaurant(restaurantId.toHexString(), '2026-09');
+  assert.equal(value.completedOrderCount, 4);
+  assert.equal(value.revenueCents, 7496 + 1500 + 1800);
 });

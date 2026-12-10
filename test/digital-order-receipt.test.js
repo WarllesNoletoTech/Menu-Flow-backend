@@ -89,7 +89,7 @@ test('comprovante usa centavos derivados do total legado e retorna os estados qu
 
 test('Rappidex recebe valor a coletar e troco corretos com taxa de entrega separada e sem campo de taxa de desenvolvimento', async () => {
   const order = { ...deliveryOrder(), status: 'ACCEPTED', rappidexSyncRequested: true };
-  const orders = { findById: () => ({ lean: async () => order }), updateOne: async () => {} };
+  const orders = { findById: () => ({ lean: async () => order }), updateOne: async () => ({ matchedCount: 1 }) };
   const restaurants = { findById: () => ({ lean: async () => ({ name: 'Loja Teste' }) }) };
   const integration = new RappidexIntegrationService(orders, restaurants, {}, { publishOrderUpdated() {} });
   let sent;

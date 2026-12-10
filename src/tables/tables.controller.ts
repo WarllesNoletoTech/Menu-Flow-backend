@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Headers, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { JwtGuard } from '../auth/jwt.guard';
@@ -32,6 +33,10 @@ class OpenTableDto {
 class CreateTableOrderDto {
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100) @ValidateNested({ each: true }) @Type(() => TableOrderItemDto) items!: TableOrderItemDto[];
 }
+class CreateTableQrOrderDto extends CreateTableOrderDto {
+  @IsMongoId() sessionId!: string;
+  @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER) confirmedSubtotalCents!: number;
+}
 class PaymentDto {
   @IsInt() @Min(1) amountCents!: number;
   @IsIn(['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD']) method!: string;
@@ -62,6 +67,7 @@ export class TablesController {
   @Get('sessions/:sessionId') session(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string) { return this.tables.session(req.user, sessionId); }
   @Get('sessions/:sessionId/events') events(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string) { return this.tables.events(req.user, sessionId); }
   @Post('sessions/:sessionId/orders') order(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Body() body: CreateTableOrderDto) { return this.tables.addOrder(req.user, sessionId, body.items); }
+  @Patch('sessions/:sessionId/orders/:orderId/approve-qr') approveQr(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Param('orderId') orderId: string) { return this.tables.approveQrOrder(req.user, sessionId, orderId); }
   @Patch('sessions/:sessionId/orders/:orderId/ready') readyOrder(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Param('orderId') orderId: string, @Body() body: ReadyOrderDto) { return this.tables.markOrderReady(req.user, sessionId, orderId, body.sector); }
   @Patch('sessions/:sessionId/orders/:orderId/delivered') deliverOrder(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Param('orderId') orderId: string) { return this.tables.deliverOrder(req.user, sessionId, orderId); }
   @Patch('sessions/:sessionId/orders/:orderId/cancel') cancelOrder(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Param('orderId') orderId: string, @Body() body: CancelTableOrderDto) { return this.tables.cancelOrder(req.user, sessionId, orderId, body.reason); }
@@ -74,4 +80,22 @@ export class TablesController {
   @Post('sessions/:sessionId/transfer') transfer(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Body() body: TransferDto) { return this.tables.transfer(req.user, sessionId, body.fromTableId, body.toTableId); }
   @Post('sessions/:sessionId/merge') merge(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string, @Body() body: MergeDto) { return this.tables.merge(req.user, sessionId, body.tableIds); }
   @Patch('sessions/:sessionId/close') close(@Req() req: RequestWithActor, @Param('sessionId') sessionId: string) { return this.tables.close(req.user, sessionId); }
+}
+
+@Controller('restaurants/:restaurantId/table-qr/:token')
+export class TableQrController {
+  constructor(private readonly tables: TablesService) {}
+
+  @Get()
+  @Header('Cache-Control', 'no-store, private')
+  context(@Param('restaurantId') restaurantId: string, @Param('token') token: string) {
+    return this.tables.qrContext(restaurantId, token);
+  }
+
+  @Post('orders')
+  @Header('Cache-Control', 'no-store, private')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  order(@Param('restaurantId') restaurantId: string, @Param('token') token: string, @Headers('idempotency-key') key: string | undefined, @Body() body: CreateTableQrOrderDto) {
+    return this.tables.submitQrOrder(restaurantId, token, key, body);
+  }
 }

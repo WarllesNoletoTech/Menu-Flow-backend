@@ -290,6 +290,7 @@ export class Order {
   @Prop({ unique: true, sparse: true }) orderNumber?: string;
   @Prop({ index: true, sparse: true, unique: true }) publicToken?: string;
   @Prop({ index: true, sparse: true, unique: true }) idempotencyKey?: string;
+  @Prop({ select: false }) tableRequestFingerprint?: string;
   @Prop({ required: true }) customerName!: string;
   @Prop({ required: true }) phone!: string;
   @Prop({ enum: ["DELIVERY", "PICKUP", "TABLE"], required: true }) fulfillment!: string;
@@ -344,6 +345,8 @@ export class Order {
     changedBy?: Types.ObjectId;
   }>;
   @Prop({ default: false }) printerAutoPending?: boolean;
+  @Prop({ select: false }) printerAutoRetryAt?: Date;
+  @Prop({ select: false }) printerAutoRetryCount?: number;
   @Prop({ select: false }) checkoutNoticePending?: boolean;
   @Prop({ select: false }) checkoutNoticeNextAttemptAt?: Date;
   @Prop({ select: false }) checkoutNoticePublishedAt?: Date;
@@ -391,6 +394,7 @@ OrderSchema.index({ restaurantId: 1, status: 1, rejectedAt: 1 });
 OrderSchema.index({ restaurantId: 1, status: 1, cancelledAt: 1 });
 OrderSchema.index({ customerId: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, tableSessionId: 1, createdAt: 1 });
+OrderSchema.index({ restaurantId: 1, printerAutoRetryAt: 1, createdAt: 1 }, { partialFilterExpression: { printerAutoPending: true } });
 OrderSchema.index({ rappidexSyncRequested: 1, rappidexSyncStatus: 1, createdAt: 1 });
 OrderSchema.index({ rappidexReleaseRequested: 1, createdAt: 1 });
 OrderSchema.index({ rappidexCancelRequested: 1, rappidexCancelNextAttemptAt: 1, createdAt: 1 });

@@ -27,7 +27,9 @@ export class OrderMetricsService {
     const rows = await this.orders.aggregate<{ _id: string; count: number; grossOrderVolumeCents: number; serviceFeesCents: number; developmentFeeCents: number }>([
       { $match: { restaurantId: rid, $or: [
         { status: 'COMPLETED', completedAt: { $gte: start, $lte: end } },
-        { status: { $ne: 'COMPLETED' }, createdAt: { $gte: start, $lte: end } },
+        { status: 'CANCELLED', cancelledAt: { $gte: start, $lte: end } },
+        { status: 'REJECTED', rejectedAt: { $gte: start, $lte: end } },
+        { status: { $nin: ['COMPLETED', 'CANCELLED', 'REJECTED'] }, createdAt: { $gte: start, $lte: end } },
       ] } },
       { $group: {
         _id: '$status',

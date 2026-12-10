@@ -17,7 +17,7 @@ import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
 import { randomBytes } from "crypto";
 import { nextOrderNumber } from "./order-number";
-import { ClientSession, Model, Types } from "mongoose";
+import { ClientSession, HydratedDocument, Model, Types } from "mongoose";
 import {
   Category,
   Coupon,
@@ -29,7 +29,10 @@ import {
   Product,
   Restaurant,
   RestaurantSettings,
+  TableSession,
+  TableEvent,
 } from "../common/schemas";
+import { applyTableTotals, billableSubtotal, nonBillableStatuses } from '../common/table-totals';
 import { canAcceptOrdersNow } from "../restaurants/business-hours";
 import { OrdersGateway } from "./orders.gateway";
 import { buildOrderWhatsAppMessage, buildWhatsAppUrl } from "./order-whatsapp";
@@ -76,7 +79,8 @@ type TableQrCheckout = {
   session: ClientSession;
   idempotencyKey: string;
   requiresApproval: boolean;
-  confirmedSubtotalCents: number;
+  confirmedSubtotalCents?: number;
+  fingerprint?: string;
 };
 export const transitions: Record<string, string[]> = {
   PENDING: ["ACCEPTED", "REJECTED", "CANCELLED"],
@@ -707,7 +711,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     );
     if (!Number.isSafeInteger(subtotalCents) || subtotalCents < 0)
       throw new BadRequestException("Não foi possível calcular o total do pedido.");
-    if (qr && qr.confirmedSubtotalCents !== subtotalCents)
+    if (qr?.confirmedSubtotalCents !== undefined && qr.confirmedSubtotalCents !== subtotalCents)
       throw new ConflictException("Os preços mudaram. Atualize o cardápio e confira o carrinho.");
     const productionSectors = [...new Set(items.map((item: any) => item.productionSector).filter((sector: string) => sector === 'KITCHEN' || sector === 'BAR'))] as Array<'KITCHEN' | 'BAR'>;
     const hasProduction = productionSectors.length > 0;
@@ -725,6 +729,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           tableId,
           tableSessionId,
           ...(qr ? { idempotencyKey: qr.idempotencyKey } : {}),
+          ...(qr?.fingerprint ? { tableRequestFingerprint: qr.fingerprint } : {}),
           waiterId: waiter,
           paymentMethod: "TABLE",
           needsChange: false,
@@ -907,6 +912,33 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     return this.updateStatus(restaurantId, id, status, actorId, reason);
   }
 
+  // Also used by the general merchant orders endpoint: there must not be an
+  // alternative cancellation path that bypasses the table/payment lock.
+  async cancelTableOrder(restaurantId: string, id: string, actorId: string, reason?: string, sessionId?: string, terminalStatus: "CANCELLED" | "REJECTED" = "CANCELLED"): Promise<HydratedDocument<Order>> {
+    const rid = this.objectId(restaurantId, 'Pedido não encontrado.', true);
+    const oid = this.objectId(id, 'Pedido não encontrado.', true);
+    const actor = this.objectId(actorId, 'Responsável inválido.');
+    const sessions = this.orders.db.model<TableSession>(TableSession.name);
+    const events = this.orders.db.model<TableEvent>(TableEvent.name);
+    const cancelled = await this.orders.db.transaction(async (mongoSession) => {
+      const original = await this.orders.findOne({ _id: oid, restaurantId: rid, fulfillment: 'TABLE', ...(sessionId ? { tableSessionId: this.objectId(sessionId, 'Comanda não encontrada.', true) } : {}) }).session(mongoSession);
+      if (!original?.tableSessionId) throw new NotFoundException('Pedido de mesa não encontrado nesta comanda.');
+      const fresh = await sessions.findOneAndUpdate({ _id: original.tableSessionId, restaurantId: rid, status: { $ne: 'CLOSED' } }, { $inc: { qrOrderVersion: 1 } }, { session: mongoSession, new: true });
+      if (!fresh) throw new ConflictException('A comanda já está fechada.');
+      if ((fresh.payments ?? []).some(payment => payment.amountCents > 0) || fresh.paidCents > 0)
+        throw new ConflictException('Não é possível cancelar itens depois de registrar pagamentos nesta conta.');
+      const order = await this.updateStatus(restaurantId, id, terminalStatus, actorId, reason, original.status, mongoSession);
+      const orders = await this.orders.find({ restaurantId: rid, tableSessionId: fresh._id, status: { $nin: nonBillableStatuses } }).session(mongoSession).select('totalCents status').lean();
+      applyTableTotals(fresh, billableSubtotal(orders));
+      await fresh.save({ session: mongoSession });
+      await events.create([{ restaurantId: rid, tableSessionId: fresh._id, tableId: order.tableId ?? fresh.primaryTableId, actorId: actor, action: 'ORDER_CANCELLED', metadata: { orderId: id, orderNumber: order.orderNumber, reason } }], { session: mongoSession });
+      return order;
+    });
+    cancelled.$session(null);
+    await this.announceStatusChange(rid, cancelled);
+    return cancelled;
+  }
+
   async updateStatus(
     restaurantId: string,
     id: string,
@@ -914,17 +946,21 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     reason?: string,
     expectedStatus?: string,
-  ) {
+    mongoSession?: ClientSession,
+  ): Promise<HydratedDocument<Order>> {
     const rid = this.objectId(restaurantId, "Pedido não encontrado.", true);
     const oid = this.objectId(id, "Pedido não encontrado.", true);
     const actor = this.objectId(
       actorId,
       "Responsável pela alteração inválido.",
     );
-    const order = await this.orders.findOne({ _id: oid, restaurantId: rid });
+    const query = this.orders.findOne({ _id: oid, restaurantId: rid });
+    const order = await (mongoSession ? query.session(mongoSession) : query);
     if (!order) throw new NotFoundException("Pedido não encontrado.");
     if (expectedStatus && order.status !== expectedStatus)
       throw new ConflictException("O pedido já foi atualizado. Entre em contato com o estabelecimento.");
+    if (order.fulfillment === "TABLE" && (status === "CANCELLED" || status === "REJECTED") && !mongoSession)
+      return this.cancelTableOrder(restaurantId, id, actorId, reason, undefined, status);
     if (!transitions[order.status]?.includes(status))
       throw new ConflictException("Transição de status inválida.");
     if (status === "REJECTED" && !reason?.trim())
@@ -991,12 +1027,18 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       order.cancellationReason = reason?.trim();
     }
     try {
-      await order.save();
+      await order.save(mongoSession ? { session: mongoSession } : undefined);
     } catch (error) {
       if ((error as { name?: string }).name === "VersionError")
         throw new ConflictException("Este pedido já foi atualizado.");
       throw error;
     }
+    if (!mongoSession) await this.announceStatusChange(rid, order);
+    return order;
+  }
+
+  async announceStatusChange(rid: Types.ObjectId, order: HydratedDocument<Order>) {
+    const status = order.status;
     this.gateway.publishOrderUpdated(
       rid.toHexString(),
       order.customerId?.toString(),
@@ -1028,7 +1070,6 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       catch (error) { new Logger(OrdersService.name).warn(`Falha ao enfileirar impressão automática do pedido ${order._id.toString()}: ${error instanceof Error ? error.name : "erro"}`); }
     }
     this.rappidex?.handleOrderStatusChange(order._id.toString(), status);
-    return order;
   }
   async cancelByCustomer(customerId: string, id: string, reason?: string) {
     const orderId = this.objectId(id, "Pedido não encontrado.", true);

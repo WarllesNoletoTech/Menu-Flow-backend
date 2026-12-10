@@ -5,6 +5,7 @@ import {Order,Restaurant} from '../common/schemas';
 import {Ingredient,Recipe,Expense,Campaign} from './merchant-tools.schemas';
 import {OperationsSettings,StockJournal} from './merchant-operations.schemas';
 import {planStock,weightedPurchase} from './merchant-operations-logic';
+import {appendStockMovement,stockLedger} from './stock-movement-ledger';
 import {stockMovementFilter,localDay} from './merchant-tools-logic';
 import {NotificationsService} from '../notifications/notifications.service';
 class StockBlocked extends Error {}
@@ -35,6 +36,7 @@ export class MerchantOperationsService implements OnApplicationBootstrap,OnModul
    if(!await this.restaurants.exists({_id:restaurantId,blocked:false}))return {processed:0};
    const settings=await this.settings.findOne({restaurantId}).lean();if(!settings)return {processed:0};
    await this.journals.init();
+   await stockLedger(this.ingredients).init();
    // Reverse only when the order is explicitly cancelled/rejected. Never infer cancellation from deletion.
    const cancelled=await this.journals.aggregate<{orderId:Types.ObjectId}>([{$match:{restaurantId,state:'APPLIED',$or:[{retryAt:null},{retryAt:{$lte:new Date()}}]}},{$lookup:{from:this.orders.collection.name,localField:'orderId',foreignField:'_id',as:'order'}},{$match:{'order.restaurantId':restaurantId,'order.status':{$in:['CANCELLED','REJECTED']}}},{$limit:20},{$project:{orderId:1}}]).option({maxTimeMS:10000}).exec();
    let processed=0;
@@ -56,7 +58,8 @@ export class MerchantOperationsService implements OnApplicationBootstrap,OnModul
          const id=new Types.ObjectId(l.ingredientId),operationId=`stock-return-${orderId}`;
          const ingredient=await this.ingredients.findOne({_id:id,restaurantId}).select('-movements').session(session).lean();if(!ingredient)throw new StockBlocked('Insumo do estorno ausente.');
          let next:ReturnType<typeof weightedPurchase>;try{next=weightedPurchase(ingredient.quantity,ingredient.packageQuantity,ingredient.packageCostCents,l.quantity,l.costCents);}catch{throw new StockBlocked('Estorno bloqueado: custo ou saldo inválido.');}
-         const r=await this.ingredients.updateOne({...stockMovementFilter(restaurantId,id,l.quantity,operationId),'movements.9999':{$exists:false}},{$set:next,$push:{movements:{operationId,delta:l.quantity,note:`Estorno automático ${order.orderNumber??orderId}`,actor:'SYSTEM',at:new Date()}}},{session});if(!r.modifiedCount)throw new StockBlocked('Estorno bloqueado: saldo ou histórico excedeu o limite.');
+         const r=await this.ingredients.updateOne(stockMovementFilter(restaurantId,id,l.quantity,operationId),{$set:next},{session});if(!r.modifiedCount)throw new StockBlocked('Estorno bloqueado: saldo inválido ou operação já registrada.');
+         await appendStockMovement(this.ingredients,restaurantId,id,{operationId,delta:l.quantity,note:`Estorno automático ${order.orderNumber??orderId}`,actor:'SYSTEM',at:new Date()},session);
        }
        await this.journals.updateOne({_id:journal._id,state:'APPLIED'},{$set:{state:'REVERSED',reversedAt:new Date()},$unset:{error:1,retryAt:1}},{session});return;
      }
@@ -66,7 +69,7 @@ export class MerchantOperationsService implements OnApplicationBootstrap,OnModul
      const ids=recipes.flatMap(r=>r.lines.map(l=>l.ingredientId));
      const ingredients=await this.ingredients.find({restaurantId,_id:{$in:ids}}).select('-movements').session(session).lean();
      let plan:ReturnType<typeof planStock>;try{plan=planStock(order.items,recipes,ingredients);}catch(e){throw new StockBlocked(e instanceof Error?e.message:'Ficha inválida.');}
-     for(const l of plan.lines){const id=new Types.ObjectId(l.ingredientId),operationId=`stock-sale-${orderId}`;const r=await this.ingredients.updateOne({...stockMovementFilter(restaurantId,id,-l.quantity,operationId),'movements.9999':{$exists:false}},{$inc:{quantity:-l.quantity},$push:{movements:{operationId,delta:-l.quantity,note:`Baixa automática ${order.orderNumber??orderId}`,actor:'SYSTEM',at:new Date()}}},{session});if(!r.modifiedCount)throw new StockBlocked('Saldo insuficiente ou limite de histórico.');}
+     for(const l of plan.lines){const id=new Types.ObjectId(l.ingredientId),operationId=`stock-sale-${orderId}`;const r=await this.ingredients.updateOne(stockMovementFilter(restaurantId,id,-l.quantity,operationId),{$inc:{quantity:-l.quantity}},{session});if(!r.modifiedCount)throw new StockBlocked('Saldo insuficiente ou operação já registrada.');await appendStockMovement(this.ingredients,restaurantId,id,{operationId,delta:-l.quantity,note:`Baixa automática ${order.orderNumber??orderId}`,actor:'SYSTEM',at:new Date()},session);}
      await this.journals.updateOne({restaurantId,orderId},{$set:{state:'APPLIED',orderNumber:order.orderNumber,completedAt:order.completedAt,lines:plan.lines,costCents:plan.costCents,hasAddons:plan.hasAddons,appliedAt:new Date()},$unset:{error:1,retryAt:1}},{session,upsert:true});
    });}finally{await session.endSession();}
  }

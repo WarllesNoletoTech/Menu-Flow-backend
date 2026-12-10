@@ -43,6 +43,7 @@ import {
 } from "./billing-rules";
 import { renderBillingInvoicePdf, renderBillingReportPdf, renderMerchantSalesReportPdf } from "./billing-pdf";
 import { zonedDateRange } from "../common/date-range";
+import { missingMonthlyPeriods } from './monthly-reconciliation';
 import { effectiveRevenuePlan } from "./billing-plan-selection";
 
 const cents = (modern: number | undefined, legacy: number | undefined) =>
@@ -63,6 +64,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   private logoCache?: Buffer;
   private automaticBillingTimer?: NodeJS.Timeout;
   private automaticBillingStartupTimer?: NodeJS.Timeout;
+  private automaticBillingRunning = false;
   constructor(
     @InjectModel(BillingPlan.name) private plans: Model<BillingPlan>,
     @InjectModel(BillingInvoice.name) private invoices: Model<BillingInvoice>,
@@ -119,20 +121,38 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     return `${previousYear}-${String(previousMonth).padStart(2, "0")}`;
   }
 
-  private async ensureAutomaticMonthlyBilling(catchUp: boolean) {
+  private async ensureAutomaticMonthlyBilling(_catchUp: boolean) {
+    if (this.automaticBillingRunning) return;
+    this.automaticBillingRunning = true;
     try {
-      const calendar = this.saoPauloCalendar();
-      if (!catchUp && calendar.day !== 1) return;
-      const referencePeriod = this.previousPeriodFor(calendar.year, calendar.month);
-      const result = await this.generate(referencePeriod);
-      const created = result.results.filter((item) => item.created).length;
-      if (created)
-        this.logger.log(`Cobrança mensal automática: ${created} mensalidade(s) gerada(s) para ${referencePeriod}.`);
+      const now = new Date();
+      const calendar = this.saoPauloCalendar(now);
+      const lastClosed = this.previousPeriodFor(calendar.year, calendar.month);
+      const stores = await this.restaurants.find({ blocked: { $ne: true } }).select('billingStartAt createdAt timezone').lean();
+      const missing = new Map<string, Types.ObjectId[]>();
+      for (const store of stores) {
+        const start = store.billingStartAt ?? (store as any).createdAt;
+        const first = start ? this.monthKey(new Date(start), store.timezone || DEFAULT_BILLING_TIMEZONE) : lastClosed;
+        const existing = new Set(await this.invoices.distinct('period', { restaurantId: store._id, period: { $gte: first, $lte: lastClosed } }));
+        for (const period of missingMonthlyPeriods(first, lastClosed, existing)) {
+          if (this.periodRange(period, store.timezone || DEFAULT_BILLING_TIMEZONE).end >= now) continue;
+          const ids = missing.get(period) ?? [];
+          ids.push(store._id); missing.set(period, ids);
+        }
+      }
+      for (const [period, ids] of [...missing].sort(([a], [b]) => a.localeCompare(b))) {
+        for (const id of ids) {
+          try {
+            const result = await this.generate(period, [id]);
+            if (result.results.some(item => item.created)) this.logger.log(`Cobrança mensal automática gerada para ${id}, competência ${period}.`);
+          } catch (error) {
+            this.logger.error(`Falha na mensalidade ${period} de ${id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
     } catch (error) {
-      this.logger.error(
-        `Falha na geração automática das mensalidades: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+      this.logger.error(`Falha na reconciliação automática das mensalidades: ${error instanceof Error ? error.message : String(error)}`);
+    } finally { this.automaticBillingRunning = false; }
   }
 
   async previewReport(
@@ -897,13 +917,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async generate(period: string) {
+  async generate(period: string, restaurantIds?: Types.ObjectId[]) {
     const now = new Date();
     if (this.periodRange(period, DEFAULT_BILLING_TIMEZONE).end >= now)
       throw new BadRequestException("A mensalidade só pode ser gerada após o encerramento do mês de referência.");
     const defaultPlan = await this.ensureDefaultRevenuePlan();
     const restaurants = await this.restaurants
-      .find({ blocked: { $ne: true } })
+      .find({ blocked: { $ne: true }, ...(restaurantIds ? { _id: { $in: restaurantIds } } : {}) })
       .populate("billingPlanId")
       .lean();
     const results: Array<Record<string, unknown>> = [];

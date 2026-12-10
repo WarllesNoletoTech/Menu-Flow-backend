@@ -10,6 +10,7 @@ import { Coupon, Order, Product } from '../common/schemas';
 import { zonedDateRange } from '../common/date-range';
 import { crmListPipeline } from '../orders/merchant-crm-query';
 import { Campaign, Expense, Ingredient, Recipe } from './merchant-tools.schemas';
+import { appendStockMovement, previousStockMovement, stockLedger } from './stock-movement-ledger';
 import { localDay, merchantAlerts, normalizeCoupon, recipeCostCents, stockMovementFilter, validCouponValue, validDay } from './merchant-tools-logic';
 class CouponDto {
  @IsString() @Matches(/^[A-Za-z0-9_-]{3,32}$/) code!:string;
@@ -46,8 +47,25 @@ export class MerchantToolsController {
  @Get('inventory') @Header('Cache-Control','private, no-store') async inventory(@Req() req:MerchantReq){const restaurantId=this.tenant(req);const [ingredients,products,recipes]=await Promise.all([this.ingredients.find({restaurantId}).select('-movements').sort({name:1}).limit(500).lean(),this.products.find({restaurantId,archivedAt:null}).select('name price priceCents promotionalPrice promotionalPriceCents').sort({name:1}).limit(500).lean(),this.recipes.find({restaurantId}).limit(500).lean()]);return {ingredients,products,recipes};}
  @Post('ingredients') async addIngredient(@Req() req:MerchantReq,@Body() dto:IngredientDto){return unique(this.ingredients.create({...dto,name:text(dto.name),restaurantId:this.tenant(req),quantity:0,movements:[]}));}
  @Patch('ingredients/:id/cost') async updateCost(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:IngredientCostDto){const row=await this.ingredients.findOneAndUpdate({_id:oid(id),restaurantId:this.tenant(req)},{$set:{minimum:dto.minimum,packageQuantity:dto.packageQuantity,packageCostCents:dto.packageCostCents}},{new:true,runValidators:true}).select('-movements').lean();if(!row)throw new NotFoundException();return row;}
- @Get('ingredients/:id/movements') @Header('Cache-Control','private, no-store') async movements(@Req() req:MerchantReq,@Param('id') id:string){const row=await this.ingredients.findOne({_id:oid(id),restaurantId:this.tenant(req)}).select({movements:{$slice:-100}}).lean();if(!row)throw new NotFoundException();return {rows:row.movements.reverse()};}
- @Post('ingredients/:id/movements') async move(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:MovementDto){if(/^(stock-(sale|return)-|purchase-)/i.test(dto.operationId))throw new BadRequestException('Identificador reservado.');if(!dto.delta)throw new BadRequestException('Informe uma quantidade diferente de zero.');const restaurantId=this.tenant(req), itemId=oid(id),note=text(dto.note);const row=await this.ingredients.findOneAndUpdate({...stockMovementFilter(restaurantId,itemId,dto.delta,dto.operationId), 'movements.9999':{$exists:false}},{$inc:{quantity:dto.delta},$push:{movements:{operationId:dto.operationId,delta:dto.delta,note,actor:req.user.sub,at:new Date()}}},{new:true}).select('-movements').lean();if(row)return row;const prior=await this.ingredients.findOne({_id:itemId,restaurantId,'movements.operationId':dto.operationId}).select({quantity:1,movements:{$elemMatch:{operationId:dto.operationId}}}).lean();if(prior?.movements[0]?.delta===dto.delta&&prior.movements[0].note===note)return {quantity:prior.quantity,repeated:true};throw new ConflictException('Movimento não aplicado: confira saldo, registro duplicado ou limite de histórico (10.000).');}
+ @Get('ingredients/:id/movements') @Header('Cache-Control','private, no-store') async movements(@Req() req:MerchantReq,@Param('id') id:string){
+  const restaurantId=this.tenant(req),ingredientId=oid(id);
+  const row=await this.ingredients.findOne({_id:ingredientId,restaurantId}).select({movements:{$slice:-100}}).lean();if(!row)throw new NotFoundException();
+  const recent=await stockLedger(this.ingredients).find({restaurantId,ingredientId}).sort({at:-1,_id:-1}).limit(100).select('operationId delta note actor at -_id').lean();
+  return {rows:[...recent,...(row.movements??[]).reverse()].sort((a,b)=>+new Date(b.at)-+new Date(a.at)).slice(0,100)};
+ }
+ @Post('ingredients/:id/movements') async move(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:MovementDto){
+  if(/^(stock-(sale|return)-|purchase-)/i.test(dto.operationId))throw new BadRequestException('Identificador reservado.');if(!dto.delta)throw new BadRequestException('Informe uma quantidade diferente de zero.');
+  const restaurantId=this.tenant(req),itemId=oid(id),note=text(dto.note);
+  await stockLedger(this.ingredients).init();
+  return this.ingredients.db.transaction(async session=>{
+    const ingredient=await this.ingredients.findOne({_id:itemId,restaurantId}).select('-movements').session(session).lean();if(!ingredient)throw new NotFoundException();
+    const prior=await previousStockMovement(this.ingredients,restaurantId,itemId,dto.operationId,session);
+    if(prior){if(prior.delta===dto.delta&&prior.note===note)return {quantity:ingredient.quantity,repeated:true};throw new ConflictException('Identificador já utilizado em outro movimento.');}
+    const row=await this.ingredients.findOneAndUpdate(stockMovementFilter(restaurantId,itemId,dto.delta,dto.operationId),{$inc:{quantity:dto.delta}},{new:true,session}).select('-movements').lean();
+    if(!row)throw new ConflictException('Movimento não aplicado: confira o saldo.');
+    await appendStockMovement(this.ingredients,restaurantId,itemId,{operationId:dto.operationId,delta:dto.delta,note,actor:req.user.sub,at:new Date()},session);return row;
+  });
+ }
  @Post('recipes') async saveRecipe(@Req() req:MerchantReq,@Body() dto:RecipeDto){const restaurantId=this.tenant(req),productId=oid(dto.productId);const ids=dto.lines.map(l=>oid(l.ingredientId));if(new Set(ids.map(String)).size!==ids.length)throw new BadRequestException('Não repita o mesmo insumo.');const [product,count]=await Promise.all([this.products.exists({_id:productId,restaurantId,archivedAt:null}),this.ingredients.countDocuments({restaurantId,_id:{$in:ids}})]);if(!product||count!==ids.length)throw new BadRequestException('Produto ou insumo não pertence à loja.');return unique(this.recipes.findOneAndUpdate({restaurantId,productId},{$set:{lines:dto.lines.map(l=>({ingredientId:oid(l.ingredientId),quantity:l.quantity}))}},{new:true,upsert:true,runValidators:true}).lean().exec());}
  @Get('expenses') @Header('Cache-Control','private, no-store') async listExpenses(@Req() req:MerchantReq){return {rows:await this.expenses.find({restaurantId:this.tenant(req)}).sort({dueDay:-1,_id:-1}).limit(200).lean()};}
  @Post('expenses') addExpense(@Req() req:MerchantReq,@Body() dto:ExpenseDto){if(!validDay(dto.dueDay))throw new BadRequestException('Data inválida.');return this.expenses.create({...dto,description:text(dto.description),restaurantId:this.tenant(req)});}

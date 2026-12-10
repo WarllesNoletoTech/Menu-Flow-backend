@@ -10,6 +10,7 @@ import {zonedDateRange} from '../common/date-range';
 import {Expense,Ingredient} from './merchant-tools.schemas';
 import {StockJournal} from './merchant-operations.schemas';
 import {MerchantOperationsService} from './merchant-operations.service';
+import {appendStockMovement,previousStockMovement,stockLedger} from './stock-movement-ledger';
 import {localDay,validDay,stockMovementFilter} from './merchant-tools-logic';
 import {weightedPurchase,stockProjection,baseQuantity} from './merchant-operations-logic';
 class SettingsDto {@IsOptional() @IsBoolean() stockEnabled?:boolean;@IsOptional() @IsBoolean() alertEnabled?:boolean;}
@@ -25,13 +26,15 @@ export class MerchantOperationsController {
  @Post('run') run(@Req() req:ReqUser){return this.service.runStore(oid(req.user.restaurantId));}
  @Post('purchase/:id') async purchase(@Req() req:ReqUser,@Param('id') id:string,@Body() dto:PurchaseDto){
   const restaurantId=oid(req.user.restaurantId),itemId=oid(id),operationId=`purchase-${dto.operationId}`,note=dto.note.trim();if(!note)throw new BadRequestException('Informe a referência da compra.');
+  await stockLedger(this.ingredients).init();
   const session=await this.db.startSession();try{return await session.withTransaction(async()=>{
-    const item=await this.ingredients.findOne({restaurantId,_id:itemId}).session(session).lean();if(!item)throw new BadRequestException('Insumo não encontrado.');
+    const item=await this.ingredients.findOne({restaurantId,_id:itemId}).select('-movements').session(session).lean();if(!item)throw new BadRequestException('Insumo não encontrado.');
     let quantity:number;try{quantity=baseQuantity(dto.quantity,dto.sourceUnit??item.unit,item.unit);}catch{throw new BadRequestException('Quantidade ou unidade incompatível com o insumo.');}
-    const entry=item.movements.find(m=>m.operationId===operationId);const recordedNote=`Compra: ${note} | ${dto.costCents} centavos`;
+    const entry=await previousStockMovement(this.ingredients,restaurantId,itemId,operationId,session);const recordedNote=`Compra: ${note} | ${dto.costCents} centavos`;
     if(entry){if(entry.delta!==quantity||entry.note!==recordedNote)throw new ConflictException('Identificador já utilizado em outra compra.');return {quantity:item.quantity,repeated:true};}
     let next:ReturnType<typeof weightedPurchase>;try{next=weightedPurchase(item.quantity,item.packageQuantity,item.packageCostCents,quantity,dto.costCents);}catch{throw new BadRequestException('Quantidade ou custo inválido.');}
-    const result=await this.ingredients.updateOne({...stockMovementFilter(restaurantId,itemId,quantity,operationId),'movements.9999':{$exists:false}},{$set:next,$push:{movements:{operationId,delta:quantity,note:recordedNote,actor:req.user.sub,at:new Date()}}},{session});if(!result.modifiedCount)throw new ConflictException('Compra não registrada. Confira o limite de histórico e saldo.');return next;
+    const result=await this.ingredients.updateOne(stockMovementFilter(restaurantId,itemId,quantity,operationId),{$set:next},{session});if(!result.modifiedCount)throw new ConflictException('Compra não registrada. Confira o saldo.');
+    await appendStockMovement(this.ingredients,restaurantId,itemId,{operationId,delta:quantity,note:recordedNote,actor:req.user.sub,at:new Date()},session);return next;
   });}finally{await session.endSession();}
  }
  @Post('financial') @Header('Cache-Control','private, no-store') async financial(@Req() req:ReqUser,@Body() dto:DatesDto){

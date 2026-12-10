@@ -98,7 +98,7 @@ export class PrinterService {
 
   async flushDigitalOrder(restaurant: string, orderId: string) {
     const result = await this.queueDigitalReceipt(restaurant, orderId, true);
-    await this.orders.updateOne({ _id: this.oid(orderId, 'Pedido inválido.'), restaurantId: this.oid(restaurant, 'Estabelecimento inválido.'), printerAutoPending: true }, { $set: { printerAutoPending: false } });
+    await this.orders.updateOne({ _id: this.oid(orderId, 'Pedido inválido.'), restaurantId: this.oid(restaurant, 'Estabelecimento inválido.'), printerAutoPending: true }, { $set: { printerAutoPending: false }, $unset: { printerAutoRetryAt: 1, printerAutoRetryCount: 1 } });
     return result;
   }
 
@@ -106,7 +106,7 @@ export class PrinterService {
     const result = await this.queueProductionOrder(restaurantId, orderId, true);
     await this.orders.updateOne(
       { _id: this.oid(orderId, 'Pedido inválido.'), restaurantId: this.oid(restaurantId, 'Estabelecimento inválido.'), printerAutoPending: true },
-      { $set: { printerAutoPending: false } },
+      { $set: { printerAutoPending: false }, $unset: { printerAutoRetryAt: 1, printerAutoRetryCount: 1 } },
     );
     return result;
   }
@@ -116,19 +116,25 @@ export class PrinterService {
     if ((this.recoveryAt.get(key) ?? 0) > now - 60_000) return;
     if (this.recoveryAt.size > 1000) this.recoveryAt.clear();
     this.recoveryAt.set(key, now);
-    const pending = await this.orders.find({ restaurantId, printerAutoPending: true }).select('_id status fulfillment acceptedAt preparingAt').sort({ createdAt: 1 }).limit(25).lean();
+    const due = { $or: [{ printerAutoRetryAt: null }, { printerAutoRetryAt: { $lte: new Date(now) } }] };
+    const pending = await this.orders.find({ restaurantId, printerAutoPending: true, ...due }).select('_id status fulfillment acceptedAt preparingAt +printerAutoRetryCount').sort({ printerAutoRetryAt: 1, createdAt: 1, _id: 1 }).limit(25).lean();
     for (const order of pending) {
       const isTable = order.fulfillment === 'TABLE';
       const startedAt = isTable ? order.preparingAt : order.acceptedAt;
       const canPrint = isTable ? order.status === 'PREPARING' : ['ACCEPTED', 'PREPARING'].includes(order.status);
       if (!canPrint || !startedAt || new Date(startedAt).getTime() < now - 12 * 60 * 60 * 1000) {
-        await this.orders.updateOne({ _id: order._id, restaurantId, printerAutoPending: true }, { $set: { printerAutoPending: false } });
+        await this.orders.updateOne({ _id: order._id, restaurantId, printerAutoPending: true }, { $set: { printerAutoPending: false }, $unset: { printerAutoRetryAt: 1, printerAutoRetryCount: 1 } });
         continue;
       }
       try {
         if (isTable) await this.flushTableOrder(key, order._id.toString());
         else await this.flushDigitalOrder(key, order._id.toString());
-      } catch { /* keep durable flag for next poll */ }
+      } catch {
+        const attempts = Math.min(10, (order.printerAutoRetryCount ?? 0) + 1);
+        // Yield to new orders and keep the failed one eligible for later recovery.
+        const delayMs = Math.min(30 * 60_000, 60_000 * 2 ** attempts);
+        await this.orders.updateOne({ _id: order._id, restaurantId, printerAutoPending: true, ...due }, { $set: { printerAutoRetryAt: new Date(now + delayMs), printerAutoRetryCount: attempts } });
+      }
     }
   }
 

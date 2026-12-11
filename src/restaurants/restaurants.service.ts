@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, HttpExcepti
 import { InjectModel } from '@nestjs/mongoose';
 import { FilterQuery, Model, Types } from 'mongoose';
 import * as bcrypt from 'bcrypt';
-import { AuditLog, BusinessDay, DeliveryZone, EstablishmentType, EstablishmentTypeDefinition, Payment, Restaurant, RestaurantDocument, RestaurantSettings, User, UserDocument } from '../common/schemas';
+import { AuditLog, IFOOD_UUID, IfoodWidgetConfig, BusinessDay, DeliveryZone, EstablishmentType, EstablishmentTypeDefinition, Payment, Restaurant, RestaurantDocument, RestaurantSettings, User, UserDocument } from '../common/schemas';
 import { Role } from '../common/roles';
 import { AuthService } from '../auth/auth.service';
 import { LocationsService } from '../locations/locations.service';
@@ -17,6 +17,21 @@ const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replac
 
 type RestaurantInput = Omit<Partial<Restaurant>, 'establishmentTypeId'> & { establishmentTypeId?: string | Types.ObjectId };
 type DevelopmentSettings = Pick<RestaurantDevelopmentSettings, 'developmentFeeEnabled' | 'developmentFeeMode' | 'aiEnabled'>;
+
+const ifoodConflict = 'A configuração mudou. Atualize os dados antes de salvar novamente.';
+const ifoodFields = 'ifoodWidgetMerchantId ifoodWidgetEnabled ifoodStoreName ifoodUpdatedAt ifoodRevision';
+
+function publicWidgetConfig({ name, widgetId, enabled, revision }: IfoodWidgetConfig) {
+  return { name, widgetId, enabled, revision };
+}
+
+function ifoodBinding(store: Restaurant) {
+  return {
+    merchantId: store.ifoodWidgetMerchantId ?? '', storeName: store.ifoodStoreName ?? '',
+    enabled: store.ifoodWidgetEnabled === true, revision: store.ifoodRevision ?? 0,
+    updatedAt: store.ifoodUpdatedAt ?? null,
+  };
+}
 
 @Injectable()
 export class RestaurantsService {
@@ -33,6 +48,7 @@ export class RestaurantsService {
     @InjectModel(EstablishmentTypeDefinition.name) private readonly establishmentTypes: Model<EstablishmentTypeDefinition>,
     private readonly developmentFee: DevelopmentFeeService,
     @InjectModel(RestaurantDevelopmentSettings.name) private readonly restaurantDevelopmentSettings: Model<RestaurantDevelopmentSettings>,
+    @InjectModel(IfoodWidgetConfig.name) private readonly ifoodConfig: Model<IfoodWidgetConfig>,
   ) {}
 
   async create(input: Pick<Restaurant, 'name' | 'slug'> & RestaurantInput) {
@@ -119,38 +135,94 @@ export class RestaurantsService {
     return { establishment: { ...withResolvedType(resolvedEstablishment), ...availability }, settings: ownerSettings, deliveryZones, paymentMethods, developmentSettings };
   }
 
-  async ifoodWidgetIntegrations(): Promise<Array<Record<string, unknown>>> {
+  async ifoodWidgetConfig() {
+    const config = await this.ifoodConfig.findOne({ key: 'global' }).lean();
+    // Only a confirmed absence allows the frontend's legacy environment fallback.
+    return config ? publicWidgetConfig(config) : null;
+  }
+
+  async updateIfoodWidgetConfig(input: Pick<IfoodWidgetConfig, 'name' | 'widgetId' | 'enabled' | 'revision'>, actorId: string) {
+    const { revision, enabled } = input;
+    const updatedBy = new Types.ObjectId(actorId);
+    const values = { widgetId: input.widgetId.toLowerCase(), name: input.name.trim(), enabled, updatedBy, revision: revision + 1 };
+    try {
+      return await this.ifoodConfig.db.transaction(async session => {
+        const saved = await this.ifoodConfig.findOneAndUpdate(
+          { key: 'global', revision }, { $set: values },
+          { upsert: revision === 0, new: true, runValidators: true, session },
+        );
+        if (!saved) throw new ConflictException(ifoodConflict);
+        const config = publicWidgetConfig(saved);
+        await this.audits.create([{
+          actorId: updatedBy, action: 'IFOOD_WIDGET_UPDATED', targetType: 'IfoodWidgetConfig', targetId: saved._id, metadata: config,
+        }], { session });
+        return config;
+      });
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) throw new ConflictException(ifoodConflict);
+      throw error;
+    }
+  }
+
+  async myIfoodWidget(restaurantId: string) {
+    const [store, config] = await Promise.all([
+      this.restaurants.findOne({ _id: restaurantId, blocked: false }).select('ifoodWidgetMerchantId ifoodWidgetEnabled').lean(),
+      this.ifoodWidgetConfig(),
+    ]);
+    if (!store) throw new NotFoundException('Estabelecimento não encontrado.');
+    const merchantId = store.ifoodWidgetMerchantId ?? '';
+    return { restaurantId, merchantId, enabled: store.ifoodWidgetEnabled === true && IFOOD_UUID.test(merchantId), config };
+  }
+
+  async ifoodWidgetIntegrations() {
     const stores = await this.restaurants.find()
-      .select('name tradeName city state ifoodWidgetMerchantId ifoodWidgetEnabled')
-      .sort({ tradeName: 1, name: 1 }).lean();
+      .select('name tradeName city state ' + ifoodFields)
+      .sort({ tradeName: 1, name: 1, _id: 1 }).lean();
     return stores.map(store => ({
-      restaurantId: store._id.toString(),
-      name: store.tradeName || store.name,
-      city: store.city ?? '', state: store.state ?? '',
-      merchantId: store.ifoodWidgetMerchantId ?? '',
-      enabled: Boolean(store.ifoodWidgetEnabled && store.ifoodWidgetMerchantId),
+      restaurantId: store._id.toString(), name: store.tradeName || store.name,
+      city: store.city ?? '', state: store.state ?? '', ...ifoodBinding(store),
     }));
   }
 
-  async updateIfoodWidgetIntegration(restaurantId: string, enabled: boolean, merchantId?: string) {
-    await this.ensureRestaurant(restaurantId);
-    const current = await this.restaurants.findById(restaurantId)
-      .select('ifoodWidgetMerchantId ifoodWidgetEnabled').lean();
-    if (!current) throw new NotFoundException('Estabelecimento não encontrado.');
-    const normalized = merchantId === undefined ? current.ifoodWidgetMerchantId : merchantId.trim().toLowerCase();
-    if (normalized && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(normalized)) {
-      throw new BadRequestException('Informe o identificador UUID do estabelecimento no iFood.');
+  async updateIfoodWidgetIntegration(restaurantId: string, input: {
+    enabled: boolean; revision: number; merchantId?: string; storeName?: string; unlink?: boolean;
+  }, actorId: string) {
+    const { enabled, revision, unlink } = input;
+    const normalized = input.merchantId?.trim().toLowerCase();
+    const storeName = input.storeName?.trim();
+    if (enabled && !normalized) throw new BadRequestException('Informe o Merchant ID para ativar o widget.');
+    if (unlink && (input.merchantId !== undefined || input.storeName !== undefined)) {
+      throw new BadRequestException('Não envie os dados da loja ao desvincular.');
     }
-    if (enabled && !normalized) throw new BadRequestException('Vincule um merchantId antes de ativar o widget iFood.');
+    if (!unlink && (!storeName || !normalized || !IFOOD_UUID.test(normalized))) {
+      throw new BadRequestException('Informe o nome da loja e um Merchant ID válido.');
+    }
+    await this.ensureRestaurant(restaurantId);
+    const updatedBy = new Types.ObjectId(actorId);
+    // Existing bindings from phase 1 have no revision. Only the first write can match those.
+    const expected = revision === 0 ? { $in: [null, 0] } : revision;
     try {
-      const updated = await this.restaurants.findByIdAndUpdate(restaurantId,
-        {
-          $set: { ifoodWidgetEnabled: enabled, ...(normalized ? { ifoodWidgetMerchantId: normalized } : {}) },
-          ...(!normalized ? { $unset: { ifoodWidgetMerchantId: 1 } } : {}),
-        },
-        { new: true, runValidators: true }).lean();
-      if (!updated) throw new NotFoundException('Estabelecimento não encontrado.');
-      return { restaurantId, enabled: Boolean(updated.ifoodWidgetEnabled), merchantId: updated.ifoodWidgetMerchantId ?? '' };
+      return await this.restaurants.db.transaction(async session => {
+        const updated = await this.restaurants.findOneAndUpdate(
+          { _id: restaurantId, ifoodRevision: expected },
+          {
+            $set: {
+              ifoodWidgetEnabled: enabled, ifoodUpdatedAt: new Date(), ifoodUpdatedBy: updatedBy,
+              ...(unlink ? {} : { ifoodWidgetMerchantId: normalized, ifoodStoreName: storeName }),
+            },
+            $inc: { ifoodRevision: 1 },
+            ...(unlink ? { $unset: { ifoodWidgetMerchantId: 1, ifoodStoreName: 1 } } : {}),
+          },
+          { new: true, runValidators: true, session },
+        ).select(ifoodFields).lean();
+        if (!updated) throw new ConflictException(ifoodConflict);
+        const binding = ifoodBinding(updated);
+        await this.audits.create([{
+          actorId: updatedBy, action: unlink ? 'IFOOD_MERCHANT_UNLINKED' : 'IFOOD_MERCHANT_UPDATED',
+          targetType: 'Restaurant', targetId: updated._id, metadata: binding,
+        }], { session });
+        return { restaurantId, ...binding };
+      });
     } catch (error) {
       if ((error as { code?: number }).code === 11000) {
         throw new ConflictException('Esse estabelecimento do iFood já está vinculado a outra loja do Menu Flow.');

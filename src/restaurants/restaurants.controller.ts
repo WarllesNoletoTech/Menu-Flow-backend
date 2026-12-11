@@ -1,10 +1,10 @@
 import { Body, Controller, Delete, Get, Header, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsMongoId, IsNumber, IsOptional, IsString, IsUrl, Matches, Max, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsMongoId, IsNumber, IsOptional, IsString, IsUrl, Matches, Max, MaxLength, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
-import { DeliveryCoverageType } from '../common/schemas';
+import { DeliveryCoverageType, IFOOD_UUID } from '../common/schemas';
 import { TenantGuard } from '../common/tenant.guard';
 import { DevelopmentFeeMode } from './restaurant-development-settings.schema';
 import { RestaurantsService } from './restaurants.service';
@@ -52,7 +52,21 @@ class UpdateDevelopmentSettingsDto {
   @IsBoolean() aiEnabled!: boolean;
 }
 class RappidexIntegrationDto { @IsBoolean() enabled!: boolean; }
-class IfoodWidgetIntegrationDto { @IsBoolean() enabled!: boolean; @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) merchantId?: string; }
+class IfoodUpdateDto {
+  @IsBoolean() enabled!: boolean;
+  @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER - 1) revision!: number;
+}
+class IfoodWidgetConfigDto extends IfoodUpdateDto {
+  @IsString() @Matches(IFOOD_UUID, { message: 'Informe um Widget ID válido.' }) widgetId!: string;
+  @IsString() @Matches(/\S/) @MaxLength(120) name!: string;
+}
+class IfoodWidgetIntegrationDto extends IfoodUpdateDto {
+  @ValidateIf((_, value) => value !== undefined) @IsBoolean() unlink?: boolean;
+  @ValidateIf((dto, value) => dto.unlink !== true || value !== undefined)
+  @IsString() @Matches(IFOOD_UUID, { message: 'Informe um Merchant ID válido.' }) merchantId?: string;
+  @ValidateIf((dto, value) => dto.unlink !== true || value !== undefined)
+  @IsString() @Matches(/\S/) @MaxLength(120) storeName?: string;
+}
 class DeliveryZoneDto { @IsOptional() @IsMongoId() id?: string; @IsEnum(DeliveryCoverageType) coverageType!: DeliveryCoverageType; @IsOptional() @IsString() @MinLength(1) name?: string; @IsNumber() @Min(0) fee!: number; @IsOptional() @IsBoolean() active?: boolean; }
 class PaymentMethodDto { @IsIn(['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD']) method!: string; @IsString() @MinLength(1) name!: string; @IsBoolean() active!: boolean; }
 class BusinessPeriodDto { @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) openTime!: string; @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) closeTime!: string; }
@@ -81,11 +95,29 @@ export class RestaurantsController {
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
   @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
   @Get('integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
   ifoodWidgetIntegrations() { return this.restaurants.ifoodWidgetIntegrations(); }
-  @Patch(':restaurantId/integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
-  updateIfoodWidgetIntegration(@Param('restaurantId') id: string, @Body() body: IfoodWidgetIntegrationDto) {
-    return this.restaurants.updateIfoodWidgetIntegration(id, body.enabled, body.merchantId);
+
+  @Get('integrations/ifood-widget/config') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  async ifoodWidgetConfig() { return { config: await this.restaurants.ifoodWidgetConfig() }; }
+
+  @Patch('integrations/ifood-widget/config') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  updateIfoodWidgetConfig(@Body() body: IfoodWidgetConfigDto, @Req() req: { user: { sub: string } }) {
+    return this.restaurants.updateIfoodWidgetConfig(body, req.user.sub);
   }
+
+  @Patch(':restaurantId/integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  updateIfoodWidgetIntegration(@Param('restaurantId') id: string, @Body() body: IfoodWidgetIntegrationDto, @Req() req: { user: { sub: string } }) {
+    return this.restaurants.updateIfoodWidgetIntegration(id, body, req.user.sub);
+  }
+
+  @Get('me/ifood-widget') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  myIfoodWidget(@Req() req: { user: { restaurantId: string } }) {
+    return this.restaurants.myIfoodWidget(req.user.restaurantId);
+  }
+
   @Get('me') @Header('Cache-Control', 'no-store, private') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   mine(@Req() request: { user: { restaurantId: string } }): Promise<Record<string, unknown>> { return this.restaurants.ownerDetail(request.user.restaurantId); }
   @Get('my-context') @Roles(Role.RESTAURANT_ADMIN, Role.EMPLOYEE) @UseGuards(JwtGuard, RolesGuard)

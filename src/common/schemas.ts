@@ -40,6 +40,20 @@ export type HomeBannerDocument = HydratedDocument<HomeBanner>;
 export const HomeBannerSchema = SchemaFactory.createForClass(HomeBanner);
 HomeBannerSchema.index({ active: 1, sortOrder: 1, createdAt: 1 });
 
+export const IFOOD_UUID = /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+// One platform setting. Merchant bindings stay exclusively on Restaurant.
+@Schema({ timestamps: true })
+export class IfoodWidgetConfig {
+  @Prop({ required: true, enum: ["global"], unique: true }) key!: string;
+  @Prop({ required: true, trim: true, maxlength: 120 }) name!: string;
+  @Prop({ required: true, match: IFOOD_UUID, lowercase: true }) widgetId!: string;
+  @Prop({ required: true }) enabled!: boolean;
+  @Prop({ required: true, min: 1 }) revision!: number;
+  @Prop({ required: true, type: Types.ObjectId, ref: "User" }) updatedBy!: Types.ObjectId;
+}
+export const IfoodWidgetConfigSchema = SchemaFactory.createForClass(IfoodWidgetConfig);
+
 @Schema({ timestamps: true })
 export class Restaurant {
   @Prop({ required: true, trim: true }) name!: string;
@@ -64,9 +78,13 @@ export class Restaurant {
   @Prop() pickupInstructions?: string;
   // Optional merchant binding for the official iFood Widget (chat/notifications).
   // Separate from Order API authorization and the Rappidex Logistics integration.
-  @Prop({ trim: true, lowercase: true, match: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i })
+  @Prop({ trim: true, lowercase: true, match: IFOOD_UUID, select: false })
   ifoodWidgetMerchantId?: string;
-  @Prop({ default: false }) ifoodWidgetEnabled?: boolean;
+  @Prop({ default: false, select: false }) ifoodWidgetEnabled?: boolean;
+  @Prop({ trim: true, maxlength: 120, select: false }) ifoodStoreName?: string;
+  @Prop({ select: false }) ifoodUpdatedAt?: Date;
+  @Prop({ type: Types.ObjectId, ref: "User", select: false }) ifoodUpdatedBy?: Types.ObjectId;
+  @Prop({ min: 0, select: false }) ifoodRevision?: number;
   @Prop({ enum: EstablishmentType, default: EstablishmentType.RESTAURANT })
   establishmentType!: EstablishmentType;
   @Prop({ type: Types.ObjectId, ref: "EstablishmentTypeDefinition", index: true })

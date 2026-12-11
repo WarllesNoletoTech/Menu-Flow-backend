@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
-import { AuditLog, AuditLogSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableSession, TableSessionSchema } from '../common/schemas';
+import { AuditLog, AuditLogSchema, IfoodWidgetConfig, IfoodWidgetConfigSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableSession, TableSessionSchema } from '../common/schemas';
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 import { LocationsModule } from '../locations/locations.module';
 import { MerchantOverviewController, MerchantOverviewService } from './merchant-overview';
@@ -11,6 +11,7 @@ import { RestaurantsService } from './restaurants.service';
 
 @Module({
   imports: [AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+    { name: IfoodWidgetConfig.name, schema: IfoodWidgetConfigSchema },
     { name: Restaurant.name, schema: RestaurantSchema },
     { name: EstablishmentTypeDefinition.name, schema: EstablishmentTypeDefinitionSchema },
     { name: RestaurantSettings.name, schema: RestaurantSettingsSchema },

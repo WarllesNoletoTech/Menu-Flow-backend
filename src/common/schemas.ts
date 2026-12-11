@@ -62,6 +62,11 @@ export class Restaurant {
   @Prop() instagram?: string;
   @Prop({ match: /^https:\/\//i }) mapUrl?: string;
   @Prop() pickupInstructions?: string;
+  // Optional merchant binding for the official iFood Widget (chat/notifications).
+  // Separate from Order API authorization and the Rappidex Logistics integration.
+  @Prop({ trim: true, lowercase: true, match: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i })
+  ifoodWidgetMerchantId?: string;
+  @Prop({ default: false }) ifoodWidgetEnabled?: boolean;
   @Prop({ enum: EstablishmentType, default: EstablishmentType.RESTAURANT })
   establishmentType!: EstablishmentType;
   @Prop({ type: Types.ObjectId, ref: "EstablishmentTypeDefinition", index: true })
@@ -78,6 +83,11 @@ export class Restaurant {
 }
 export type RestaurantDocument = HydratedDocument<Restaurant>;
 export const RestaurantSchema = SchemaFactory.createForClass(Restaurant);
+// Never link a single iFood merchant to two Menu Flow tenants.
+RestaurantSchema.index(
+  { ifoodWidgetMerchantId: 1 },
+  { unique: true, partialFilterExpression: { ifoodWidgetMerchantId: { $type: 'string' } } },
+);
 RestaurantSchema.index({
   blocked: 1,
   city: 1,

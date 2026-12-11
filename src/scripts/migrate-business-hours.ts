@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import 'dotenv/config';
 import mongoose, { Types } from 'mongoose';
 
@@ -7,7 +8,7 @@ async function migrate() {
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) throw new Error('MONGODB_URI must be configured');
   const apply = process.argv.includes('--apply');
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 });
+  await mongoose.connect(assertSafeMongoUri(uri), { serverSelectionTimeoutMS: 10_000 });
   const db = mongoose.connection.db;
   if (!db) throw new Error('MongoDB connection unavailable');
   const restaurants = db.collection('restaurants');

@@ -1,10 +1,11 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import mongoose from 'mongoose';
 
 async function main() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error('MONGODB_URI is required');
   const apply = process.argv.includes('--apply');
-  await mongoose.connect(uri);
+  await mongoose.connect(assertSafeMongoUri(uri));
   const collection = mongoose.connection.collection('deliveryzones');
 
   // Lowercase "todos" was the exact sentinel emitted by the legacy setup. We do

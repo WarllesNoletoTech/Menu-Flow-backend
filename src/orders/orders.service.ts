@@ -1,3 +1,4 @@
+import { checkoutFingerprint } from './checkout-fingerprint';
 import { markCheckoutPrewriteRejection } from './checkout-prewrite';
 import { PrinterService } from '../printer/printer.service';
 import { safeDeliveryMap } from '../common/delivery-map';
@@ -493,8 +494,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       idempotencyKey,
       customerId: authenticatedCustomerId ? { $in: [authenticatedCustomerId, authenticatedCustomerId.toHexString()] } : null,
     } : undefined;
+    const fingerprint = idempotencyKey ? checkoutFingerprint(input, source) : undefined;
     if (retryFilter) {
-      const existing = await this.orders.findOne(retryFilter).lean();
+      const existing = await this.orders.findOne(retryFilter).select('+checkoutRequestFingerprint').lean();
       if (existing) {
         this.assertCheckoutRetry(existing, input, source);
         const restaurant = await this.restaurants.findById(rid).lean();
@@ -546,6 +548,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
             restaurantId: rid,
             ...(authenticatedCustomerId ? { customerId: authenticatedCustomerId } : {}),
             idempotencyKey,
+            ...(fingerprint ? { checkoutRequestFingerprint: fingerprint } : {}),
             publicToken,
             orderNumber: await this.newOrderNumber(),
             customerName: input.customerName.trim(),
@@ -622,7 +625,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       const mongoError = error as { code?: number; keyPattern?: Record<string, number> };
       if (retryFilter && (mongoError.code === 11000 || error instanceof CheckoutCouponUnavailableException)) {
-        const existing = await this.orders.findOne(retryFilter).lean();
+        const existing = await this.orders.findOne(retryFilter).select('+checkoutRequestFingerprint').lean();
         if (existing) {
           this.assertCheckoutRetry(existing, input, source);
           const restaurant = await this.restaurants.findById(rid).lean();
@@ -631,7 +634,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           return this.checkoutResponse(existing, restaurant);
         }
         if (mongoError.keyPattern?.idempotencyKey === 1)
-          throw new ConflictException("Esta chave de confirmação já está em uso.");
+          throw new ConflictException({ code: 'CHECKOUT_KEY_CONFLICT', message: 'Esta chave já está associada a uma confirmação anterior. Verifique se o pedido foi registrado antes de iniciar outro.' });
       }
       throw error;
     }
@@ -778,13 +781,19 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     }).catch(() => undefined);
   }
 
-  list(restaurantId: string) {
+  async list(restaurantId: string) {
     const rid = this.objectId(restaurantId, "Estabelecimento inválido.");
-    return this.orders
-      .find({ restaurantId: rid })
-      .sort({ createdAt: -1 })
-      .limit(200)
-      .lean();
+    const terminal = ['COMPLETED', 'REJECTED', 'CANCELLED'];
+    const [active, recentHistory] = await Promise.all([
+      this.orders.find({ restaurantId: rid, status: { $nin: terminal } }).sort({ createdAt: -1, _id: -1 }).lean(),
+      this.orders.find({ restaurantId: rid, status: { $in: terminal } }).sort({ createdAt: -1, _id: -1 }).limit(200).lean(),
+    ]);
+    // Preserve the legacy array contract and prioritize the complete operational queue.
+    const activeIds = new Set(active.map(order => String(order._id)));
+    return [...active, ...recentHistory.filter(order => !activeIds.has(String(order._id)))];
+  }
+  async listEmployeeGrouped(restaurantId: string, group: string, page = 1, limit = 25) {
+    return this.listGrouped(restaurantId, group, page, limit);
   }
   async listGrouped(restaurantId: string, group: string, requestedPage = 1, requestedLimit = 10, startDate?: string, endDate?: string) {
     const rid = this.objectId(restaurantId, "Estabelecimento inválido.");
@@ -796,7 +805,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const base = { restaurantId: rid };
     const filter = this.groupFilter(base, group, range);
     const [items, total, pending, inProgress, completed, cancelled] = await Promise.all([
-      this.orders.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      this.orders.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean(),
       this.orders.countDocuments(filter),
       this.orders.countDocuments(this.groupFilter(base, 'pending', range)),
       this.orders.countDocuments(this.groupFilter(base, 'in_progress', range)),
@@ -1007,10 +1016,23 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     if (status === "ACCEPTED") {
       order.acceptedAt = now;
       order.acceptedBy = actor;
+      if (order.fulfillment === "DELIVERY" && !order.rappidexDeliveryId &&
+          (!order.rappidexSyncStatus || order.rappidexSyncStatus === "WAITING_ACCEPTANCE")) {
+        order.rappidexSyncRequested = true;
+        order.rappidexSyncStatus = "PENDING";
+        order.rappidexSyncNextAttemptAt = now;
+      }
       if (order.fulfillment !== "TABLE" && this.printer) order.printerAutoPending = true;
     }
     if (status === "PREPARING") order.preparingAt = now;
-    if (status === "READY") order.readyAt = now;
+    if (status === "READY") {
+      order.readyAt = now;
+      if (order.fulfillment === "DELIVERY" && (order.rappidexDeliveryId || order.rappidexSyncRequested) &&
+          !order.rappidexCancelRequested && (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO')) {
+        order.rappidexReleaseRequested = true;
+        order.rappidexReleaseNextAttemptAt = now;
+      }
+    }
     if (status === "DELIVERED_TO_TABLE") order.deliveredToTableAt = now;
     if (status === "OUT_FOR_DELIVERY") order.outForDeliveryAt = now;
     if (status === "COMPLETED") {
@@ -1025,6 +1047,12 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     if (status === "CANCELLED") {
       order.cancelledAt = now;
       order.cancellationReason = reason?.trim();
+      if (order.fulfillment === 'DELIVERY' && !hasRappidexDelivery &&
+          (order.rappidexSyncRequested || order.rappidexLastAttemptAt) &&
+          ['PENDING', 'FAILED', 'CANCEL_PENDING'].includes(order.rappidexSyncStatus ?? '')) {
+        order.rappidexCancelRequested = true;
+        order.rappidexCancelNextAttemptAt = now;
+      }
     }
     try {
       await order.save(mongoSession ? { session: mongoSession } : undefined);
@@ -1146,9 +1174,10 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       return { productId: product._id, productName: product.name, unitPrice: unitPriceCents / 100, unitPriceCents, quantity: item.quantity, addons: pricedAddons, observation: item.observation?.trim(), productionSector: sectorByCategory.get(product.categoryId.toString()) ?? 'KITCHEN' };
     });
   }
-  private assertCheckoutRetry(order: { checkoutSource?: string; phone?: string }, input: CheckoutInput, source: CheckoutSource) {
-    if ((order.checkoutSource ?? "WEB") !== source || order.phone?.trim() !== input.phone?.trim())
-      throw new ConflictException("Esta chave de confirmação já está em uso.");
+  private assertCheckoutRetry(order: { checkoutSource?: string; phone?: string; checkoutRequestFingerprint?: string }, input: CheckoutInput, source: CheckoutSource) {
+    if ((order.checkoutSource ?? "WEB") !== source || order.phone?.trim() !== input.phone?.trim() ||
+      !order.checkoutRequestFingerprint || order.checkoutRequestFingerprint !== checkoutFingerprint(input, source))
+      throw new ConflictException({ code: 'CHECKOUT_KEY_CONFLICT', message: 'Esta chave já está associada a uma confirmação anterior. Verifique se o pedido foi registrado antes de iniciar outro.' });
   }
   private checkoutResponse(order: any, restaurant: Restaurant) {
     const trackingUrl = `/acompanhar/${encodeURIComponent(order.orderNumber)}?token=${encodeURIComponent(order.publicToken)}`;
@@ -1161,8 +1190,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       restaurant,
       `${frontend}${trackingUrl}`,
     );
+    const { checkoutRequestFingerprint, ...safeOrder } = order;
     return {
-      ...order,
+      ...safeOrder,
       trackingUrl,
       whatsappUrl: buildWhatsAppUrl(restaurant.orderWhatsapp, whatsappMessage),
     };

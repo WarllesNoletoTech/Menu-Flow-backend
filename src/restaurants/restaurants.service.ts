@@ -243,7 +243,7 @@ export class RestaurantsService {
       changes.email = email;
     }
     if (input.password) changes.passwordHash = await bcrypt.hash(input.password, 12);
-    const updated = await this.users.findOneAndUpdate({ _id: user._id, restaurantId: new Types.ObjectId(restaurantId), role: user.role }, { $set: changes }, { new: true, runValidators: true }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions').lean();
+    const updated = await this.users.findOneAndUpdate({ _id: user._id, restaurantId: new Types.ObjectId(restaurantId), role: user.role }, { $set: changes, ...(input.password ? { $inc: { authVersion: 1 } } : {}) }, { new: true, runValidators: true }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions').lean();
     if (!updated) throw new NotFoundException('Usuário não encontrado.');
     return storeUserSummary(updated);
   }

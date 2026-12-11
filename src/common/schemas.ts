@@ -105,6 +105,7 @@ export class User {
   @Prop({ required: true, lowercase: true, trim: true, unique: true })
   email!: string;
   @Prop({ required: true, select: false }) passwordHash!: string;
+  @Prop({ default: 0, min: 0, validate: Number.isSafeInteger, select: false }) authVersion?: number;
   @Prop({ required: true }) name!: string;
   @Prop() phone?: string;
   @Prop({ match: /^55\d{10,11}$/ }) reportWhatsapp?: string;
@@ -291,6 +292,7 @@ export class Order {
   @Prop({ index: true, sparse: true, unique: true }) publicToken?: string;
   @Prop({ index: true, sparse: true, unique: true }) idempotencyKey?: string;
   @Prop({ select: false }) tableRequestFingerprint?: string;
+  @Prop({ select: false }) checkoutRequestFingerprint?: string;
   @Prop({ required: true }) customerName!: string;
   @Prop({ required: true }) phone!: string;
   @Prop({ enum: ["DELIVERY", "PICKUP", "TABLE"], required: true }) fulfillment!: string;
@@ -367,6 +369,7 @@ export class Order {
   @Prop({ default: false, index: true }) rappidexSyncRequested?: boolean;
   @Prop({ trim: true }) rappidexSyncStatus?: string;
   @Prop({ min: 0, default: 0 }) rappidexSyncAttempts?: number;
+  @Prop() rappidexSyncNextAttemptAt?: Date;
   @Prop({ trim: true }) rappidexDeliveryId?: string;
   @Prop({ trim: true }) rappidexStatus?: string;
   @Prop({ trim: true }) rappidexStatusLabel?: string;
@@ -377,6 +380,8 @@ export class Order {
   @Prop() rappidexArrivalAt?: Date;
   @Prop() rappidexSyncError?: string;
   @Prop({ default: false, index: true }) rappidexReleaseRequested?: boolean;
+  @Prop() rappidexReleaseNextAttemptAt?: Date;
+  @Prop({ min: 0, default: 0 }) rappidexReleaseAttempts?: number;
   @Prop({ default: false, index: true }) rappidexCancelRequested?: boolean;
   @Prop() rappidexCancelNextAttemptAt?: Date;
   @Prop({ min: 0 }) rappidexCancelAttempts?: number;
@@ -396,7 +401,10 @@ OrderSchema.index({ customerId: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, tableSessionId: 1, createdAt: 1 });
 OrderSchema.index({ restaurantId: 1, printerAutoRetryAt: 1, createdAt: 1 }, { partialFilterExpression: { printerAutoPending: true } });
 OrderSchema.index({ rappidexSyncRequested: 1, rappidexSyncStatus: 1, createdAt: 1 });
+OrderSchema.index({ rappidexSyncNextAttemptAt: 1, createdAt: 1 }, { partialFilterExpression: { rappidexSyncRequested: true } });
+OrderSchema.index({ fulfillment: 1, rappidexSyncStatus: 1, status: 1, createdAt: 1 });
 OrderSchema.index({ rappidexReleaseRequested: 1, createdAt: 1 });
+OrderSchema.index({ rappidexReleaseNextAttemptAt: 1, createdAt: 1 }, { partialFilterExpression: { rappidexReleaseRequested: true } });
 OrderSchema.index({ rappidexCancelRequested: 1, rappidexCancelNextAttemptAt: 1, createdAt: 1 });
 OrderSchema.pre("validate", function backfillLegacyMoney() {
   const order = this as unknown as Record<string, unknown>;

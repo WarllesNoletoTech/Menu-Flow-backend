@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import { connect, connection } from 'mongoose';
 import { expirableMessageStatuses, messageRetention } from '../whatsapp/whatsapp-queue';
 
@@ -6,7 +7,7 @@ async function main() {
   const uri=process.env.MONGODB_URI;
   if(!uri)throw new Error('Configure MONGODB_URI para a base que será revisada.');
   const apply=process.argv.includes('--apply');
-  await connect(uri,{serverSelectionTimeoutMS:10_000});
+  await connect(assertSafeMongoUri(uri),{serverSelectionTimeoutMS:10_000});
   const messages=connection.collection('whatsappmessages');
   const indexes=await messages.indexes();
   const legacy=indexes.filter(index=>index.key.createdAt===1&&Object.keys(index.key).length===1&&typeof index.expireAfterSeconds==='number');

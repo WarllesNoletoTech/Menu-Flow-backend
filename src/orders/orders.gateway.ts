@@ -6,7 +6,7 @@ import { corsOptions } from '../common/cors';
 import { AuthService } from '../auth/auth.service';
 import { monitorSocketSession } from './socket-session';
 
-type Claim = { sub: string; role: Role; restaurantId?: string; exp?: number };
+type Claim = { sub: string; role: Role; restaurantId?: string; exp?: number; authVersion?: number };
 
 @WebSocketGateway({ cors: corsOptions() })
 export class OrdersGateway implements OnGatewayConnection {
@@ -20,7 +20,7 @@ export class OrdersGateway implements OnGatewayConnection {
       const claim = await this.jwt.verifyAsync<Claim>(token);
       if (!/^[a-f0-9]{24}$/i.test(claim.sub || '') || !Object.values(Role).includes(claim.role) || !Number.isFinite(claim.exp) || claim.exp! * 1000 <= Date.now()) throw new Error('Invalid identity');
       const verifyMembership = async () => {
-        const user = await this.auth.profile(claim.sub);
+        const user = await this.auth.profile(claim.sub, claim);
         if (user.role !== claim.role || user.restaurantId !== claim.restaurantId) throw new Error('Stale identity');
         return user;
       };

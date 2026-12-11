@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import mongoose, { Types } from 'mongoose';
 import { normalizeTypeName, typeSlug } from '../establishment-types/establishment-types.service';
 import { legacyStringToObjectId } from '../establishment-types/establishment-type-links';
@@ -8,7 +9,7 @@ async function run() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error('MONGODB_URI is required');
   const apply = process.argv.includes('--apply');
-  await mongoose.connect(uri);
+  await mongoose.connect(assertSafeMongoUri(uri));
   const db = mongoose.connection.db!;
   const restaurants = db.collection('restaurants');
   const types = db.collection('establishmenttypedefinitions');

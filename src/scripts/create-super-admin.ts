@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import * as bcrypt from 'bcrypt';
 import { createConnection, Model } from 'mongoose';
 import { Role } from '../common/roles';
@@ -59,7 +60,7 @@ async function main(): Promise<void> {
 
   try {
     input = readAdminInput();
-    mongoUri = requiredEnvironmentVariable('MONGODB_URI');
+    mongoUri = assertSafeMongoUri(requiredEnvironmentVariable('MONGODB_URI'));
   } catch (error: unknown) {
     console.error(error instanceof Error ? error.message : 'Invalid administrative account configuration.');
     process.exitCode = 1;

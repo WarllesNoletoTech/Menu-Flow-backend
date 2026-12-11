@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import 'dotenv/config';
 import mongoose, { Types } from 'mongoose';
 import { Role } from '../common/roles';
@@ -18,7 +19,7 @@ export type RawRestaurant = { _id: Types.ObjectId; name?: unknown; tradeName?: u
 export async function openLegacyCollections() {
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) throw new Error('MONGODB_URI deve estar configurada.');
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 });
+  await mongoose.connect(assertSafeMongoUri(uri), { serverSelectionTimeoutMS: 10_000 });
   return {
     users: mongoose.connection.collection<RawUser>('users'),
     restaurants: mongoose.connection.collection<RawRestaurant>('restaurants'),

@@ -107,54 +107,54 @@ export class TablesService {
     this.assertOwner(actor);
     const rid = this.rid(actor);
     const tid = this.oid(tableId, 'Mesa não encontrada.');
-    if (input.active === false && await this.sessions.exists({ restaurantId: rid, tableIds: tid, status: { $ne: 'CLOSED' } })) {
-      throw new ConflictException('Feche a comanda desta mesa antes de desativá-la.');
-    }
-    const table = await this.tables.findOneAndUpdate(
-      { _id: tid, restaurantId: rid },
-      { $set: input },
-      { new: true, runValidators: true },
-    ).lean();
-    if (!table) throw new NotFoundException('Mesa não encontrada.');
-    return table;
+    return this.sessions.db.transaction(async (mongoSession) => {
+      const table = await this.lockTable(rid, tid, mongoSession, false);
+      if (input.active === false && await this.sessions.exists({ restaurantId: rid, tableIds: tid, status: { $ne: 'CLOSED' } }).session(mongoSession)) {
+        throw new ConflictException('Feche a comanda desta mesa antes de desativá-la.');
+      }
+      table.set(input);
+      await table.save({ session: mongoSession });
+      return table.toObject();
+    });
   }
 
   async open(actor: TableActor, tableId: string, input: { customerName?: string; peopleCount?: number; waiterId?: string }) {
     await this.assertPermission(actor, 'TABLES_OPEN');
     const rid = this.rid(actor);
     await this.assertEnabled(rid);
-    const table = await this.tables.findOne({ _id: this.oid(tableId, 'Mesa não encontrada.'), restaurantId: rid, active: true }).lean();
-    if (!table) throw new NotFoundException('Mesa não encontrada ou desativada.');
-    if (await this.sessions.exists({ restaurantId: rid, tableIds: table._id, status: { $ne: 'CLOSED' } })) throw new ConflictException('Esta mesa já possui uma comanda aberta.');
-    const waiterId = input.waiterId ? await this.validWaiter(rid, input.waiterId) : (actor.role === Role.EMPLOYEE ? this.oid(actor.sub, 'Funcionário inválido.') : undefined);
-    const settings = await this.settings.findOne({ restaurantId: rid }).lean();
-    let session;
+    const tid = this.oid(tableId, 'Mesa não encontrada.');
     try {
-      session = await this.sessions.create({
-        restaurantId: rid,
-        primaryTableId: table._id,
-        tableIds: [table._id],
-        status: 'OPEN',
-        active: true,
-        openedBy: this.oid(actor.sub, 'Responsável inválido.'),
-        waiterId,
-        customerName: input.customerName?.trim() || undefined,
-        peopleCount: input.peopleCount ?? 1,
-        serviceFeePercent: settings?.serviceFeePercent ?? 10,
-        subtotalCents: 0,
-        serviceFeeCents: 0,
-        discountCents: 0,
-        totalCents: 0,
-        paidCents: 0,
-        balanceCents: 0,
-        openedAt: new Date(),
+      const sessionId = await this.sessions.db.transaction(async (mongoSession) => {
+        const table = await this.lockTable(rid, tid, mongoSession);
+        if (await this.sessions.exists({ restaurantId: rid, tableIds: table._id, status: { $ne: 'CLOSED' } }).session(mongoSession)) throw new ConflictException('Esta mesa já possui uma comanda aberta.');
+        const waiterId = input.waiterId ? await this.validWaiter(rid, input.waiterId, mongoSession) : (actor.role === Role.EMPLOYEE ? this.oid(actor.sub, 'Funcionário inválido.') : undefined);
+        const settings = await this.settings.findOne({ restaurantId: rid }).session(mongoSession).lean();
+        const [session] = await this.sessions.create([{
+          restaurantId: rid, primaryTableId: table._id, tableIds: [table._id],
+          status: 'OPEN', active: true, openedBy: this.oid(actor.sub, 'Responsável inválido.'),
+          waiterId, customerName: input.customerName?.trim() || undefined, peopleCount: input.peopleCount ?? 1,
+          serviceFeePercent: settings?.serviceFeePercent ?? 10, subtotalCents: 0,
+          serviceFeeCents: 0, discountCents: 0, totalCents: 0, paidCents: 0, balanceCents: 0, openedAt: new Date(),
+        }], { session: mongoSession });
+        await this.event(actor, session._id, 'TABLE_OPENED', table._id, { tableName: table.name, peopleCount: session.peopleCount, customerName: session.customerName }, mongoSession);
+        return session._id.toString();
       });
+      return this.session(actor, sessionId);
     } catch (error) {
       if ((error as { code?: number }).code === 11000) throw new ConflictException('Esta mesa acabou de ser aberta por outro usuário. Atualize a tela.');
       throw error;
     }
-    await this.event(actor, session._id, 'TABLE_OPENED', table._id, { tableName: table.name, peopleCount: session.peopleCount, customerName: session.customerName });
-    return this.session(actor, session._id.toString());
+  }
+
+  // Touch the table in the same transaction as opening, transferring, merging or
+  // disabling it; a snapshot-only read would allow concurrent deactivation.
+  private async lockTable(rid: Types.ObjectId, tableId: Types.ObjectId, mongoSession: ClientSession, requireActive = true) {
+    const table = await this.tables.findOneAndUpdate(
+      { _id: tableId, restaurantId: rid, ...(requireActive ? { active: true } : {}) },
+      { $inc: { __v: 1 } }, { new: true, session: mongoSession, timestamps: false },
+    );
+    if (!table) throw new NotFoundException('Mesa não encontrada ou desativada.');
+    return table;
   }
 
   async session(actor: TableActor, sessionId: string) {
@@ -555,55 +555,64 @@ export class TablesService {
   async changeWaiter(actor: TableActor, sessionId: string, waiterId: string) {
     await this.assertPermission(actor, 'TABLES_TRANSFER');
     const rid = this.rid(actor);
-    const session = await this.activeSession(rid, sessionId);
-    const waiter = await this.validWaiter(rid, waiterId);
-    const previous = session.waiterId?.toString();
-    session.waiterId = waiter;
-    await session.save();
-    await this.orders.updateMany({ restaurantId: rid, tableSessionId: session._id, status: { $nin: ['COMPLETED', 'REJECTED', 'CANCELLED'] } }, { $set: { waiterId: waiter } });
-    await this.event(actor, session._id, 'WAITER_CHANGED', session.primaryTableId, { previousWaiterId: previous, waiterId });
+    await this.sessions.db.transaction(async (mongoSession) => {
+      const session = await this.lockActiveSession(rid, sessionId, mongoSession);
+      const waiter = await this.validWaiter(rid, waiterId, mongoSession);
+      const previous = session.waiterId?.toString();
+      session.waiterId = waiter;
+      await session.save({ session: mongoSession });
+      await this.orders.updateMany({ restaurantId: rid, tableSessionId: session._id, status: { $nin: ['COMPLETED', 'REJECTED', 'CANCELLED'] } }, { $set: { waiterId: waiter }, $inc: { __v: 1 } }, { session: mongoSession });
+      await this.event(actor, session._id, 'WAITER_CHANGED', session.primaryTableId, { previousWaiterId: previous, waiterId }, mongoSession);
+    });
     return this.session(actor, sessionId);
   }
 
   async transfer(actor: TableActor, sessionId: string, fromTableId: string, toTableId: string) {
     await this.assertPermission(actor, 'TABLES_TRANSFER');
     const rid = this.rid(actor);
-    const session = await this.activeSession(rid, sessionId);
     const from = this.oid(fromTableId, 'Mesa de origem inválida.');
     const to = this.oid(toTableId, 'Mesa de destino inválida.');
-    if (!session.tableIds.some((id) => id.toString() === from.toString())) throw new BadRequestException('A mesa de origem não pertence a esta comanda.');
-    const target = await this.tables.findOne({ _id: to, restaurantId: rid, active: true }).lean();
-    if (!target) throw new NotFoundException('Mesa de destino não encontrada.');
-    if (await this.sessions.exists({ _id: { $ne: session._id }, restaurantId: rid, tableIds: to, status: { $ne: 'CLOSED' } })) throw new ConflictException('A mesa de destino já está ocupada.');
-    session.tableIds = session.tableIds.map((id) => id.toString() === from.toString() ? to : id);
-    if (session.primaryTableId.toString() === from.toString()) session.primaryTableId = to;
-    try { await session.save(); }
-    catch (error) {
+    if (from.equals(to)) throw new BadRequestException('Escolha uma mesa de destino diferente da origem.');
+    try {
+      await this.sessions.db.transaction(async (mongoSession) => {
+        const session = await this.lockActiveSession(rid, sessionId, mongoSession);
+        if (!session.tableIds.some(id => id.equals(from))) throw new BadRequestException('A mesa de origem não pertence a esta comanda.');
+        if (session.tableIds.some(id => id.equals(to))) throw new ConflictException('A mesa de destino já pertence a esta comanda.');
+        const target = await this.lockTable(rid, to, mongoSession);
+        if (await this.sessions.exists({ _id: { $ne: session._id }, restaurantId: rid, tableIds: to, status: { $ne: 'CLOSED' } }).session(mongoSession)) throw new ConflictException('A mesa de destino já está ocupada.');
+        session.tableIds = [...new Set(session.tableIds.map(id => id.equals(from) ? to.toString() : id.toString()))].map(id => new Types.ObjectId(id));
+        if (session.primaryTableId.equals(from)) session.primaryTableId = to;
+        await session.save({ session: mongoSession });
+        await this.orders.updateMany({ restaurantId: rid, tableSessionId: session._id, tableId: from }, { $set: { tableId: to, customerName: target.name }, $inc: { __v: 1 } }, { session: mongoSession });
+        await this.event(actor, session._id, 'TABLE_TRANSFERRED', to, { fromTableId, toTableId }, mongoSession);
+      });
+    } catch (error) {
       if ((error as { code?: number }).code === 11000) throw new ConflictException('A mesa de destino acabou de ser ocupada por outra comanda. Atualize a tela.');
       throw error;
     }
-    await this.orders.updateMany({ restaurantId: rid, tableSessionId: session._id, tableId: from }, { $set: { tableId: to } });
-    await this.event(actor, session._id, 'TABLE_TRANSFERRED', to, { fromTableId, toTableId });
     return this.session(actor, sessionId);
   }
 
   async merge(actor: TableActor, sessionId: string, tableIds: string[]) {
     await this.assertPermission(actor, 'TABLES_TRANSFER');
     const rid = this.rid(actor);
-    const session = await this.activeSession(rid, sessionId);
-    const ids = [...new Set(tableIds)].map((id) => this.oid(id, 'Mesa inválida.'));
-    const owned = await this.tables.find({ _id: { $in: ids }, restaurantId: rid, active: true }).select('_id').lean();
-    if (owned.length !== ids.length) throw new NotFoundException('Uma ou mais mesas não foram encontradas.');
-    if (await this.sessions.exists({ _id: { $ne: session._id }, restaurantId: rid, tableIds: { $in: ids }, status: { $ne: 'CLOSED' } })) throw new ConflictException('Uma das mesas já está ocupada.');
-    const current = new Set(session.tableIds.map((id) => id.toString()));
-    for (const id of ids) current.add(id.toString());
-    session.tableIds = [...current].map((id) => new Types.ObjectId(id));
-    try { await session.save(); }
-    catch (error) {
+    const ids = [...new Set(tableIds.map(id => this.oid(id, 'Mesa inválida.').toString()))].map(id => new Types.ObjectId(id));
+    try {
+      await this.sessions.db.transaction(async (mongoSession) => {
+        const session = await this.lockActiveSession(rid, sessionId, mongoSession);
+        // Stable acquisition order when several tables are merged concurrently.
+        for (const id of [...ids].sort((a, b) => a.toString().localeCompare(b.toString()))) await this.lockTable(rid, id, mongoSession);
+        if (await this.sessions.exists({ _id: { $ne: session._id }, restaurantId: rid, tableIds: { $in: ids }, status: { $ne: 'CLOSED' } }).session(mongoSession)) throw new ConflictException('Uma das mesas já está ocupada.');
+        const current = new Set(session.tableIds.map(id => id.toString()));
+        for (const id of ids) current.add(id.toString());
+        session.tableIds = [...current].map(id => new Types.ObjectId(id));
+        await session.save({ session: mongoSession });
+        await this.event(actor, session._id, 'TABLES_MERGED', session.primaryTableId, { tableIds: ids.map(id => id.toString()) }, mongoSession);
+      });
+    } catch (error) {
       if ((error as { code?: number }).code === 11000) throw new ConflictException('Uma das mesas acabou de ser ocupada por outra comanda. Atualize a tela.');
       throw error;
     }
-    await this.event(actor, session._id, 'TABLES_MERGED', session.primaryTableId, { tableIds: ids.map((id) => id.toString()) });
     return this.session(actor, sessionId);
   }
 
@@ -710,9 +719,9 @@ export class TablesService {
     if (actor.role !== Role.RESTAURANT_ADMIN && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Somente o lojista pode gerenciar o cadastro de mesas.');
   }
 
-  private async validWaiter(rid: Types.ObjectId, waiterId: string) {
+  private async validWaiter(rid: Types.ObjectId, waiterId: string, mongoSession?: ClientSession) {
     const id = this.oid(waiterId, 'Garçom inválido.');
-    const waiter = await this.users.findOne({ _id: id, restaurantId: rid, role: Role.EMPLOYEE, active: true, deletedAt: null, permissions: 'TABLES_VIEW' }).select('_id employeePosition permissions').lean();
+    const waiter = await this.users.findOne({ _id: id, restaurantId: rid, role: Role.EMPLOYEE, active: true, deletedAt: null, permissions: 'TABLES_VIEW' }).session(mongoSession ?? null).select('_id employeePosition permissions').lean();
     if (!waiter) throw new NotFoundException('Garçom não encontrado neste estabelecimento.');
     return id;
   }

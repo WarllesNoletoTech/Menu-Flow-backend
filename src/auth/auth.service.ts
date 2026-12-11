@@ -7,6 +7,7 @@ import * as bcrypt from 'bcrypt';
 import { Model, Types } from 'mongoose';
 import { Role } from '../common/roles';
 import { Restaurant, User, UserDocument } from '../common/schemas';
+import { matchesSessionVersion } from './session-version';
 import { normalizeReportWhatsapp } from '../users/report-whatsapp';
 
 @Injectable()
@@ -48,9 +49,10 @@ export class AuthService implements OnModuleInit {
     return { id: user.id, name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, restaurantId: user.restaurantId?.toString(), employeePosition: user.employeePosition, permissions: user.permissions ?? [] };
   }
   async registerCustomer(name: string, email: string, password: string, phone: string) { await this.create(name, email, password, Role.CUSTOMER, undefined, phone); return this.login(email, password); }
-  async profile(id: string) {
-    const user = await this.users.findOne({ _id: id, $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }] }).lean();
-    if (!user || !user.active) throw new UnauthorizedException('Invalid credentials');
+  async profile(id: string, session?: { authVersion?: number }) {
+    const query = this.users.findOne({ _id: id, $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }] });
+    const user = await (session ? query.select('+authVersion') : query).lean();
+    if (!user || !user.active || (session && !matchesSessionVersion(session.authVersion, user.authVersion))) throw new UnauthorizedException('Invalid credentials');
     await this.validateMembership(user.role, user.restaurantId?.toString());
     return { id: user._id.toString(), name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, restaurantId: user.restaurantId?.toString(), employeePosition: user.employeePosition, permissions: user.permissions ?? [] };
   }
@@ -64,10 +66,10 @@ export class AuthService implements OnModuleInit {
     return this.profile(user.id);
   }
   async login(email: string, password: string) {
-    const user = await this.users.findOne({ email: email.trim().toLowerCase(), $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }] }).select('+passwordHash');
+    const user = await this.users.findOne({ email: email.trim().toLowerCase(), $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }] }).select('+passwordHash +authVersion');
     if (!user || !user.active || !(await bcrypt.compare(password, user.passwordHash))) throw new UnauthorizedException('Invalid credentials');
     await this.validateMembership(user.role, user.restaurantId?.toString());
-    const payload = { sub: user.id, role: user.role, ...(user.restaurantId ? { restaurantId: user.restaurantId.toString() } : {}) };
+    const payload = { sub: user.id, role: user.role, authVersion: user.authVersion ?? 0, ...(user.restaurantId ? { restaurantId: user.restaurantId.toString() } : {}) };
     // Cliente permanece conectado por mais tempo sem alterar a duração das
     // sessões administrativas/lojista. Pode ser sobrescrito por variável de ambiente.
     const customerExpiresIn = (this.config.get<string>('CUSTOMER_JWT_EXPIRES_IN') ?? '90d') as SignOptions['expiresIn'];

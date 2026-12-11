@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from '../common/mongo-uri-security';
 import { MongoClient, ObjectId } from 'mongodb';
 
 type Finding = { collection: string; id: string; issue: string; action: string };
@@ -6,7 +7,7 @@ async function main() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error('MONGODB_URI must be configured.');
   const apply = process.argv.includes('--apply');
-  const client = new MongoClient(uri);
+  const client = new MongoClient(assertSafeMongoUri(uri));
   await client.connect();
   try {
     const db = client.db();

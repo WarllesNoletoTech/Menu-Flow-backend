@@ -1,3 +1,4 @@
+import { assertSafeMongoUri } from './common/mongo-uri-security';
 import { MerchantToolsModule } from './merchant-tools/merchant-tools.module';
 import { SupportModule } from './support/support.module';
 import { WhatsappModule } from './whatsapp/whatsapp.module';
@@ -31,6 +32,8 @@ function validateEnvironment(environment: Record<string, unknown>) {
     }
   }
 
+  environment.MONGODB_URI = assertSafeMongoUri(environment.MONGODB_URI as string);
+
   if (environment.NODE_ENV === 'production' && (typeof environment.FRONTEND_URL !== 'string' || environment.FRONTEND_URL.trim() === '')) {
     throw new Error('FRONTEND_URL must be configured in production to restrict CORS.');
   }
@@ -39,7 +42,7 @@ function validateEnvironment(environment: Record<string, unknown>) {
 }
 
 @Module({
-  imports: [WhatsappModule, ConfigModule.forRoot({ isGlobal: true, cache: true, validate: validateEnvironment }), ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]), MongooseModule.forRootAsync({ inject: [ConfigService], useFactory: (config: ConfigService) => ({ uri: config.getOrThrow<string>('MONGODB_URI'), serverSelectionTimeoutMS: 10000, retryAttempts: 5, retryDelay: 1000 }) }), AuthModule, EstablishmentTypesModule, HomeBannersModule, RestaurantsModule, CatalogModule, NotificationsModule, OrdersModule, PrinterModule, CashRegisterModule, TablesModule, UsersModule, CustomersModule, LocationsModule, BillingModule, DevelopmentFeeModule, AdminAnalyticsModule, SupportModule, MerchantToolsModule],
+  imports: [WhatsappModule, ConfigModule.forRoot({ isGlobal: true, cache: true, validate: validateEnvironment }), ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]), MongooseModule.forRootAsync({ inject: [ConfigService], useFactory: (config: ConfigService) => ({ uri: assertSafeMongoUri(config.getOrThrow<string>('MONGODB_URI')), serverSelectionTimeoutMS: 10000, retryAttempts: 5, retryDelay: 1000 }) }), AuthModule, EstablishmentTypesModule, HomeBannersModule, RestaurantsModule, CatalogModule, NotificationsModule, OrdersModule, PrinterModule, CashRegisterModule, TablesModule, UsersModule, CustomersModule, LocationsModule, BillingModule, DevelopmentFeeModule, AdminAnalyticsModule, SupportModule, MerchantToolsModule],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

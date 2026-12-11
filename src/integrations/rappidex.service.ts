@@ -11,6 +11,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Order, Restaurant } from '../common/schemas';
 import { OrdersGateway } from '../orders/orders.gateway';
+import { rappidexDue, rappidexRetryDelayMs } from './rappidex-retry';
 import { RappidexArrivalNoticeService } from './rappidex-arrival-notice.service';
 
 type RappidexCreateResponse = {
@@ -86,6 +87,7 @@ const RAPPIDEX_STATUS_LABELS: Record<string, string> = {
 export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(RappidexIntegrationService.name);
   private retryTimer?: NodeJS.Timeout;
+  private retryRunning = false;
 
   constructor(
     @InjectModel(Order.name) private readonly orders: Model<Order>,
@@ -374,17 +376,19 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
         rappidexDeliveryId: { $in: [null, ''] },
         rappidexCancelRequested: { $ne: true },
-        rappidexSyncStatus: { $ne: 'CANCELLED' },
+        rappidexSyncRequested: { $ne: true },
+        rappidexSyncStatus: { $in: [null, 'WAITING_ACCEPTANCE'] },
       },
       {
         $set: {
           rappidexSyncRequested: true,
           rappidexSyncStatus: 'PENDING',
+          rappidexSyncNextAttemptAt: new Date(),
           rappidexSyncError: '',
         },
       },
     );
-    if (activated.matchedCount) await this.syncOrder(orderId);
+    if (activated.matchedCount || order.rappidexSyncRequested) await this.syncOrder(orderId);
   }
 
   private async syncOrder(orderId: string) {
@@ -401,31 +405,29 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    const restaurant = await this.restaurants.findById(order.restaurantId).lean();
-    if (!restaurant) {
-      await this.markFailure(order._id, 'Estabelecimento Menu Flow não encontrado.');
-      return;
-    }
-
+    const now = new Date();
+    const nextAttemptAt = new Date(now.getTime() + rappidexRetryDelayMs(order.rappidexSyncAttempts ?? 0));
     const claimed = await this.orders.updateOne(
       {
         _id: order._id,
         status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
+        rappidexDeliveryId: { $in: [null, ''] },
         rappidexSyncRequested: true,
         rappidexCancelRequested: { $ne: true },
-        $or: [
-          { rappidexLastAttemptAt: null },
-          { rappidexLastAttemptAt: { $lt: new Date(Date.now() - 20_000) } },
-        ],
+        rappidexSyncStatus: { $in: [null, 'PENDING', 'FAILED'] },
+        $or: rappidexDue('rappidexSyncNextAttemptAt', now),
+        $and: [{ $or: [{ rappidexLastAttemptAt: null }, { rappidexLastAttemptAt: { $lt: new Date(now.getTime() - 20_000) } }] }],
       },
       {
-        $set: { rappidexLastAttemptAt: new Date(), rappidexSyncStatus: 'PENDING' },
-        $inc: { rappidexSyncAttempts: 1 },
+        $set: { rappidexLastAttemptAt: now, rappidexSyncStatus: 'PENDING', rappidexSyncNextAttemptAt: nextAttemptAt },
+        $inc: { rappidexSyncAttempts: 1, __v: 1 },
       },
     );
     if (!claimed.matchedCount) return;
 
     try {
+      const restaurant = await this.restaurants.findById(order.restaurantId).lean();
+      if (!restaurant) throw new Error('Estabelecimento Menu Flow não encontrado.');
       const response = await this.request<RappidexCreateResponse>('/integrations/menuflow/deliveries', {
         method: 'POST',
         body: JSON.stringify({
@@ -464,7 +466,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       if (response?.accepted === false) {
         const reason = String(response.reason || 'NOT_LINKED').trim() || 'NOT_LINKED';
         await this.orders.updateOne(
-          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' }, rappidexDeliveryId: { $in: [null, ''] } },
+          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' }, rappidexCancelRequested: { $ne: true }, rappidexDeliveryId: { $in: [null, ''] } },
           {
             $set: {
               rappidexSyncRequested: false,
@@ -513,7 +515,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         `Menu Flow -> Rappidex order=${order.orderNumber || order._id} deliveryId=${deliveryId}`,
       );
     } catch (error) {
-      await this.markFailure(order._id, error instanceof Error ? error.message : String(error));
+      await this.markFailure(order._id, now, error instanceof Error ? error.message : String(error));
       throw error;
     }
 
@@ -552,10 +554,18 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
-    await this.orders.updateOne(
-      { _id: order._id },
-      { $set: { rappidexReleaseRequested: true, rappidexSyncError: '' } },
+    const now = new Date();
+    const nextAttemptAt = new Date(now.getTime() + rappidexRetryDelayMs(order.rappidexReleaseAttempts ?? 0));
+    const claimed = await this.orders.updateOne(
+      { _id: order._id, rappidexDeliveryId: order.rappidexDeliveryId,
+        status: { $in: ['READY', 'OUT_FOR_DELIVERY'] },
+        rappidexCancelRequested: { $ne: true },
+        rappidexStatus: { $in: [null, 'AGUARDANDO_LIBERACAO'] },
+        $or: rappidexDue('rappidexReleaseNextAttemptAt', now) },
+      { $set: { rappidexReleaseRequested: true, rappidexReleaseNextAttemptAt: nextAttemptAt, rappidexSyncError: '' },
+        $inc: { rappidexReleaseAttempts: 1 } },
     );
+    if (!claimed.matchedCount) return;
 
     try {
       const response = await this.requestDeliveryAction<RappidexReleaseResponse>(
@@ -585,10 +595,9 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       if (fresh) this.gateway.publishOrderUpdated(fresh.restaurantId.toString(), fresh.customerId?.toString(), fresh);
     } catch (error) {
       await this.orders.updateOne(
-        { _id: order._id },
+        { _id: order._id, rappidexReleaseRequested: true, rappidexCancelRequested: { $ne: true }, rappidexReleaseNextAttemptAt: nextAttemptAt },
         {
           $set: {
-            rappidexReleaseRequested: true,
             rappidexSyncError: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
           },
         },
@@ -810,43 +819,64 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
   }
 
   private async retryPending() {
+    if (this.retryRunning) return;
+    this.retryRunning = true;
     try {
       const readyAt = new Date();
+      const live = ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'];
+      // Repair legacy orders that were accepted just before a restart. NOT_LINKED and
+      // other explicit remote refusals are not reset to PENDING.
+      const recoverable = ['ACCEPTED', 'PREPARING', 'READY'];
+      const unqueued = await this.orders.find({
+        fulfillment: 'DELIVERY', status: { $in: recoverable },
+        rappidexDeliveryId: { $in: [null, ''] }, rappidexSyncRequested: { $ne: true },
+        rappidexCancelRequested: { $ne: true }, rappidexSyncStatus: 'WAITING_ACCEPTANCE',
+      }).select('_id').sort({ createdAt: 1, _id: 1 }).limit(20).lean();
+      if (unqueued.length) await this.orders.updateMany({
+        _id: { $in: unqueued.map(order => order._id) }, fulfillment: 'DELIVERY', status: { $in: recoverable },
+        rappidexDeliveryId: { $in: [null, ''] }, rappidexSyncRequested: { $ne: true },
+        rappidexCancelRequested: { $ne: true }, rappidexSyncStatus: 'WAITING_ACCEPTANCE',
+      }, { $set: { rappidexSyncRequested: true, rappidexSyncStatus: 'PENDING', rappidexSyncNextAttemptAt: readyAt }, $inc: { __v: 1 } });
+
       const [cancellations, releases, creations] = await Promise.all([
         this.orders.find({
           rappidexCancelRequested: true,
-          $or: [{ rappidexCancelNextAttemptAt: null }, { rappidexCancelNextAttemptAt: { $lte: readyAt } }],
-        }).select('_id').sort({ rappidexCancelNextAttemptAt: 1, createdAt: 1 }).limit(20).lean(),
-        this.orders.find({ rappidexReleaseRequested: true }).select('_id').sort({ createdAt: 1 }).limit(20).lean(),
-        this.orders
-          .find({
-            rappidexSyncRequested: true,
-            fulfillment: 'DELIVERY',
-            status: { $in: ['ACCEPTED', 'PREPARING', 'READY'] },
-            rappidexSyncStatus: { $in: ['PENDING', 'FAILED'] },
-          })
-          .select('_id')
-          .sort({ createdAt: 1 })
-          .limit(20)
-          .lean(),
+          $or: rappidexDue('rappidexCancelNextAttemptAt', readyAt),
+        }).select('_id').sort({ rappidexCancelNextAttemptAt: 1, createdAt: 1, _id: 1 }).limit(20).lean(),
+        this.orders.find({
+          fulfillment: 'DELIVERY', status: { $in: ['READY', 'OUT_FOR_DELIVERY'] },
+          rappidexDeliveryId: { $exists: true, $nin: [null, ''] },
+          rappidexCancelRequested: { $ne: true },
+          $and: [
+            { $or: [{ rappidexReleaseRequested: true }, { status: 'READY', rappidexStatus: 'AGUARDANDO_LIBERACAO' }] },
+            { $or: rappidexDue('rappidexReleaseNextAttemptAt', readyAt) },
+          ],
+        }).select('_id').sort({ rappidexReleaseNextAttemptAt: 1, createdAt: 1, _id: 1 }).limit(20).lean(),
+        this.orders.find({
+          rappidexSyncRequested: true, fulfillment: 'DELIVERY', status: { $in: live },
+          rappidexCancelRequested: { $ne: true }, rappidexSyncStatus: { $in: [null, 'PENDING', 'FAILED'] },
+          $or: rappidexDue('rappidexSyncNextAttemptAt', readyAt),
+          $and: [{ $or: [{ rappidexLastAttemptAt: null }, { rappidexLastAttemptAt: { $lt: new Date(readyAt.getTime() - 20_000) } }] }],
+        }).select('_id').sort({ rappidexSyncNextAttemptAt: 1, createdAt: 1, _id: 1 }).limit(20).lean(),
       ]);
-
-      await Promise.allSettled(cancellations.map((item) => this.requestCancellation(item._id.toString(), true, readyAt)));
-      await Promise.allSettled(creations.map((item) => this.syncOrder(item._id.toString())));
-      await Promise.allSettled(releases.map((item) => this.requestRelease(item._id.toString())));
+      // Distinct operations have independent quotas; each remote call is leased in MongoDB.
+      await Promise.allSettled(cancellations.map(item => this.requestCancellation(item._id.toString(), true, readyAt)));
+      await Promise.allSettled(creations.map(item => this.syncOrder(item._id.toString())));
+      await Promise.allSettled(releases.map(item => this.requestRelease(item._id.toString())));
     } catch (error) {
       this.logger.warn(`Fila Rappidex: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.retryRunning = false;
     }
   }
 
-  private async markFailure(orderId: Types.ObjectId, message: string) {
+  private async markFailure(orderId: Types.ObjectId, attemptAt: Date, message: string) {
     await this.orders.updateOne(
-      { _id: orderId, rappidexSyncRequested: true, rappidexCancelRequested: { $ne: true } },
+      { _id: orderId, rappidexSyncRequested: true, rappidexCancelRequested: { $ne: true }, rappidexLastAttemptAt: attemptAt },
       {
         $set: {
           rappidexSyncStatus: 'FAILED',
           rappidexSyncError: String(message).slice(0, 1000),
-          rappidexLastAttemptAt: new Date(),
         },
       },
     );

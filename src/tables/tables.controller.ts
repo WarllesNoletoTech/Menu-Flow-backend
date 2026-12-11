@@ -93,9 +93,11 @@ export class TableQrController {
   }
 
   @Post('orders')
+  @UseGuards(JwtGuard, RolesGuard)
+  @Roles(Role.CUSTOMER)
   @Header('Cache-Control', 'no-store, private')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  order(@Param('restaurantId') restaurantId: string, @Param('token') token: string, @Headers('idempotency-key') key: string | undefined, @Body() body: CreateTableQrOrderDto) {
-    return this.tables.submitQrOrder(restaurantId, token, key, body);
+  order(@Param('restaurantId') restaurantId: string, @Param('token') token: string, @Headers('idempotency-key') key: string | undefined, @Body() body: CreateTableQrOrderDto, @Req() req: { user: { sub: string } }) {
+    return this.tables.submitQrOrder(restaurantId, token, key, body, req.user.sub);
   }
 }

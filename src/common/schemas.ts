@@ -96,6 +96,7 @@ export class CustomerAddress {
   @Prop({ required: true }) state!: string;
   @Prop({ required: true }) zipCode!: string;
   @Prop() complement?: string;
+  @Prop() reference?: string;
   @Prop({ default: false }) primary!: boolean;
 }
 export const CustomerAddressSchema =

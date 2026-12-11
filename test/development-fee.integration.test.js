@@ -285,23 +285,23 @@ test('development fee HTTP and MongoDB integration', {
       subtotalCents: 5000, deliveryFeeCents: 500, discountCents: 0,
       customerServiceFeeCents: 0, developmentFeeCents: 100, totalCents: 5600,
     });
-    const omitted = (await expectResponse(409, checkout, undefined, 'POST', orderInput)).body;
+    const omitted = (await expectResponse(409, checkout, customer, 'POST', orderInput)).body;
     assert.equal(omitted.code, 'CHECKOUT_QUOTE_CHANGED');
     assert.deepEqual(omitted.quote, firstPrice);
-    await expectResponse(400, checkout, undefined, 'POST', { ...orderInput, source: 'AI' });
-    await expectResponse(400, checkout, undefined, 'POST', { ...orderInput, developmentFeeCents: 0 });
-    await expectResponse(400, checkout, undefined, 'POST', { ...orderInput, changeForCents: Number.MAX_SAFE_INTEGER + 1 });
+    await expectResponse(400, checkout, customer, 'POST', { ...orderInput, source: 'AI' });
+    await expectResponse(400, checkout, customer, 'POST', { ...orderInput, developmentFeeCents: 0 });
+    await expectResponse(400, checkout, customer, 'POST', { ...orderInput, changeForCents: Number.MAX_SAFE_INTEGER + 1 });
     assert.equal(await model(Order).countDocuments({ restaurantId: rid }), 0);
 
     const firstKey = { 'idempotency-key': randomUUID() };
     const firstBody = { ...orderInput, confirmedPricing: confirm(firstPrice) };
-    const first = (await expectResponse(201, checkout, undefined, 'POST', firstBody, firstKey)).body;
+    const first = (await expectResponse(201, checkout, customer, 'POST', firstBody, firstKey)).body;
     assert.equal(first.totalCents, 5600);
     assert.equal(first.expectedChangeCents, 400);
     assert.equal(first.developmentFeeCents, 100);
 
     await expectResponse(200, globalPath, admin, 'PATCH', { amountCents: 175 });
-    const retry = (await expectResponse(201, checkout, undefined, 'POST', firstBody, firstKey)).body;
+    const retry = (await expectResponse(201, checkout, customer, 'POST', firstBody, firstKey)).body;
     assert.equal(retry._id, first._id);
     assert.equal(retry.developmentFeeCents, 100);
 
@@ -371,11 +371,11 @@ test('development fee HTTP and MongoDB integration', {
     const webWithoutFee = await price();
     assert.equal(webWithoutFee.developmentFeeCents, 0);
     assert.equal(webWithoutFee.totalCents, 5500);
-    const disabledDuringCheckout = (await expectResponse(409, checkout, undefined, 'POST', {
+    const disabledDuringCheckout = (await expectResponse(409, checkout, customer, 'POST', {
       ...orderInput, confirmedPricing: { developmentFeeCents: 175, totalCents: 5675 },
     })).body;
     assert.deepEqual(disabledDuringCheckout.quote, webWithoutFee);
-    const legacy = (await expectResponse(201, checkout, undefined, 'POST', orderInput)).body;
+    const legacy = (await expectResponse(201, checkout, customer, 'POST', orderInput)).body;
     assert.equal(legacy.developmentFeeCents, 0);
     assert.equal(legacy.totalCents, 5500);
 

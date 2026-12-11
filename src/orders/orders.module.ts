@@ -7,13 +7,14 @@ import { MerchantCrmController } from './merchant-crm.controller';
 import { OrdersGateway } from './orders.gateway';
 import { OrdersService } from './orders.service';
 import { AuthModule } from '../auth/auth.module';
+import { CustomersModule } from '../customers/customers.module';
 import { IntegrationsModule } from '../integrations/integrations.module';
 import { OrdersRealtimeModule } from './orders-realtime.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 
 @Module({
-  imports: [PrinterModule, AuthModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+  imports: [PrinterModule, AuthModule, CustomersModule, IntegrationsModule, OrdersRealtimeModule, NotificationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
     { name: Order.name, schema: OrderSchema },
     { name: Category.name, schema: CategorySchema },
     { name: Product.name, schema: ProductSchema },

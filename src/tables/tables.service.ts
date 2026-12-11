@@ -233,21 +233,34 @@ export class TablesService {
     sessionId: string;
     items: CheckoutItem[];
     confirmedSubtotalCents: number;
-  }) {
+  }, customerId: string) {
     const rid = this.oid(restaurantId, 'Mesa não encontrada.');
     const sessionId = this.oid(input.sessionId, 'Comanda não encontrada.');
+    const customer = this.oid(customerId, 'Cliente autenticado inválido.');
     if (!key || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(key))
       throw new BadRequestException('Chave de confirmação inválida.');
     if (input.items.reduce((quantity, item) => quantity + item.quantity, 0) > 100 ||
         input.items.some(item => (item.addons?.length ?? 0) > 50))
       throw new BadRequestException('O pedido ultrapassa o limite de itens ou adicionais.');
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      version: 1,
+      confirmedSubtotalCents: input.confirmedSubtotalCents,
+      items: input.items.map(item => ({
+        productId: item.productId, quantity: item.quantity, observation: item.observation ?? '',
+        addons: item.addons?.map(addon => ({ groupId: addon.groupId, addonId: addon.addonId })) ?? null,
+      })),
+    })).digest('hex');
 
     const result = await this.sessions.db.transaction(async (mongoSession) => {
       const { table, settings, restaurant } = await this.qrTable(rid, token, mongoSession);
       const idempotencyKey = `table-qr:${table._id}:${sessionId}:${key.toLowerCase()}`;
       const existing = await this.orders.findOne({ restaurantId: rid, tableSessionId: sessionId, idempotencyKey })
-        .session(mongoSession).select('orderNumber status').lean();
-      if (existing) return { order: existing };
+        .session(mongoSession).select('orderNumber status customerId +tableRequestFingerprint').lean();
+      if (existing) {
+        if (existing.customerId?.toString() !== customer.toHexString() || existing.tableRequestFingerprint !== fingerprint)
+          throw new ConflictException({ code: 'CHECKOUT_KEY_CONFLICT', message: 'Esta chave já está associada a uma confirmação anterior. Verifique se o pedido foi registrado antes de iniciar outro.' });
+        return { order: existing };
+      }
 
       const tableSession = await this.lockQrSession(rid, sessionId, mongoSession, table._id);
       const order = await this.ordersService.createTableOrder(restaurantId, {
@@ -261,6 +274,8 @@ export class TablesService {
         idempotencyKey,
         requiresApproval: settings.qrRequireWaiterApproval !== false,
         confirmedSubtotalCents: input.confirmedSubtotalCents,
+        fingerprint,
+        customerId: customer.toHexString(),
       });
       if (order.status !== 'PENDING_TABLE_APPROVAL') {
         await this.calculateTotals(tableSession, mongoSession);
@@ -302,6 +317,7 @@ export class TablesService {
       await this.event(actor, session._id, 'QR_ORDER_APPROVED', order.tableId, { orderNumber: order.orderNumber }, mongoSession);
       return order.toObject();
     });
+    this.ordersService.publishTableOrderUpdate(actor.restaurantId, approved);
     await this.queueOrderProduction(actor.restaurantId, approved);
     return this.session(actor, sessionId);
   }

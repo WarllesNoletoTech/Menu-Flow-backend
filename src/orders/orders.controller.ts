@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
-import { JwtGuard } from '../auth/jwt.guard'; import { OptionalJwtGuard } from '../auth/optional-jwt.guard'; import { Role } from '../common/roles'; import { Roles, RolesGuard } from '../common/roles.guard'; import { TenantGuard } from '../common/tenant.guard'; import { OrdersService } from './orders.service';
+import { JwtGuard } from '../auth/jwt.guard'; import { Role } from '../common/roles'; import { Roles, RolesGuard } from '../common/roles.guard'; import { TenantGuard } from '../common/tenant.guard'; import { OrdersService } from './orders.service';
 class AddonSelectionDto { @IsMongoId() groupId!: string; @IsMongoId() addonId!: string; }
 class CheckoutItemDto { @IsMongoId() productId!: string; @IsInt() @Min(1) quantity!: number; @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => AddonSelectionDto) addons?: AddonSelectionDto[]; @IsOptional() @IsArray() @IsString({ each: true }) addonNames?: string[]; @IsOptional() @IsString() @MaxLength(500) observation?: string; }
 const checkoutPaymentMethods = ['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD'];
@@ -49,11 +49,13 @@ export class OrdersController {
   }
 
   @Post()
-  @UseGuards(OptionalJwtGuard)
-  create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user?: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
+  @UseGuards(JwtGuard, RolesGuard)
+  @Roles(Role.CUSTOMER)
+  @Header('Cache-Control', 'no-store, private')
+  create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
     if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|table-qr|table-waiter):/i.test(key)))
       throw new BadRequestException("Chave de confirmação inválida.");
-    return this.orders.create(id, body, req.user?.sub, key);
+    return this.orders.create(id, body, req.user.sub, key);
   }
 
   @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}

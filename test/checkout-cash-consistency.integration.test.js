@@ -278,6 +278,10 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     const fixture = await cashierFixture();
     const rid = fixture.store._id;
     const restaurantId = String(rid);
+    const customer = await User.create({
+      name: 'Cliente QR', email: randomUUID() + '@example.test', role: 'CUSTOMER', passwordHash: 'test-only',
+    });
+    const customerId = String(customer._id);
     const token = randomBytes(18).toString('base64url');
     await RestaurantSettings.create({
       restaurantId: rid, tableServiceEnabled: true, qrOrderingEnabled: true, qrRequireWaiterApproval: requiresApproval,
@@ -313,7 +317,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
         items: [{ productId: String(product._id), quantity: 1, addons: [{ groupId: String(group._id), addonId: String(group.addons[0]._id) }] }],
       };
     };
-    return { ...fixture, restaurantId, token, tables, printed, openSession, qrOrder };
+    return { ...fixture, restaurantId, customerId, token, tables, printed, openSession, qrOrder };
   }
 
   test('waiter order and close serialize even when the creation is delayed after checking the table', { timeout: 20_000 }, async t => {
@@ -404,7 +408,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
   });
 
   test('QR requests wait for staff approval before charging the table or printing', async () => {
-    const { actor, restaurantId, token, tables, printed, openSession, qrOrder } = await qrFixture(true);
+    const { actor, restaurantId, customerId, token, tables, printed, openSession, qrOrder } = await qrFixture(true);
     assert.deepEqual(await tables.qrContext(restaurantId, token), { tableName: 'Mesa 1', sessionId: null, requiresApproval: true });
     const session = await openSession();
     const sessionId = String(session._id);
@@ -413,7 +417,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
 
     const key = randomUUID();
     const payload = qrOrder(sessionId);
-    const submit = () => tables.submitQrOrder(restaurantId, token, key, payload);
+    const submit = () => tables.submitQrOrder(restaurantId, token, key, payload, customerId);
     const [first, retry] = await Promise.all([submit(), submit()]);
     assert.deepEqual(first, retry);
     assert.equal(first.status, 'PENDING_TABLE_APPROVAL');
@@ -438,25 +442,25 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
   });
 
   test('QR orders go straight to the right open session when approval is disabled', async () => {
-    const { actor, restaurantId, token, tables, printed, openSession, qrOrder } = await qrFixture(false);
+    const { actor, restaurantId, customerId, token, tables, printed, openSession, qrOrder } = await qrFixture(false);
     const initial = await openSession();
     const sessionId = String(initial._id);
     const payload = qrOrder(sessionId);
     assert.equal((await tables.qrContext(restaurantId, token)).requiresApproval, false);
-    await assert.rejects(tables.submitQrOrder(restaurantId, token, randomUUID(), { ...payload, confirmedSubtotalCents: 1 }), /preços mudaram/);
+    await assert.rejects(tables.submitQrOrder(restaurantId, token, randomUUID(), { ...payload, confirmedSubtotalCents: 1 }, customerId), /preços mudaram/);
     assert.equal(await models.Order.countDocuments({ tableSessionId: initial._id }), 0);
 
     const key = randomUUID();
-    const placed = await tables.submitQrOrder(restaurantId, token, key, payload);
+    const placed = await tables.submitQrOrder(restaurantId, token, key, payload, customerId);
     assert.equal(placed.status, 'PREPARING');
     assert.equal((await tables.session(actor, sessionId)).balanceCents, 3500);
     assert.equal(printed.length, 1);
     assert.equal((await tables.requestBill(actor, sessionId)).status, 'AWAITING_PAYMENT');
     assert.equal((await tables.qrContext(restaurantId, token)).sessionId, null);
-    assert.deepEqual(await tables.submitQrOrder(restaurantId, token, key, payload), placed);
+    assert.deepEqual(await tables.submitQrOrder(restaurantId, token, key, payload, customerId), placed);
     await models.TableSession.updateOne({ _id: initial._id }, { $set: { status: 'CLOSED', active: false } });
     const next = await openSession();
-    await assert.rejects(tables.submitQrOrder(restaurantId, token, randomUUID(), payload), /comanda mudou/);
+    await assert.rejects(tables.submitQrOrder(restaurantId, token, randomUUID(), payload, customerId), /comanda mudou/);
     assert.equal(await models.Order.countDocuments({ tableSessionId: next._id }), 0);
     const disabled = await models.RestaurantSettings.updateOne(
       { restaurantId: new Types.ObjectId(restaurantId) }, { $set: { qrOrderingEnabled: false } },
@@ -625,7 +629,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
   });
 
   test('a failed print after QR approval is recovered as one job for the original order', async () => {
-    const { actor, restaurantId, token, tables, openSession, qrOrder } = await qrFixture(true);
+    const { actor, restaurantId, customerId, token, tables, openSession, qrOrder } = await qrFixture(true);
     const rid = new Types.ObjectId(restaurantId);
     const tableSession = await openSession();
     const sessionId = String(tableSession._id);
@@ -639,7 +643,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
       if (++attempted === 1) throw new Error('simulated print queue failure');
       return original(...args);
     };
-    const placed = await tables.submitQrOrder(restaurantId, token, randomUUID(), qrOrder(sessionId));
+    const placed = await tables.submitQrOrder(restaurantId, token, randomUUID(), qrOrder(sessionId), customerId);
     const order = await Order.findOne({ orderNumber: placed.orderNumber });
     await tables.approveQrOrder(actor, sessionId, String(order._id));
     assert.equal(await PrintJob.countDocuments({ restaurantId: rid }), 0);

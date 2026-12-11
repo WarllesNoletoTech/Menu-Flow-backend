@@ -1,4 +1,5 @@
 import { checkoutFingerprint } from './checkout-fingerprint';
+import { CustomersService } from '../customers/customers.service';
 import { markCheckoutPrewriteRejection } from './checkout-prewrite';
 import { PrinterService } from '../printer/printer.service';
 import { safeDeliveryMap } from '../common/delivery-map';
@@ -36,7 +37,6 @@ import {
 import { applyTableTotals, billableSubtotal, nonBillableStatuses } from '../common/table-totals';
 import { canAcceptOrdersNow } from "../restaurants/business-hours";
 import { OrdersGateway } from "./orders.gateway";
-import { buildOrderWhatsAppMessage, buildWhatsAppUrl } from "./order-whatsapp";
 import { MENU_FLOW_ORDER_SERVICE_FEE_CENTS } from "../billing/billing-rules";
 import { zonedDateRange, type ZonedRange } from "../common/date-range";
 import { RappidexIntegrationService } from "../integrations/rappidex.service";
@@ -82,6 +82,7 @@ type TableQrCheckout = {
   requiresApproval: boolean;
   confirmedSubtotalCents?: number;
   fingerprint?: string;
+  customerId?: string;
 };
 export const transitions: Record<string, string[]> = {
   PENDING: ["ACCEPTED", "REJECTED", "CANCELLED"],
@@ -231,7 +232,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     @Inject(RappidexIntegrationService)
     private readonly rappidex: RappidexIntegrationService | undefined,
     private readonly developmentFee: DevelopmentFeeService,
-    @Optional() private readonly printer?: PrinterService,
+    @Optional() private readonly printer: PrinterService | undefined,
+    private readonly customerAccounts: CustomersService,
   ) {}
 
   async quote(restaurantId: string, input: CheckoutPricingInput, source: CheckoutSource = 'WEB') {
@@ -605,6 +607,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
               },
               { upsert: true, session },
             );
+            if (source === 'WEB' && authenticatedCustomerId && customerAddress)
+              await this.customerAccounts.saveCheckoutAddress(authenticatedCustomerId.toHexString(), customerAddress, session);
             return created;
           });
           break;
@@ -702,6 +706,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const tableId = this.objectId(input.tableId, "Mesa inválida.");
     const tableSessionId = this.objectId(input.tableSessionId, "Comanda inválida.");
     const actor = actorId ? this.objectId(actorId, "Responsável inválido.") : undefined;
+    const customer = qr?.customerId ? this.objectId(qr.customerId, "Cliente autenticado inválido.") : undefined;
     const waiter = input.waiterId ? this.objectId(input.waiterId, "Garçom inválido.") : actor;
     const restaurantQuery = this.restaurants.findById(rid);
     if (qr) restaurantQuery.session(qr.session);
@@ -724,6 +729,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       try {
         const values = {
           restaurantId: rid,
+          ...(customer ? { customerId: customer } : {}),
           orderNumber: await this.newOrderNumber(),
           publicToken: randomBytes(32).toString("base64url"),
           customerName: input.tableName,
@@ -756,7 +762,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           ...(orderStatus === 'PREPARING' ? { printerAutoPending: true } : {}),
           preparingAt: orderStatus === "PREPARING" ? new Date() : undefined,
           readyAt: orderStatus === "READY" ? new Date() : undefined,
-          statusHistory: [{ status: orderStatus, changedAt: new Date(), ...(actor ? { changedBy: actor } : {}) }],
+          statusHistory: [{ status: orderStatus, changedAt: new Date(), ...((actor || customer) ? { changedBy: actor || customer } : {}) }],
         };
         if (qr) [order] = await this.orders.create([values], { session: qr.session });
         else order = await this.orders.create(values);
@@ -779,6 +785,10 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       totalCents: order.totalCents,
       fulfillment: order.fulfillment,
     }).catch(() => undefined);
+  }
+
+  publishTableOrderUpdate(restaurantId: string, order: Order) {
+    this.gateway.publishOrderUpdated(restaurantId, order.customerId?.toString(), order);
   }
 
   async list(restaurantId: string) {
@@ -1185,22 +1195,12 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       !order.checkoutRequestFingerprint || order.checkoutRequestFingerprint !== checkoutFingerprint(input, source))
       throw new ConflictException({ code: 'CHECKOUT_KEY_CONFLICT', message: 'Esta chave já está associada a uma confirmação anterior. Verifique se o pedido foi registrado antes de iniciar outro.' });
   }
-  private checkoutResponse(order: any, restaurant: Restaurant) {
+  private checkoutResponse(order: any, _restaurant: Restaurant) {
     const trackingUrl = `/acompanhar/${encodeURIComponent(order.orderNumber)}?token=${encodeURIComponent(order.publicToken)}`;
-    const frontend = this.config
-      .getOrThrow<string>("FRONTEND_URL")
-      .trim()
-      .replace(/\/$/, "");
-    const whatsappMessage = buildOrderWhatsAppMessage(
-      order,
-      restaurant,
-      `${frontend}${trackingUrl}`,
-    );
     const { checkoutRequestFingerprint, ...safeOrder } = order;
     return {
       ...safeOrder,
       trackingUrl,
-      whatsappUrl: buildWhatsAppUrl(restaurant.orderWhatsapp, whatsappMessage),
     };
   }
   private async newOrderNumber() {

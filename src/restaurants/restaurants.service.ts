@@ -119,6 +119,46 @@ export class RestaurantsService {
     return { establishment: { ...withResolvedType(resolvedEstablishment), ...availability }, settings: ownerSettings, deliveryZones, paymentMethods, developmentSettings };
   }
 
+  async ifoodWidgetIntegrations(): Promise<Array<Record<string, unknown>>> {
+    const stores = await this.restaurants.find()
+      .select('name tradeName city state ifoodWidgetMerchantId ifoodWidgetEnabled')
+      .sort({ tradeName: 1, name: 1 }).lean();
+    return stores.map(store => ({
+      restaurantId: store._id.toString(),
+      name: store.tradeName || store.name,
+      city: store.city ?? '', state: store.state ?? '',
+      merchantId: store.ifoodWidgetMerchantId ?? '',
+      enabled: Boolean(store.ifoodWidgetEnabled && store.ifoodWidgetMerchantId),
+    }));
+  }
+
+  async updateIfoodWidgetIntegration(restaurantId: string, enabled: boolean, merchantId?: string) {
+    await this.ensureRestaurant(restaurantId);
+    const current = await this.restaurants.findById(restaurantId)
+      .select('ifoodWidgetMerchantId ifoodWidgetEnabled').lean();
+    if (!current) throw new NotFoundException('Estabelecimento não encontrado.');
+    const normalized = merchantId === undefined ? current.ifoodWidgetMerchantId : merchantId.trim().toLowerCase();
+    if (normalized && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(normalized)) {
+      throw new BadRequestException('Informe o identificador UUID do estabelecimento no iFood.');
+    }
+    if (enabled && !normalized) throw new BadRequestException('Vincule um merchantId antes de ativar o widget iFood.');
+    try {
+      const updated = await this.restaurants.findByIdAndUpdate(restaurantId,
+        {
+          $set: { ifoodWidgetEnabled: enabled, ...(normalized ? { ifoodWidgetMerchantId: normalized } : {}) },
+          ...(!normalized ? { $unset: { ifoodWidgetMerchantId: 1 } } : {}),
+        },
+        { new: true, runValidators: true }).lean();
+      if (!updated) throw new NotFoundException('Estabelecimento não encontrado.');
+      return { restaurantId, enabled: Boolean(updated.ifoodWidgetEnabled), merchantId: updated.ifoodWidgetMerchantId ?? '' };
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) {
+        throw new ConflictException('Esse estabelecimento do iFood já está vinculado a outra loja do Menu Flow.');
+      }
+      throw error;
+    }
+  }
+
   async rappidexIntegrations(): Promise<Array<Record<string, unknown>>> {
     const restaurants = await this.restaurants.find().select('name tradeName city state open blocked').sort({ tradeName: 1, name: 1 }).lean();
     const restaurantIds = restaurants.map((restaurant) => restaurant._id);

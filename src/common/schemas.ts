@@ -84,6 +84,8 @@ export class Restaurant {
   @Prop({ trim: true, maxlength: 120, select: false }) ifoodStoreName?: string;
   @Prop({ select: false }) ifoodUpdatedAt?: Date;
   @Prop({ type: Types.ObjectId, ref: "User", select: false }) ifoodUpdatedBy?: Types.ObjectId;
+  @Prop({ select: false }) ifoodPdvSince?: Date;
+  @Prop({ select: false }) ifoodPollAfter?: Date;
   @Prop({ min: 0, select: false }) ifoodRevision?: number;
   @Prop({ enum: EstablishmentType, default: EstablishmentType.RESTAURANT })
   establishmentType!: EstablishmentType;
@@ -101,6 +103,7 @@ export class Restaurant {
 }
 export type RestaurantDocument = HydratedDocument<Restaurant>;
 export const RestaurantSchema = SchemaFactory.createForClass(Restaurant);
+RestaurantSchema.index({ ifoodPollAfter: 1 }, { partialFilterExpression: { ifoodPdvSince: { $type: 'date' } } });
 // Never link a single iFood merchant to two Menu Flow tenants.
 RestaurantSchema.index(
   { ifoodWidgetMerchantId: 1 },

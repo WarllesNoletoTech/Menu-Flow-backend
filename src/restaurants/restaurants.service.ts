@@ -12,6 +12,7 @@ import { normalizeBrazilianWhatsApp } from '../orders/order-whatsapp';
 import { normalizeReportWhatsapp } from '../users/report-whatsapp';
 import { MENU_FLOW_ORDER_SERVICE_FEE_CENTS } from '../billing/billing-rules';
 import { DevelopmentFeeService } from '../development-fee/development-fee.service';
+import { pdvConfigured } from './ifood-orders';
 import { DevelopmentFeeMode, RestaurantDevelopmentSettings } from './restaurant-development-settings.schema';
 const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
 
@@ -19,7 +20,7 @@ type RestaurantInput = Omit<Partial<Restaurant>, 'establishmentTypeId'> & { esta
 type DevelopmentSettings = Pick<RestaurantDevelopmentSettings, 'developmentFeeEnabled' | 'developmentFeeMode' | 'aiEnabled'>;
 
 const ifoodConflict = 'A configuração mudou. Atualize os dados antes de salvar novamente.';
-const ifoodFields = 'ifoodWidgetMerchantId ifoodWidgetEnabled ifoodStoreName ifoodUpdatedAt ifoodRevision';
+const ifoodFields = 'ifoodWidgetMerchantId ifoodWidgetEnabled ifoodStoreName ifoodUpdatedAt ifoodRevision ifoodPdvSince';
 
 function publicWidgetConfig({ name, widgetId, enabled, revision }: IfoodWidgetConfig) {
   return { name, widgetId, enabled, revision };
@@ -29,7 +30,7 @@ function ifoodBinding(store: Restaurant) {
   return {
     merchantId: store.ifoodWidgetMerchantId ?? '', storeName: store.ifoodStoreName ?? '',
     enabled: store.ifoodWidgetEnabled === true, revision: store.ifoodRevision ?? 0,
-    updatedAt: store.ifoodUpdatedAt ?? null,
+    updatedAt: store.ifoodUpdatedAt ?? null, pdvEnabled: !!store.ifoodPdvSince, pdvConfigured: pdvConfigured(),
   };
 }
 
@@ -166,12 +167,15 @@ export class RestaurantsService {
 
   async myIfoodWidget(restaurantId: string) {
     const [store, config] = await Promise.all([
-      this.restaurants.findOne({ _id: restaurantId, blocked: false }).select('ifoodWidgetMerchantId ifoodWidgetEnabled').lean(),
+      this.restaurants.findOne({ _id: restaurantId, blocked: false }).select('ifoodWidgetMerchantId ifoodWidgetEnabled ifoodPdvSince').lean(),
       this.ifoodWidgetConfig(),
     ]);
     if (!store) throw new NotFoundException('Estabelecimento não encontrado.');
     const merchantId = store.ifoodWidgetMerchantId ?? '';
-    return { restaurantId, merchantId, enabled: store.ifoodWidgetEnabled === true && IFOOD_UUID.test(merchantId), config };
+    return {
+      restaurantId, merchantId, enabled: store.ifoodWidgetEnabled === true && IFOOD_UUID.test(merchantId), config,
+      ...(store.ifoodPdvSince && pdvConfigured() ? { pdvEnabled: true } : {}),
+    };
   }
 
   async ifoodWidgetIntegrations() {
@@ -185,13 +189,13 @@ export class RestaurantsService {
   }
 
   async updateIfoodWidgetIntegration(restaurantId: string, input: {
-    enabled: boolean; revision: number; merchantId?: string; storeName?: string; unlink?: boolean;
+    enabled: boolean; revision: number; merchantId?: string; storeName?: string; unlink?: boolean; pdvEnabled?: boolean;
   }, actorId: string) {
     const { enabled, revision, unlink } = input;
     const normalized = input.merchantId?.trim().toLowerCase();
     const storeName = input.storeName?.trim();
     if (enabled && !normalized) throw new BadRequestException('Informe o Merchant ID para ativar o widget.');
-    if (unlink && (input.merchantId !== undefined || input.storeName !== undefined)) {
+    if (unlink && (input.pdvEnabled || input.merchantId !== undefined || input.storeName !== undefined)) {
       throw new BadRequestException('Não envie os dados da loja ao desvincular.');
     }
     if (!unlink && (!storeName || !normalized || !IFOOD_UUID.test(normalized))) {
@@ -203,15 +207,24 @@ export class RestaurantsService {
     const expected = revision === 0 ? { $in: [null, 0] } : revision;
     try {
       return await this.restaurants.db.transaction(async session => {
+        const filter = { _id: restaurantId, ifoodRevision: expected };
+        const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince').session(session).lean();
+        if (!previous) throw new ConflictException(ifoodConflict);
+        const sameMerchant = !unlink && previous.ifoodWidgetMerchantId === normalized;
+        const since = sameMerchant ? previous.ifoodPdvSince : undefined;
+        const receive = !unlink && (input.pdvEnabled ?? !!since);
         const updated = await this.restaurants.findOneAndUpdate(
-          { _id: restaurantId, ifoodRevision: expected },
+          filter,
           {
             $set: {
               ifoodWidgetEnabled: enabled, ifoodUpdatedAt: new Date(), ifoodUpdatedBy: updatedBy,
+              ...(receive ? { ifoodPdvSince: since ?? new Date() } : {}),
               ...(unlink ? {} : { ifoodWidgetMerchantId: normalized, ifoodStoreName: storeName }),
             },
             $inc: { ifoodRevision: 1 },
-            ...(unlink ? { $unset: { ifoodWidgetMerchantId: 1, ifoodStoreName: 1 } } : {}),
+            ...(!receive ? { $unset: {
+              ifoodPdvSince: 1, ifoodPollAfter: 1, ...(unlink ? { ifoodWidgetMerchantId: 1, ifoodStoreName: 1 } : {}),
+            } } : {}),
           },
           { new: true, runValidators: true, session },
         ).select(ifoodFields).lean();

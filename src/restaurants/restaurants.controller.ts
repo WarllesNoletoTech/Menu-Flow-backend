@@ -7,6 +7,7 @@ import { Roles, RolesGuard } from '../common/roles.guard';
 import { DeliveryCoverageType, IFOOD_UUID } from '../common/schemas';
 import { TenantGuard } from '../common/tenant.guard';
 import { DevelopmentFeeMode } from './restaurant-development-settings.schema';
+import { IfoodOrders } from './ifood-orders';
 import { RestaurantsService } from './restaurants.service';
 
 const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
@@ -61,6 +62,7 @@ class IfoodWidgetConfigDto extends IfoodUpdateDto {
   @IsString() @Matches(/\S/) @MaxLength(120) name!: string;
 }
 class IfoodWidgetIntegrationDto extends IfoodUpdateDto {
+  @ValidateIf((_, value) => value !== undefined) @IsBoolean() pdvEnabled?: boolean;
   @ValidateIf((_, value) => value !== undefined) @IsBoolean() unlink?: boolean;
   @ValidateIf((dto, value) => dto.unlink !== true || value !== undefined)
   @IsString() @Matches(IFOOD_UUID, { message: 'Informe um Merchant ID válido.' }) merchantId?: string;
@@ -90,7 +92,7 @@ class UpdateWithOwnerDto { @ValidateNested() @Type(() => UpdateRestaurantDto) es
 
 @Controller('restaurants')
 export class RestaurantsController {
-  constructor(private readonly restaurants: RestaurantsService) {}
+  constructor(private readonly restaurants: RestaurantsService, private readonly ifoodOrders: IfoodOrders) {}
   @Get() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) list() { return this.restaurants.list(); }
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
   @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
@@ -110,6 +112,12 @@ export class RestaurantsController {
   @Patch(':restaurantId/integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   updateIfoodWidgetIntegration(@Param('restaurantId') id: string, @Body() body: IfoodWidgetIntegrationDto, @Req() req: { user: { sub: string } }) {
     return this.restaurants.updateIfoodWidgetIntegration(id, body, req.user.sub);
+  }
+
+  @Get('me/ifood-orders') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  myIfoodOrders(@Req() req: { user: { restaurantId: string } }) {
+    return this.ifoodOrders.list(req.user.restaurantId);
   }
 
   @Get('me/ifood-widget') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)

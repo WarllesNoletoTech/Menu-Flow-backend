@@ -6,11 +6,13 @@ import { DevelopmentFeeModule } from '../development-fee/development-fee.module'
 import { LocationsModule } from '../locations/locations.module';
 import { MerchantOverviewController, MerchantOverviewService } from './merchant-overview';
 import { PublicRestaurantsController } from './public-restaurants.controller';
+import { IfoodOrder, IfoodOrderSchema, IfoodOrders } from './ifood-orders';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 
 @Module({
   imports: [AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+    { name: IfoodOrder.name, schema: IfoodOrderSchema },
     { name: IfoodWidgetConfig.name, schema: IfoodWidgetConfigSchema },
     { name: Restaurant.name, schema: RestaurantSchema },
     { name: EstablishmentTypeDefinition.name, schema: EstablishmentTypeDefinitionSchema },
@@ -24,7 +26,7 @@ import { RestaurantsService } from './restaurants.service';
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
   controllers: [RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [RestaurantsService, MerchantOverviewService],
+  providers: [IfoodOrders, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService],
 })
 export class RestaurantsModule {}

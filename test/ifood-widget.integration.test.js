@@ -126,4 +126,69 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.equal(await db.model('Order').countDocuments(), 0);
     assert.equal(await db.model('RestaurantSettings').countDocuments(), 0);
   });
+
+  test('PDV opt-in, isolated reads, authorized polling, replay, out-of-order events and no delivery', async t => {
+    const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
+    const service = app.get(IfoodOrders);
+    const merchantId = randomUUID(), orderId = randomUUID(), path = '/me/ifood-orders';
+    const source = '/' + b.id + root;
+    const before = (await call(root, admin, 200)).find(s => s.restaurantId === b.id);
+    const linked = await call(source, admin, 200, { ...binding(merchantId, before.revision), enabled: false, pdvEnabled: true });
+    assert.equal(linked.pdvEnabled, true);
+    assert.equal(linked.enabled, false);
+    assert.equal((await call(path, ownerB, 200)).enabled, false);
+    await call(path, employee, 403);
+    await call(path, admin, 403);
+    const original = global.fetch;
+    const now = Date.now() + 1000;
+    const placed = { id: randomUUID(), orderId, merchantId, fullCode: 'PLACED', createdAt: new Date(now).toISOString() };
+    const confirmed = { ...placed, id: randomUUID(), fullCode: 'CONFIRMED', createdAt: new Date(now + 1000).toISOString() };
+    const other = { ...placed, id: randomUUID(), merchantId: randomUUID() };
+    const invalid = { ...placed, id: randomUUID(), orderId: randomUUID() };
+    const ack = [];
+    let oauth = 0, reads = 0;
+    t.mock.method(global, 'fetch', async (url, options) => {
+      if (url.startsWith('http://127.0.0.1:')) return original(url, options);
+      assert.ok(url.startsWith('https://merchant-api.ifood.com.br/'));
+      if (url.endsWith('/oauth/token')) {
+        oauth++;
+        assert.equal(options.body.get('clientSecret'), 'test-secret');
+        return Response.json({ accessToken: 'test-access', expiresIn: 3600 });
+      }
+      assert.equal(options.headers.Authorization, 'Bearer test-access');
+      if (url.endsWith('events:polling')) {
+        assert.equal(options.headers['x-polling-merchants'], merchantId);
+        return Response.json([other, invalid, confirmed, placed]);
+      }
+      if (url.endsWith('/acknowledgment')) {
+        ack.push(...JSON.parse(options.body));
+        return new Response(null, { status: 202 });
+      }
+      assert.ok(url.includes('/order/v1.0/orders/'));
+      reads++;
+      return Response.json({ id: url.split('/').pop(), displayId: '001', merchant: { id: url.endsWith(orderId) ? merchantId : other.merchantId },
+        customer: { name: 'private-customer' }, total: { orderAmount: 13.50 }, createdAt: placed.createdAt, items: [{ name: 'Item', quantity: 2 }] });
+    });
+    await service.poll();
+    assert.equal(oauth, 0);
+    Object.assign(process.env, { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'test-client', IFOOD_CLIENT_SECRET: 'test-secret' });
+    t.after(() => { for (const k of ['IFOOD_CLIENT_ID','IFOOD_CLIENT_SECRET','IFOOD_PDV_ENABLED']) delete process.env[k]; });
+    await service.poll();
+    await service.poll();
+    assert.deepEqual(ack, [{ id: confirmed.id }, { id: placed.id }]);
+    assert.equal(oauth, 1);
+    assert.equal(reads, 2);
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $unset: { ifoodPollAfter: 1 } });
+    await service.poll();
+    assert.equal(ack.length, 4);
+    const result = await call(path, ownerB, 200);
+    assert.equal(result.items.length, 1);
+    assert.equal(result.items[0].totalCents, 1350);
+    assert.equal(result.items[0].status, 'Confirmado');
+    assert.doesNotMatch(JSON.stringify(result), /private-customer|test-secret|test-access/);
+    assert.deepEqual((await call(path + '?restaurantId=' + b.id, ownerA, 200)).items, []);
+    assert.equal(await db.model('Order').countDocuments(), 0);
+    await call(source, admin, 200, { unlink: true, enabled: false, revision: linked.revision });
+    assert.deepEqual(await call(path, ownerB, 200), { enabled: false, items: [] });
+  });
 });

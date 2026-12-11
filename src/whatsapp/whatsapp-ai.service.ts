@@ -20,7 +20,8 @@ import { Category, DeliveryZone, Order, Payment, Product, Restaurant } from '../
 import { RestaurantDevelopmentSettings } from '../restaurants/restaurant-development-settings.schema';
 import { OrdersService, CheckoutInput, CheckoutItem } from '../orders/orders.service';
 import { WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
-import { WhatsappAiUsage } from './whatsapp-ai.schema';
+import { providerBucket, type ProviderPauseStore } from './whatsapp-provider-control';
+import { WhatsappAiUsage, WhatsappProviderPause } from './whatsapp-ai.schema';
 import { KeyedSerial } from '../common/keyed-serial';
 import { effectiveLimits, installationLimits, parseBudget, quotaReached, summarizeUsage, type AiBudget } from './whatsapp-ai-budget';
 import { AI_MODELS, effectiveAiMode, parseAiMode, routeModel, modelCost, type RoutingContext, type AiMode, hybridCapacityAllows } from './whatsapp-ai-routing';
@@ -57,7 +58,17 @@ export class WhatsappAiService implements OnModuleInit {
  private readonly logger = new Logger(WhatsappAiService.name);
  private readonly admission = new KeyedSerial();
  private readonly turnCapacity = new Map<string,Set<TurnCapacity>>();
- constructor(@InjectModel(RestaurantDevelopmentSettings.name) private settings:Model<RestaurantDevelopmentSettings>,@InjectModel(Product.name) private products:Model<Product>,@InjectModel(Category.name) private categories:Model<Category>,@InjectModel(Payment.name) private payments:Model<Payment>,@InjectModel(DeliveryZone.name) private zones:Model<DeliveryZone>,@InjectModel(Order.name) private orders:Model<Order>,@InjectModel(WhatsappConversation.name) private conversations:Model<WhatsappConversation>,@InjectModel(WhatsappMessage.name) private messages:Model<WhatsappMessage>,@InjectModel(WhatsappAiUsage.name) private usage:Model<WhatsappAiUsage>,private checkout:OrdersService){}
+ constructor(@InjectModel(RestaurantDevelopmentSettings.name) private settings:Model<RestaurantDevelopmentSettings>,@InjectModel(Product.name) private products:Model<Product>,@InjectModel(Category.name) private categories:Model<Category>,@InjectModel(Payment.name) private payments:Model<Payment>,@InjectModel(DeliveryZone.name) private zones:Model<DeliveryZone>,@InjectModel(Order.name) private orders:Model<Order>,@InjectModel(WhatsappConversation.name) private conversations:Model<WhatsappConversation>,@InjectModel(WhatsappMessage.name) private messages:Model<WhatsappMessage>,@InjectModel(WhatsappAiUsage.name) private usage:Model<WhatsappAiUsage>,private checkout:OrdersService,
+  @InjectModel(WhatsappProviderPause.name) providerPauses:Model<WhatsappProviderPause>){
+  if(providerPauses)this.pauses={
+   blockedUntil: async bucket => (await providerPauses.findById(bucket).select('until').lean())?.until?.getTime() || 0,
+   extend: async (bucket,until) => {await providerPauses.updateOne({_id:bucket},{$max:{until:new Date(until)}},{upsert:true});}
+  };
+ }
+ private readonly pauses?:ProviderPauseStore;
+ private async providerPaused(key:string,model:string){
+  return !!this.pauses && await this.pauses.blockedUntil(providerBucket(key,model))>Date.now();
+ }
  async onModuleInit(){await this.usage.init();}
  private async validatedQuote(...args:Parameters<OrdersService['quote']>){const started=Date.now();try{return await this.checkout.quote(...args);}finally{whatsappMetrics.observe('validation',Date.now()-started);}}
  async config(rid:Types.ObjectId){return effectiveConfig(await this.settings.findById(rid).select('aiEnabled aiFeatures aiPersonalization').lean());}
@@ -167,10 +178,11 @@ export class WhatsappAiService implements OnModuleInit {
    const held=this.heldCapacity(rid,day);
    if(quotaReached(await this.limits(rid),daily+held.daily,monthly+held.monthly)||tests>=20)throw new BadRequestException('Limite de testes ou consumo da loja atingido.');
    const model=await this.chooseModel(rid,month,configured,{request:question,recent,cartSize:items.length,candidateCount:products.length},1,held);
+   if(await this.providerPaused(key,model))throw new BadRequestException('Limite temporário do provedor. Tente novamente em instantes.');
    await this.usage.create({restaurantId:rid,conversationId:new Types.ObjectId(),key:usageKey,day,month,model,kind:'SIMULATION'});return model;
   });
   try{
-   const r=await requestIntent(model,key,request,fetch,{tenantKey:String(rid)});const cost=modelCost(model,r.inputTokens,r.outputTokens,process.env);
+   const r=await requestIntent(model,key,request,fetch,{pauses:this.pauses,tenantKey:String(rid)});const cost=modelCost(model,r.inputTokens,r.outputTokens,process.env);
    const usage={inputTokens:r.inputTokens,outputTokens:r.outputTokens,estimatedCostBrl:cost};await this.usage.updateOne({restaurantId:rid,key:usageKey},{$set:{status:'OK',...usage}});
    const intent=r.intent;const selected=products.filter(x=>intent.productIds.includes(x.id));
    const social=conversationalReply(intent.intent,{items});if(social)return reply(social,usage);
@@ -357,6 +369,7 @@ export class WhatsappAiService implements OnModuleInit {
     // model, but check its actual share before sending another paid request.
     if(effectiveAiMode(settings?.aiModelMode)==='HYBRID'&&!hybridCapacityAllows(model,await this.monthlyModelUsage(rid,month)))return null;
    }
+   if(await this.providerPaused(key,model)){this.quality(c,'PROVIDER_FAILURE');return null;}
    const usageKey=index===0?message.key:`agent:${index}:${message.key}`;
    try{await this.usage.create({restaurantId:rid,conversationId:c._id,key:usageKey,day,month,model});}
    catch(e:any){if(e.code===11000){this.logger.warn(`IA: reserva duplicada loja=${rid}`);return null;}throw e;}
@@ -394,12 +407,12 @@ export class WhatsappAiService implements OnModuleInit {
    whatsappMetrics.observe('context',Date.now()-contextStarted);
    if(!this.agentEnabled()){
     const reserved=await reserve(0);if(!reserved)return null;
-    try{const r=await requestIntent(reserved.model,key,encoded,fetch,{tenantKey:String(rid),beforeStart:()=>assertActiveAiTurn(c)});await record(reserved.usageKey,reserved.model,r.inputTokens,r.outputTokens);return r.intent;}
+    try{const r=await requestIntent(reserved.model,key,encoded,fetch,{pauses:this.pauses,tenantKey:String(rid),beforeStart:()=>assertActiveAiTurn(c)});await record(reserved.usageKey,reserved.model,r.inputTokens,r.outputTokens);return r.intent;}
     catch(e){await this.usage.updateOne({restaurantId:rid,key:reserved.usageKey},{$set:{status:'UNCONFIRMED'}});throw e;}
    }
    return await runAgent(encoded,{assertActive:()=>assertActiveAiTurn(c),onBlockedLanguage:()=>{this.quality(c,'UNVERIFIED_LANGUAGE');this.logger.warn('IA RC10.4: linguagem livre não verificada descartada');},products:products.filter(p=>data.products.some(candidate=>candidate.id===p.id)),cart:currentCart,pending,operational,checkoutTool:checkoutAgentEnabled()?this.operationalCheckoutTool(c,draft):undefined,draftItems:old.map(i=>({...i,addons:i.addons||[]})),allowDiscovery:!draft.stage&&!old.length||!!old.length&&!draft.pendingLine&&!draft.pendingKey,search:async query=>{const exact=await this.namedProducts(rid,catalogMentions(query));return exact.length?[...new Map(exact.map(x=>[x.product.id,x.product])).values()]:this.catalog(rid,query,old,draft.candidateIds||[]);},storeInfo:async()=>{const bot=c.aiBotData as Parameters<typeof botReply>[1]|undefined;const pay=await this.payments.find({restaurantId:rid,active:true}).select('method').lean();return {recebendoPedidos:bot?bot.open&&openingStatus(bot.openingHours,bot.timezone||'America/Belem').isOpen!==false:undefined,entrega:bot?.deliveryEnabled,retirada:bot?.pickupEnabled,horarios:bot?.openingHours,formasPagamento:[...new Set(pay.map((p:{method:string})=>p.method).filter((m:string)=>Object.hasOwn(paymentLabel,m)).map((m:string)=>paymentLabel[m]))]};}},async(input:AgentInput,index:number,lastStep:boolean)=>{
     const reserved=await reserve(index);if(!reserved)return null;
-    try{const r=await requestAgentStep(reserved.model,key,input,lastStep||reserved.lastAvailable,fetch,operational,Math.max(1,Math.min(agentTimeout(),60000-(Date.now()-started))),{tenantKey:String(rid),beforeStart:()=>assertActiveAiTurn(c)});await record(reserved.usageKey,reserved.model,r.usage.inputTokens,r.usage.outputTokens);return r;}
+    try{const r=await requestAgentStep(reserved.model,key,input,lastStep||reserved.lastAvailable,fetch,operational,Math.max(1,Math.min(agentTimeout(),60000-(Date.now()-started))),{pauses:this.pauses,tenantKey:String(rid),beforeStart:()=>assertActiveAiTurn(c)});await record(reserved.usageKey,reserved.model,r.usage.inputTokens,r.usage.outputTokens);return r;}
     catch(e){await this.usage.updateOne({restaurantId:rid,key:reserved.usageKey},{$set:{status:'UNCONFIRMED'}});throw e;}
    });
   }catch(e){if(isAiTurnSuperseded(e))throw e;this.quality(c,'PROVIDER_FAILURE');this.logger.warn(`IA: ${JSON.stringify(safeAiFailure(e))} loja=${rid}`);return null;}
@@ -750,6 +763,7 @@ export class WhatsappAiService implements OnModuleInit {
   let command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft +memoryAllowedAt +memoryForgotAt +aiTurnMemory +aiCheckoutRetryKey +aiStateRevision').lean();c.aiTurnMemory=current?.aiTurnMemory;if(guardedAiTurn(c))c.aiStateRevision=current?.aiStateRevision??0;let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
   if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
+  if(!d.pendingKey&&!message.aiSafetyReview&&casualWait(text))return {text:conversationalReply('WAIT',d)!,source:'RULE'};
   if(dialogueContextEnabled()&&pilot&&!message.aiSafetyReview){
    const normalized=contextualUtterance(text,d);
    c.aiDialogue=observeDialogue(readDialogue(c.aiTurnMemory,c.sessionStartedAt),normalized,d.stage);
@@ -1165,7 +1179,6 @@ export class WhatsappAiService implements OnModuleInit {
   }
   const information=operationalQuestion(text);
   if(information&&!d.pendingKey){const answer=await this.informationalReply(information,c,d,botData,text,'RULE');if(answer)return answer;}
-  if(!d.pendingKey&&casualWait(text))return {text:conversationalReply('WAIT',d)!,source:'RULE'};
   if(pilot&&!d.pendingKey&&d.items.length){
    if(d.cartEditProposal){
     const proposal=d.cartEditProposal;

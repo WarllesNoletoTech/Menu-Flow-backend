@@ -37,7 +37,7 @@ export function exactCartEdit(text:string,items:CheckoutItem[],products:AiProduc
   return {index:old[0].index,replacement:{productId:p.id,quantity:1,addons:[],observation:''}};
  }
  const remove=/^(?:tira(?:r)?|remove(?:r)?|retira(?:r)?|deixa(?:r)? sem|nao quero(?: mais)?|sem)\s+(.+)$/.exec(s);if(!remove)return null;
- const target=remove[1];const matches:CartEdit[]=[];
+ const target=s.startsWith('nao quero ')?remove[1].replace(/\s+nao$/,''):remove[1];const matches:CartEdit[]=[];
  items.forEach((i,index)=>{const p=products.find(x=>x.id===i.productId);if(!p)return;
   if(exactly(target,p)&&i.quantity===1)matches.push({index,replacement:null});
   const selected=i.addons||[];

@@ -13,7 +13,7 @@ export function catalogMentions(text:string):CatalogMention[]{
  const question=/[?？]/u.test(rest);
  rest=rest.replace(/[!?.,]+$/g,'').replace(/\s+(?:por favor|pfv|pfvr|pff|obrigad[oa])$/,'').trim();
  let purpose:CatalogMention['purpose']=question?'information':'reference';
- const info=/^(?:(?:(?:quanto|qto|qnt) (?:custa|sai|fica)|qual (?:o )?(?:preco|valor)(?: (?:do|da|de))?|(?:voces |voce |vcs |vc |ce )?(?:tem|vende|vendem)|quero saber (?:o preco (?:do|da|de)|se tem))\s+)/;
+ const info=/^(?:(?:(?:quanto|qto|qnt) (?:custa|sai|fica|ta|esta)|qual (?:o )?(?:preco|valor)(?: (?:do|da|de))?|(?:voces |voce |vcs |vc |ce )?(?:tem|vende|vendem)|quero saber (?:o preco (?:do|da|de)|se tem))\s+)/;
  const purchase=/^(?:(?:eu )?(?:quero|qro|kero|queria|keria|vou querer|gostaria de(?: pedir)?|preciso de|manda(?: ai)?|mande|pode mandar|pode me mandar|me ve|me manda|me arruma|me traz|adiciona|acrescenta|coloca(?: ai)?|inclui|bota(?: ai)?|separa(?: ai)?|prefiro|escolho)\s+)/;
  const i=info.exec(rest),p=purchase.exec(rest);
  if(i){purpose='information';rest=rest.slice(i[0].length);}

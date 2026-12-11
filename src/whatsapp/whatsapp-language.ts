@@ -6,7 +6,7 @@ const shorthand:Record<string,string>={qro:'quero',kero:'quero',keria:'queria',v
 export function commerceLanguage(text:string):string {
  // Single-letter size/number/address tokens must not be rewritten globally.
  return foldLanguage(text).replace(/\b(?:qro|kero|keria|vcs|vc|ceis|qnt|qto|qnts|qtos|qnto|pfv|pfvr|pff|tbm|tb|agr|nn|obg|vlw)\b/g,w=>shorthand[w])
- .replace(/\b(?:me ve|me arruma|me manda|me traz|manda ai|bota ai|coloca ai|separa ai)\b/g,'quero')
+ .replace(/^(?:n|nn)\s+(?=quero\b)/,'nao ').replace(/\b(?:me ve|me arruma|me manda|me traz|manda ai|bota ai|coloca ai|separa ai)\b/g,'quero')
  .replace(/\b(?:pra|pro)\b/g,w=>w==='pra'?'para':'para o')
  .replace(/\b(?:aq|msm|ksa)\b/g,w=>w==='aq'?'aqui':w==='msm'?'mesmo':'casa');
 }

@@ -90,6 +90,23 @@ test('atendimento pelo WhatsApp com fila, checkout e MongoDB', { skip: !uri }, a
       return text;
     };
 
+    await t.test('limitação do provedor é preservada no Mongo para outro transporte e outra instância',async()=>{
+      const {WhatsappProviderPause}=require('../dist/whatsapp/whatsapp-ai.schema');
+      const {controlledResponsesRequest,providerBucket}=require('../dist/whatsapp/whatsapp-provider-control');
+      const state=model(WhatsappProviderPause);
+      const other=new WhatsappAiService(undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,state);
+      const key='teste-sintetico',modelName='teste', bucket=providerBucket(key,modelName);
+      const first=await controlledResponsesRequest(modelName,key,{},async()=>Response.json({},{status:429,headers:{'retry-after':'25'}}),5000,{pauses:ai.pauses});
+      assert.equal(first.response.status,429);assert.equal(await other.providerPaused(key,modelName),true);
+      assert.equal(await other.providerPaused('conta-diferente',modelName),false);
+      let attempts=0;const transport=async()=>{attempts++;return Response.json({});};
+      await assert.rejects(controlledResponsesRequest(modelName,key,{},transport,5000,{pauses:other.pauses}),{code:'provider_cooldown'});
+      assert.equal(attempts,0);
+      const deadline=await other.pauses.blockedUntil(bucket);
+      await ai.pauses.extend(bucket,Date.now()+100);assert.equal(await other.pauses.blockedUntil(bucket),deadline);
+      await state.updateOne({_id:bucket},{$set:{until:new Date(0)}});
+      await controlledResponsesRequest(modelName,key,{},transport,5000,{pauses:other.pauses});assert.equal(attempts,1);
+    });
     await t.test('consulta de preço preserva o resumo e uma confirmação basta', async () => {
       const draft = draftFor([baseItem]);
       const c = await makeConversation('5594000000001', draft);
@@ -224,6 +241,12 @@ test('atendimento pelo WhatsApp com fila, checkout e MongoDB', { skip: !uri }, a
       assert.equal(stored.length, 1);
       assert.equal(stored[0].items[0].addons.length, 11);
     });
+    if(process.env.MF_CHECKOUT_BENCH==='1'){
+      await t.test('carga de confirmações com pedidos reais no Mongo descartável',async()=>{
+        const {measure}=require('./support/medir-checkout.cjs');
+        await measure({service,orders,messages,draft:draftFor([baseItem]),makeConversation,prepare,ingest,checkout:app.get(OrdersService)});
+      });
+    }
   } finally {
     global.fetch = nativeFetch;
     await orders.db.dropDatabase();

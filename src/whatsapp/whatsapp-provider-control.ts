@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { whatsappMetrics } from './whatsapp-observability';
 
-export type ProviderContext = { tenantKey?: string; signal?: AbortSignal; beforeStart?: () => Promise<void> };
+export type ProviderPauseStore = {
+  blockedUntil: (bucket:string) => Promise<number>;
+  extend: (bucket:string,until:number) => Promise<void>;
+};
+export const providerBucket=(key:string,model:string)=>createHash('sha256').update(key).update('\0').update(model).digest('hex');
+export type ProviderContext = { pauses?:ProviderPauseStore; tenantKey?: string; signal?: AbortSignal; beforeStart?: () => Promise<void> };
 export class ProviderControlError extends Error {
   constructor(public readonly code: 'provider_overloaded' | 'provider_cooldown', public readonly retryAfterMs = 0) { super(code); this.name = 'ProviderControlError'; }
 }
@@ -94,7 +99,7 @@ function boundedPreflight(check: () => Promise<void>, signal: AbortSignal): Prom
 export async function controlledResponsesRequest(model: string, key: string, body: unknown, fetcher: typeof fetch, timeoutMs: number, context: ProviderContext = {}) {
   const deadline = AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)));
   const signal = context.signal ? AbortSignal.any([deadline, context.signal]) : deadline;
-  const bucket = createHash('sha256').update(key).update('\0').update(model).digest('hex');
+  const bucket = providerBucket(key,model);
   const map = cooldownMap(fetcher);
   const assertAvailable = () => {
     signal.throwIfAborted();
@@ -108,7 +113,12 @@ export async function controlledResponsesRequest(model: string, key: string, bod
     const queuedAt = performance.now();
     try { release = await limiter.acquire(context.tenantKey || '__administration__', signal); }
     finally { whatsappMetrics.observe('model_queue', performance.now() - queuedAt); }
-    assertAvailable(); if (context.beforeStart) await boundedPreflight(context.beforeStart, signal); assertAvailable(); started = performance.now(); whatsappMetrics.increment('provider_request');
+    assertAvailable();
+    if(context.pauses)await boundedPreflight(async()=>{
+      const remaining=await context.pauses!.blockedUntil(bucket)-Date.now();
+      if(remaining>0){whatsappMetrics.increment('provider_cooldown');throw new ProviderControlError('provider_cooldown',remaining);}
+    },signal);
+    if (context.beforeStart) await boundedPreflight(context.beforeStart, signal); assertAvailable(); started = performance.now(); whatsappMetrics.increment('provider_request');
     const response = await fetcher('https://api.openai.com/v1/responses', { method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, signal, body: JSON.stringify(body) });
     const data: any = await response.json().catch(error => { if (signal.aborted) throw signal.reason; return null; });
     if (response.status === 429 || response.status >= 500) {
@@ -117,7 +127,9 @@ export async function controlledResponsesRequest(model: string, key: string, bod
       const hint = retryAfterMilliseconds(response.headers.get('retry-after'));
       const delay = hint ?? Math.min(60000, 1000 * 2 ** (failures - 1)) + Math.floor(Math.random() * 250);
       for (const [id, state] of map) if (state.until < Date.now() - 300000) map.delete(id);
-      if (map.size < 256 || map.has(bucket)) map.set(bucket, { until: Math.max(map.get(bucket)?.until || 0, Date.now() + delay), failures });
+      const until=Math.min(8.64e15,Date.now()+delay);
+      if (map.size < 256 || map.has(bucket)) map.set(bucket, { until: Math.max(map.get(bucket)?.until || 0, until), failures });
+      if(context.pauses)await boundedPreflight(()=>context.pauses!.extend(bucket,until),signal);
     } else if (response.ok) {
       // A concurrent successful request must not erase a still-active rate-limit window.
       const state = map.get(bucket); if (state && state.until <= Date.now()) map.delete(bucket);

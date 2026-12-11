@@ -20,3 +20,11 @@ WhatsappAiUsageSchema.index({restaurantId:1,day:1});WhatsappAiUsageSchema.index(
 WhatsappAiUsageSchema.index({restaurantId:1,conversationId:1,day:1});
 
 WhatsappAiUsageSchema.index({restaurantId:1,conversationId:1,createdAt:1});
+
+@Schema({collection:'whatsapp_provider_pauses'})
+export class WhatsappProviderPause {
+ @Prop({type:String,required:true}) _id!:string;
+ @Prop({required:true}) until!:Date;
+}
+export const WhatsappProviderPauseSchema=SchemaFactory.createForClass(WhatsappProviderPause);
+WhatsappProviderPauseSchema.index({until:1},{expireAfterSeconds:0});

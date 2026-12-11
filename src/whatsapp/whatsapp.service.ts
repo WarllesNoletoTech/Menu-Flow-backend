@@ -36,7 +36,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private wakeDueAt=0;
   private stopping=false;
   private busy = false;
+  private scheduling?:Promise<void>;
   private nextSessionSweep = 0;
+  private nextSendingSweep = 0;
   private queueCursor = 0;
   private readonly activeTenants = new Map<string,Promise<void>>();
   constructor(
@@ -54,7 +56,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     this.timer = setInterval(() => { void this.tick(false).catch(() => this.logger.error('Falha no processamento WhatsApp; consulte o banco e a configuração.')); }, 2000);
     this.timer.unref();
   }
-  async onModuleDestroy() { this.stopping=true;if (this.timer) clearInterval(this.timer);if(this.wakeTimer)clearTimeout(this.wakeTimer);await Promise.allSettled([...this.activeTenants.values()]); }
+  async onModuleDestroy() { this.stopping=true;if (this.timer) clearInterval(this.timer);if(this.wakeTimer)clearTimeout(this.wakeTimer);await this.scheduling;await Promise.allSettled([...this.activeTenants.values()]); }
   /** Coalesced wakeup after a durable inbox write/completed batch; the periodic sweep stays as fallback. */
   private wakeQueue(delay=25){
     if(!this.timer||this.stopping)return;
@@ -160,7 +162,12 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     try {
       response = await fetch(`https://graph.facebook.com/${process.env.WHATSAPP_GRAPH_VERSION}/${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(12000) });
     } catch { throw new ServiceUnavailableException('Sem confirmação da Meta. Verifique a conversa antes de reenviar.'); }
+    if(body && path.endsWith('/messages') && response.status>=500){
+      await response.body?.cancel();
+      throw new ServiceUnavailableException('A Meta não confirmou o envio. Confira a conversa antes de reenviar.');
+    }
     const data = await response.json().catch(() => ({})) as any;
+    if(!data || typeof data!=='object')throw new ServiceUnavailableException('Resposta da Meta sem confirmação.');
     if (!response.ok || data.error) {
       const reason = `Meta recusou a operação (código ${Number(data.error?.code) || response.status}). Verifique token, permissões e número no painel da Meta.`;
       if (isExplicitRecipientRejection(response.status, data.error?.code)) throw new MetaRecipientNotAllowedException(reason);
@@ -328,19 +335,26 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     return this.tickLegacy();
   }
   private async tickParallel(waitForBatch:boolean) {
-    if(this.stopping||this.busy||!this.readiness().ready)return;
+    const capacity=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_TENANTS,3,6):1;
+    if(this.stopping||this.busy||this.activeTenants.size>=capacity||!this.readiness().ready)return;
     this.busy=true;
+    let endScan!:()=>void;
+    this.scheduling=new Promise(resolve=>{endScan=resolve;});
     const launched:Promise<void>[]=[];
     try{
-      await this.messages.updateMany({direction:'OUT',status:'sending',updatedAt:{$lt:new Date(Date.now()-90000)}},{$set:{status:'unknown',error:'Envio interrompido; confirme no WhatsApp antes de reenviar.'}});
+      if(Date.now()>=this.nextSendingSweep){
+        await this.messages.updateMany({direction:'OUT',status:'sending',updatedAt:{$lt:new Date(Date.now()-90000)}},{$set:{status:'unknown',error:'Envio interrompido; confirme no WhatsApp antes de reenviar.'}});
+        this.nextSendingSweep=Date.now()+2000;
+      }
       const ids=await this.messages.distinct('restaurantId',{status:'pending'});
       const sweep=Date.now()>=this.nextSessionSweep;
       const sweepIds=sweep?await this.conversations.distinct('restaurantId',this.sessionDue()):[];
       if(sweep)this.nextSessionSweep=Date.now()+30000;
       const tenants=Array.from(new Map([...ids,...sweepIds].map(id=>[String(id),id])).values()).sort((a,b)=>String(a).localeCompare(String(b)));
-      const available=(queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_TENANTS,3,6):1)-this.activeTenants.size;
+      const available=capacity-this.activeTenants.size;
       const selected=rotateQueue(tenants,this.queueCursor,tenants.length).filter(rid=>!this.activeTenants.has(String(rid))).slice(0,Math.max(0,available));
       if(selected.length){const last=tenants.findIndex(rid=>String(rid)===String(selected.at(-1)));this.queueCursor=(last+1)%tenants.length;}
+      if(this.stopping)return;
       const due=new Set(sweepIds.map(String));
       for(const rid of selected){
         const id=String(rid);
@@ -349,7 +363,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         const job=Promise.resolve().then(()=>this.processTenant(rid,due.has(id))).then(progress=>{madeProgress=progress===true;}).catch(()=>{this.logger.warn('WhatsApp: falha na fila de estabelecimento.');}).finally(()=>{this.activeTenants.delete(id);if(madeProgress)this.wakeQueue();});
         this.activeTenants.set(id,job);launched.push(job);
       }
-    }finally{this.busy=false;}
+    }finally{this.busy=false;endScan();this.scheduling=undefined;}
     if(waitForBatch)await Promise.all(launched);
   }
   private async processTenant(rid:Types.ObjectId,sweep:boolean):Promise<boolean|undefined>{
@@ -384,12 +398,47 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if(sweep)await this.sweepSessions(rid);
       // Oldest pending conversation first; one head per conversation, not one message per store.
       const limit=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_CONVERSATIONS,4,8):1;
-      const heads=await this.messages.aggregate<{_id:Types.ObjectId}>([{$match:{restaurantId:rid,status:'pending'}},{$sort:{createdAt:1,_id:1}},{$group:{_id:'$conversationId',first:{$first:'$createdAt'},retryAt:{$first:'$turnRetryAt'},control:{$max:'$controlIntent'}}},{$match:{$or:[{retryAt:null},{retryAt:{$lte:new Date()}},{control:{$in:['stop','handoff','forget']}}]}},{$sort:{first:1,_id:1}},{$limit:limit*4}]);
-      await parallelQueue(heads,limit,async head=>{
-        // A fast conversation can deliver its own reply without waiting for a slow sibling.
-        // Bound consecutive turns to avoid monopolizing the tenant lease.
-        for(let i=0;i<4&&valid();i++){if(!await this.processConversation(connection,head._id,valid))break;madeProgress=true;}
-      },()=>this.logger.warn('WhatsApp: falha na fila de conversa.'));
+      const pageSize=limit*4;
+      // Let free lanes fetch another page while a slow sibling holds the tenant lease.
+      // Bound both the scan window and the number of IDs retained for one reservation.
+      const started=Date.now();
+      const selected:Types.ObjectId[]=[];
+      let available:Types.ObjectId[]=[];
+      let fetching:Promise<void>|undefined;
+      let exhausted=false;
+      const fetchPage=async()=>{
+        const heads=await this.messages.aggregate<{_id:Types.ObjectId}>([
+          {$match:{restaurantId:rid,status:'pending',...(selected.length?{conversationId:{$nin:selected}}:{})}},
+          {$sort:{createdAt:1,_id:1}},
+          {$group:{_id:'$conversationId',first:{$first:'$createdAt'},retryAt:{$first:'$turnRetryAt'},control:{$max:'$controlIntent'}}},
+          {$match:{$or:[{retryAt:null},{retryAt:{$lte:new Date()}},{control:{$in:['stop','handoff','forget']}}]}},
+          {$sort:{first:1,_id:1}},{$limit:pageSize}
+        ]);
+        available=heads.map(head=>head._id);
+        selected.push(...available);
+        exhausted=heads.length<pageSize;
+      };
+      await fetchPage();
+      const take=async()=>{
+        while(valid()&&!this.stopping){
+          const next=available.shift();
+          if(next)return next;
+          if(exhausted||selected.length>=pageSize*4||Date.now()-started>=750)return;
+          fetching??=fetchPage().finally(()=>{fetching=undefined;});
+          await fetching;
+        }
+      };
+      const lanes=available.slice(0,limit);
+      await parallelQueue(lanes,limit,async()=>{
+        for(let cid=await take();cid;cid=await take()){
+          try{
+            for(let i=0;i<4&&valid();i++){
+              if(!await this.processConversation(connection,cid,valid))break;
+              madeProgress=true;
+            }
+          }catch{this.logger.warn('WhatsApp: falha na fila de conversa.');}
+        }
+      },()=>this.logger.warn('WhatsApp: falha ao buscar a próxima conversa.'));
     }finally{
       clearInterval(timer);await renewal;
       // A stale worker can never release another worker's reservation.

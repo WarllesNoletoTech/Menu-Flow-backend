@@ -51,6 +51,8 @@ export function operationalQuestion(text:string):'DELIVERY'|'HOURS'|'PAYMENT_INF
 
 // A narrowly scoped local fast path for obvious requests to wait; not an order confirmation.
 export function casualWait(text:string):boolean {
+ const phrase=commerceLanguage(text).replace(/[,!.]+/g,' ').replace(/\s+/g,' ').trim();
+ if (/^(?:(?:calma|perai|pera ai|espera ai) )?(?:ainda (?:to|estou) (?:escolhendo|decidindo)|(?:to|estou) (?:vendo|escolhendo|decidindo) ainda|so (?:to|estou) olhando(?: por enquanto)?)$/.test(phrase))return true;
  return /^(?:pera(?: ai)?|espera(?: ai| um pouco)?|um momento|so um momento|so um minuto|so um minutinho|ja volto|ja te respondo|vou ver(?: aqui)?|deixa eu ver|deixa eu pensar)(?: por favor)?[.! ]*$/.test(commerceLanguage(text));
 }
 // Used only to route questions away from a checkout field, never to select a product or payment.

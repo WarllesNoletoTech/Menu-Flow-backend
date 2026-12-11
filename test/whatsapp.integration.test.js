@@ -18,6 +18,7 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
    if(options.method==='GET')return new Response(JSON.stringify({id:String(url).match(/\/(\d+)\?/)[1],display_phone_number:'+55 11 90000-0000'}));
    const outbound=JSON.parse(options.body);attempted.push(outbound);
    if(mode==='recipient'&&['559481234567','551187654321'].includes(outbound.to))return new Response(JSON.stringify({error:{code:131030}}),{status:400});
+   if(mode==='gateway')return new Response(null,{status:502});
    if(mode==='timeout')throw Error('network');
    if(mode==='reject')return new Response(JSON.stringify({error:{code:190}}),{status:400});
    sent.push(JSON.parse(options.body));return new Response(JSON.stringify({messages:[{id:'out-'+sent.length}]}));
@@ -114,6 +115,43 @@ test('WhatsApp HTTP, persistence and multi-store workflow', {skip:!process.env.W
     assert.equal((await call(path,admin,'DELETE')).status,200);assert.equal((await service.getSettings(c.id)).connected,false);assert.equal((await service.getSettings(b.id)).connected,true);
    }finally{for(const k of keys){if(previous[k]===undefined)delete process.env[k];else process.env[k]=previous[k];}}
   });
+  await t.test('resposta 502 deixa o envio incerto e não repete a mensagem',async()=>{
+   const c=await conversations.create({restaurantId:b._id,phoneNumberId:'222222',customerPhone:'5511440000004',lastIncomingAt:new Date()});
+   const key='manual:gateway:'+c.id;
+   await messages.create({restaurantId:b._id,conversationId:c._id,key,direction:'OUT',text:'Oi',source:'MANUAL',status:'pending'});
+   const before=attempted.length;
+   try{mode='gateway';await service.tick();mode='ok';await service.tick();}finally{mode='ok';}
+   assert.equal(attempted.length,before+1);assert.equal((await messages.findOne({key})).status,'unknown');
+  });
+  await t.test('falha de persistência no webhook não recebe ACK de sucesso',async()=>{
+   const original=messages.create;
+   const payload=incoming('222222','retry-persist','cardápio','5511440000005');
+   try{
+    messages.create=async()=>{throw new Error('falha local simulada');};
+    const failed=await webhook(payload);assert.ok(failed.status>=500);
+   }finally{messages.create=original;}
+   assert.equal((await webhook(payload)).status,200);await drain();
+   const key='in:222222:retry-persist';
+   assert.equal(await messages.countDocuments({key,status:'received'}),1);
+   assert.equal(await messages.countDocuments({key:'bot:'+key,status:'sent'}),1);
+  });
+  if(process.env.MF_WEBHOOK_BENCH==='1'){
+    await t.test('latência do ACK HTTP assinado após persistência em Mongo',async()=>{
+      const timings=[];
+      for(let batch=0;batch<4;batch++){
+        await Promise.all(Array.from({length:15},async(_,j)=>{
+          const i=batch*15+j,t=performance.now();
+          const r=await webhook(incoming('222222','http-bench-'+i,'cardápio',String(5522000000000+i)));
+          await r.arrayBuffer();timings.push(performance.now()-t);assert.equal(r.status,200);
+        }));
+      }
+      timings.sort((a,b)=>a-b);
+      const q=n=>Math.round(timings[Math.ceil(timings.length*n)-1]);
+      assert.equal(await messages.countDocuments({metaId:/^http-bench-/}),60);
+      console.log('MF_HTTP '+JSON.stringify({n:60,parallel:15,mean:Math.round(timings.reduce((a,b)=>a+b,0)/timings.length),p50:q(.5),p95:q(.95),p99:q(.99),max:q(1)}));
+      await drain();
+    });
+  }
   await t.test('paused bot still records inbound; disconnected number cannot send',async()=>{
    await service.updateSettings(a.id,{enabled:false});const before=sent.length;await webhook(incoming('111111','paused'));await drain();assert.equal(sent.length,before);
    await service.disconnect(a.id);assert.equal((await service.getSettings(a.id)).connected,false);assert.equal((await call(`/whatsapp/conversations/${ca.id}/messages`,owner,'POST',{text:'Olá',requestId:crypto.randomUUID()})).status,400);

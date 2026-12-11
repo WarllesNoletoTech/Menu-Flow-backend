@@ -57,6 +57,15 @@ test('audit fast conversations refill available slots while the first customer i
  assert.equal(peak,4);assert.ok(f.sent.length>=8);assert.equal(f.messages.rows.find(r=>r.conversationId===oid(1)&&r.direction==='IN').status,'pending');
  gate.resolve();await work;assert.equal(f.calls.length,12);assert.equal(f.sent.length,12);
 });
+test('a 17ª conversa usa uma vaga livre antes de terminar a primeira',async()=>{
+ const f=fixture(20),gate=deferred();for(let i=0;i<20;i++)f.incoming(i);
+ const completed=new Set();
+ f.ai.respond=async(c,m)=>{if(c._id===oid(1))await gate.promise;await c.aiAssertActive();completed.add(c._id);return{text:'Atendimento de teste.',source:'AI'};};
+ const work=f.service.tick();
+ try{await until(()=>completed.has(oid(20)));assert.equal(completed.has(oid(1)),false);}
+ finally{gate.resolve();await work;}
+ assert.equal(f.sent.length,20);
+});
 test('audit two workers sharing the durable store do not process one conversation twice',async()=>{
  const f=fixture(8);for(let i=0;i<8;i++)f.incoming(i);const second=f.makeService();
  await Promise.all([f.service.tick(),second.tick()]);
@@ -186,4 +195,15 @@ test('audit an echo checkpoint crash and later operator resume cannot reapply th
 test('audit a previously unseen old echo cannot undo a later explicit operator resume',async()=>{
  const f=fixture();await f.service.mode(rid,oid(1),false);await f.service.receive(echoPayload(f,'late-unseen-echo',Math.floor(Date.now()/1000)-10));
  assert.equal(f.conversations.rows[0].human,false);assert.equal(f.conversations.rows[0].automationRevision,1);assert.ok(f.messages.rows[0].echoAppliedAt);
+});
+
+test('encerramento aguarda a varredura em curso e não inicia novos trabalhos',async()=>{
+ const f=fixture(1),gate=deferred(),entered=deferred();f.incoming(0);
+ const original=f.service.messages.distinct.bind(f.service.messages);
+ f.service.messages.distinct=async(...args)=>{entered.resolve();await gate.promise;return original(...args);};
+ const scan=f.service.tick(false);await entered.promise;
+ let closed=false;const stop=f.service.onModuleDestroy().then(()=>{closed=true;});
+ await new Promise(resolve=>setImmediate(resolve));
+ try{assert.equal(closed,false);}finally{gate.resolve();await Promise.all([stop,scan]);}
+ assert.equal(f.sent.length,0);assert.equal(f.calls.length,0);
 });

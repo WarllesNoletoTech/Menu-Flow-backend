@@ -52,6 +52,7 @@ class UpdateDevelopmentSettingsDto {
   @IsBoolean() aiEnabled!: boolean;
 }
 class RappidexIntegrationDto { @IsBoolean() enabled!: boolean; }
+class IfoodWidgetIntegrationDto { @IsBoolean() enabled!: boolean; @IsOptional() @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) merchantId?: string; }
 class DeliveryZoneDto { @IsOptional() @IsMongoId() id?: string; @IsEnum(DeliveryCoverageType) coverageType!: DeliveryCoverageType; @IsOptional() @IsString() @MinLength(1) name?: string; @IsNumber() @Min(0) fee!: number; @IsOptional() @IsBoolean() active?: boolean; }
 class PaymentMethodDto { @IsIn(['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD']) method!: string; @IsString() @MinLength(1) name!: string; @IsBoolean() active!: boolean; }
 class BusinessPeriodDto { @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) openTime!: string; @Matches(/^([01]\d|2[0-3]):[0-5]\d$/) closeTime!: string; }
@@ -79,6 +80,12 @@ export class RestaurantsController {
   @Get() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) list() { return this.restaurants.list(); }
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
   @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
+  @Get('integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  ifoodWidgetIntegrations() { return this.restaurants.ifoodWidgetIntegrations(); }
+  @Patch(':restaurantId/integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  updateIfoodWidgetIntegration(@Param('restaurantId') id: string, @Body() body: IfoodWidgetIntegrationDto) {
+    return this.restaurants.updateIfoodWidgetIntegration(id, body.enabled, body.merchantId);
+  }
   @Get('me') @Header('Cache-Control', 'no-store, private') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   mine(@Req() request: { user: { restaurantId: string } }): Promise<Record<string, unknown>> { return this.restaurants.ownerDetail(request.user.restaurantId); }
   @Get('my-context') @Roles(Role.RESTAURANT_ADMIN, Role.EMPLOYEE) @UseGuards(JwtGuard, RolesGuard)

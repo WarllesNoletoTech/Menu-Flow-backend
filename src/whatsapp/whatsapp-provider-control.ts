@@ -140,7 +140,8 @@ export async function controlledResponsesRequest(model: string, key: string, bod
     },signal);
     if (context.beforeStart) await boundedPreflight(context.beforeStart, signal); assertAvailable(); started = performance.now(); whatsappMetrics.increment('provider_request');
     const response = await fetcher('https://api.openai.com/v1/responses', { method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, signal, body: JSON.stringify(body) });
-    const data: any = await response.json().catch(error => { if (signal.aborted) throw signal.reason; return null; });
+    // Headers already establish the retry window. A slow or interrupted error
+    // body must not erase Retry-After and permit the next request immediately.
     if (response.status === 429 || response.status >= 500) {
       whatsappMetrics.increment(response.status === 429 ? 'provider_429' : 'provider_5xx');
       const failures = Math.min(8, (map.get(bucket)?.failures || 0) + 1);
@@ -150,7 +151,9 @@ export async function controlledResponsesRequest(model: string, key: string, bod
       const until=Math.min(8.64e15,Date.now()+delay);
       if (map.size < 256 || map.has(bucket)) map.set(bucket, { until: Math.max(map.get(bucket)?.until || 0, until), failures });
       if(context.pauses)await boundedPreflight(()=>context.pauses!.extend(bucket,until),signal);
-    } else if (response.ok) {
+    }
+    const data: any = await response.json().catch(error => { if (signal.aborted) throw signal.reason; return null; });
+    if (response.ok) {
       // A concurrent successful request must not erase a still-active rate-limit window.
       const state = map.get(bucket); if (state && state.until <= Date.now()) map.delete(bucket);
     }

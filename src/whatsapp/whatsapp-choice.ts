@@ -20,6 +20,7 @@ export function numberedOptions(products:AiProduct[],group?:AiProduct['groups'][
  return displayedProducts(products).map(p=>({productId:p.id,label:p.name}));
 }
 export function choiceNumbers(text:string):number[]|null{
+ if(/[?？]/u.test(text))return null;
  const v=checkoutCommand(text).replace(/^(?:(?:quero|prefiro|escolho|pode ser|vai ser)\s+)?(?:a[s]?\s+|o[s]?\s+)?(?:(?:opcao|opcoes|numero|numeros)\s+)?/,'').replace(/\b(?:um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove)\b/g,w=>digits[w]||w);
  if(!/^\d{1,2}(?:\s*(?:,|e|\/)\s*\d{1,2})*$/.test(v))return null;
  return [...new Set(v.split(/\s*(?:,|e|\/)\s*/).map(Number))];
@@ -48,6 +49,7 @@ export function quantityHint(text:string):number {
  return Math.min(20,Math.max(1,words[m[1]]||Number(m[1])||1));
 }
 export function exactAddonChoices(text:string,group:AiProduct['groups'][number]){
+ if(/[?？]/u.test(text))return null;
  const clean=(v:string)=>v.replace(/^(?:(?:eu )?(?:vou querer|gostaria de|queria|quero|prefiro|escolho|pode ser|vai ser|me ve|me manda|manda))\s+/,'').replace(/^(?:(?:a |uma )?(?:outra )?(?:metade|meia)|1\/2|(?:a )?outra)\s+(?:de\s+)?/,'').replace(/^(?:e de|de)\s+/,'').replace(/\s+por favor$/,'').trim();
  let v=clean(expandCatalogAliases(checkoutCommand(text)));
  // A maximum of two flavors does not mean two are required. Recognize explicit whole-pizza choices.

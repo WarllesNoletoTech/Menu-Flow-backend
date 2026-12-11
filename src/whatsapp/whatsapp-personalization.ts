@@ -23,9 +23,9 @@ const memoryPurpose=/\s+(?:para|pra) (?:me )?(?:recomendar(?: (?:nada|algo|produ
  * hypothetical discussion or conflicting follow-up is not an instruction. */
 export function privacyCommand(s:string):'ALLOW'|'FORGET'|null {
  const text=norm(s);
+ if(/[?？]/u.test(s))return null;
  // Granting permission remains confined to the existing affirmative commands.
  if(/^(?:pode lembrar meus pedidos|aceito a memoria|ativar memoria)$/.test(text))return 'ALLOW';
- if(/[?？]/u.test(s))return null;
  const clauses=text.split(/\s+e\s+|[,;.!]+/u).map(value=>value.trim().replace(/^(?:por favor|pfv)\s+/,'').replace(/\s+(?:por favor|pfv|obrigad[oa])$/,'').replace(memoryPurpose,'')).filter(Boolean);
  const courtesy=(value:string)=>/^(?:por favor|pfv|obrigad[oa])$/.test(value);
  return clauses.some(value=>revokeMemoryClause.test(value))&&clauses.every(value=>courtesy(value)||revokeMemoryClause.test(value))?'FORGET':null;
@@ -38,10 +38,10 @@ export function canRememberHistory(c:{memoryAllowedAt?:unknown;memoryForgotAt?:u
  const allowed=c.memoryAllowedAt?(c.memoryAllowedAt instanceof Date?c.memoryAllowedAt:new Date(String(c.memoryAllowedAt))).getTime():NaN;
  return Number.isFinite(forgotten)&&Number.isFinite(allowed)&&allowed>forgotten;
 }
-export const repeatRequest=(s:string)=>/^(?:(?:repete|repetir|quero repetir|(?:me )?(?:manda|mande|mandar|envia|envie|pode mandar)) (?:o |meu |o meu )?(?:ultimo|mesmo)(?: pedido)?|(?:quero |manda )?igual (?:ao anterior|da outra vez))$/.test(norm(s));
+export const repeatRequest=(s:string)=>!/[?？]/u.test(s)&&/^(?:(?:repete|repetir|quero repetir|(?:me )?(?:manda|mande|mandar|envia|envie|pode mandar)) (?:o |meu |o meu )?(?:ultimo|mesmo)(?: pedido)?|(?:quero |manda )?igual (?:ao anterior|da outra vez))$/.test(norm(s));
 export const decline=(s:string)=>/^(?:nao|agora nao|nao obrigado|nao obrigada|nao quero|nao precisa|so isso|so o pedido|somente isso|sem|dispenso|nada mais|2)$/.test(norm(s));
 export const declineCommercialOffer=(s:string)=>decline(s)||/^(?:nao[, ]+)?(?:so|somente|apenas) (?:isso|(?:o|a) (?:pedido|pizza|lanche|marmita|combo))(?: mesmo)?$|^(?:nao[, ]+)?(?:sem mais nada|sem extras|sem adicionais|nao quero mais nada|nao preciso de mais nada)$/.test(norm(s));
-export const acceptOffer=(s:string)=>/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim por favor|pode|pode sim|isso|isso mesmo|quero|quero sim|pode acrescentar|pode adicionar|pode incluir|pode colocar|sim pode incluir|sim pode colocar|sim coloca|coloca sim|inclui sim|bota sim|manda junto|pode mandar junto)$/.test(norm(s).replace(/[,;]+/g,'').replace(/\s+/g,' '));
+export const acceptOffer=(s:string)=>!/[?？]/u.test(s)&&/^(?:1|um|opcao 1|opcao um|sim|sim pode|sim por favor|pode|pode sim|isso|isso mesmo|quero|quero sim|pode acrescentar|pode adicionar|pode incluir|pode colocar|sim pode incluir|sim pode colocar|sim coloca|coloca sim|inclui sim|bota sim|manda junto|pode mandar junto)$/.test(norm(s).replace(/[,;]+/g,'').replace(/\s+/g,' '));
 export const historyAllowed=(type:unknown)=>type==='RESTAURANT'||type==='CLOTHING';
 const prohibitedSuggestion=(s:string)=>/\b(?:cerveja|chopp|vinho|vodka|whisky|whiskey|cachaca|alcool|alcoolica|alcoolico|gin|licor|medicamento|cigarro|tabaco|energetico|heineken|budweiser|brahma|skol|corona|amstel|stella|spaten|itaipava)\b/.test(norm(s));
 const nonAlcoholic=(s:string)=>/\b(?:refrigerantes?|sucos?|aguas?|coca[ -]?cola|guarana|fanta|sprite|pepsi|limonada|cha gelado|vitamina|cafe|agua de coco)\b/.test(norm(s));

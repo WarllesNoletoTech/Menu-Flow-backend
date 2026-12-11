@@ -221,15 +221,37 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     return { human };
   }
   async reply(id: string, cid: string, text: string, requestId: string) {
-    this.ensureReady(); const c = await this.conversation(id, cid);
-    if(c.sessionClosedAt)throw new BadRequestException('Atendimento encerrado. Aguarde uma nova mensagem do cliente.');
-    if (!withinWindow(c.lastIncomingAt)) throw new BadRequestException('Janela de 24 horas encerrada. Aguarde nova mensagem do cliente.');
-    if (c.optedOut) throw new BadRequestException('Cliente pausou as mensagens. Aguarde ele enviar MENU.');
-    const connection = await this.connections.findOne({ restaurantId: c.restaurantId, phoneNumberId: c.phoneNumberId }).lean();
-    if (!connection?.verifiedAt) throw new BadRequestException('Esta conversa não pertence ao número atualmente conectado.');
-    if (!text.trim()) throw new BadRequestException('Digite uma mensagem.');
-    await this.conversations.updateOne({ _id: c._id, restaurantId:c.restaurantId }, { $set: { human: true }, $inc:{automationRevision:1}, $unset: { handoffRequestedAt: 1, audioPromptKey: 1 } });
-    await this.messages.updateOne({ key: `manual:${id}:${requestId}` }, { $setOnInsert: { restaurantId: c.restaurantId, conversationId: c._id, key: `manual:${id}:${requestId}`, direction: 'OUT', text: text.trim(), status: 'pending', source: 'MANUAL' } }, { upsert: true });
+    this.ensureReady();
+    const rid=this.oid(id),conversationId=this.oid(cid),body=text.trim(),key=`manual:${rid}:${requestId}`;
+    if(!body)throw new BadRequestException('Digite uma mensagem.');
+    const replay=(row:any)=>{
+      if(!row)return false;
+      if(String(row.restaurantId)!==String(rid)||String(row.conversationId)!==String(conversationId)||row.direction!=='OUT'||row.source!=='MANUAL'||row.text!==body)
+        throw new ConflictException('Esta solicitação já foi usada para outra mensagem. Atualize a conversa antes de enviar.');
+      return true;
+    };
+    // A retry acknowledges the original accepted operation, including after a later resume.
+    if(replay(await this.messages.findOne({key}).lean()))return {queued:true};
+    try{
+      await this.messages.db.transaction(async session=>{
+        if(replay(await this.messages.findOne({key}).session(session).lean()))return;
+        const c=await this.conversations.findOne({_id:conversationId,restaurantId:rid}).session(session).lean();
+        if(!c)throw new NotFoundException('Conversa não encontrada.');
+        if(c.sessionClosedAt)throw new BadRequestException('Atendimento encerrado. Aguarde uma nova mensagem do cliente.');
+        if(!withinWindow(c.lastIncomingAt))throw new BadRequestException('Janela de 24 horas encerrada. Aguarde nova mensagem do cliente.');
+        if(c.optedOut)throw new BadRequestException('Cliente pausou as mensagens. Aguarde ele enviar MENU.');
+        const connection=await this.connections.findOne({restaurantId:rid,phoneNumberId:c.phoneNumberId}).session(session).lean();
+        if(!connection?.verifiedAt)throw new BadRequestException('Esta conversa não pertence ao número atualmente conectado.');
+        // The output and takeover commit together. A failed write cannot pause the bot alone.
+        await this.messages.create([{restaurantId:c.restaurantId,conversationId:c._id,key,direction:'OUT',text:body,status:'pending',source:'MANUAL'}],{session});
+        const changed=await this.conversations.updateOne({_id:conversationId,restaurantId:rid},
+          {$set:{human:true},$inc:{automationRevision:1},$unset:{handoffRequestedAt:1,audioPromptKey:1}},{session});
+        if(!changed.matchedCount&&!changed.modifiedCount)throw new ConflictException('A conversa mudou durante o envio. Atualize antes de tentar novamente.');
+      },{readPreference:'primary',readConcern:{level:'snapshot'},writeConcern:{w:'majority',j:true,wtimeoutMS:10_000}});
+    }catch(error){
+      // A concurrent insert can finish first; it is a replay only if its payload is identical.
+      if((error as {code?:unknown})?.code!==11000||!replay(await this.messages.findOne({key}).lean()))throw error;
+    }
     this.wakeQueue();
     return { queued: true };
   }
@@ -485,7 +507,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const urgentReply=await this.messages.findOne({...scope,direction:'OUT',controlReply:{$in:['stop','handoff']}}).select(select).sort({createdAt:1,_id:1}).lean();
     // An operator takeover may reply while an interrupted input waits for recovery.
     // Keep manual FIFO and its own provider backoff; revocations still take precedence.
-    const manual=!urgent&&!urgentReply&&oldest.direction==='IN'&&oldest.turnStartedAt&&!control?
+    const manual=!urgent&&!urgentReply&&!control&&oldest.source!=='MANUAL'?
       await this.messages.findOne({...scope,direction:'OUT',source:'MANUAL'}).select(select).sort({createdAt:1,_id:1}).lean():null;
     const message:any=urgent||urgentReply||manual||(oldest.direction==='IN'&&(oldest.turnStartedAt||control)?oldest:
       await this.messages.findOne({...scope,direction:'OUT'}).select(select).sort({createdAt:1,_id:1}).lean()||oldest);
@@ -520,11 +542,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       }
       return true;
     }catch(error){
+      if(!await this.ownsQueueTurn(connection,cid,turnOwner)){whatsappMetrics.increment('stale_turn');return;}
       if(error instanceof AiTurnSupersededError||(error as Error)?.name==='AiTurnSupersededError'){
         whatsappMetrics.increment('stale_turn');
         // An expired owner cannot complete the journal or overwrite another worker's recovery.
-        const stillOwns=!turnOwner||await this.conversations.exists({_id:cid,restaurantId:connection.restaurantId,aiTurnOwner:turnOwner,aiTurnExpiresAt:{$gt:new Date()}});
-        if(message.direction==='IN'&&leaseValid()&&stillOwns)await this.messages.updateOne({...scope,_id:message._id},{$set:{status:'received',...messageRetention('received'),error:'automatic_turn_superseded'},$unset:{turnRetryAt:1,turnReply:1}});
+        if(message.direction==='IN'&&leaseValid())await this.messages.updateOne({...scope,_id:message._id},{$set:{status:'received',...messageRetention('received'),error:'automatic_turn_superseded'},$unset:{turnRetryAt:1,turnReply:1}});
         return true;
       }
       const reason=error instanceof BadRequestException||error instanceof ServiceUnavailableException?error.message:'Erro interno ao processar mensagem. Contate o administrador.';
@@ -537,9 +559,14 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         }else {
           const attempts=(message.turnAttempts||0)+1;
           if(attempts>=queueMaxAttempts){
+            const current=await this.conversations.findOne({_id:cid,restaurantId:connection.restaurantId,
+              ...(turnOwner?{aiTurnOwner:turnOwner,aiTurnExpiresAt:{$gt:new Date()}}:{})}).select('+automationRevision').lean();
+            if(!current||!leaseValid())return;
+            const revision=current.automationRevision??0;
             whatsappMetrics.increment('dead_letter');
             await this.messages.updateOne({...scope,_id:message._id},{$set:{status:'failed',turnAttempts:attempts,error:'Recuperação esgotada; equipe deve conferir o atendimento.'},$unset:{turnRetryAt:1,retentionExpiresAt:1}},{timestamps:false});
-            await this.conversations.updateOne({_id:cid,restaurantId:connection.restaurantId},{$set:{human:true,handoffRequestedAt:new Date()},$inc:{automationRevision:1}});
+            await this.conversations.updateOne({...this.handoffWriteFilter(connection,current,message,revision),human:{$ne:true}},
+              {$set:{human:true,handoffRequestedAt:new Date(),automationRevision:revision+1}});
           }else {whatsappMetrics.increment('retry');await this.messages.updateOne({...scope,_id:message._id},{$set:{turnAttempts:attempts,turnRetryAt:new Date(Date.now()+queueRetryDelay(attempts)),error:reason}},{timestamps:false});}
         }
       }else{
@@ -561,6 +588,33 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     await this.messages.updateOne({_id:message._id,restaurantId:connection.restaurantId,status:{$in:['pending','sending']}},{$set:{status:retry?'pending':error instanceof ServiceUnavailableException?'unknown':'failed',sendAttempts:attempts,error:reason,...(retry?{turnRetryAt:new Date(Date.now()+queueRetryDelay(attempts,(error as MetaRateLimitException).retryAfterMs))}:{})},$unset:{retentionExpiresAt:1,...(!retry?{turnRetryAt:1}:{})}},{timestamps:false});
   }
   private sameAutomationRevision(message:any,conversation:any){return (message.sourceAutomationRevision??0)===(conversation.automationRevision??0);}
+  private async ownsQueueTurn(connection:any,cid:Types.ObjectId,turnOwner?:string){
+    if(!connection._queueLease)return true;
+    if(!connection._queueLease.valid())return false;
+    const [bound,owned]=await Promise.all([
+      this.connections.exists({_id:connection._id,restaurantId:connection.restaurantId,leaseOwner:connection._queueLease.owner,leaseUntil:{$gt:new Date()}}),
+      turnOwner?this.conversations.exists({_id:cid,restaurantId:connection.restaurantId,aiTurnOwner:turnOwner,aiTurnExpiresAt:{$gt:new Date()}}):Promise.resolve(true),
+    ]);
+    return !!bound&&!!owned;
+  }
+  private handoffWriteFilter(connection:any,c:any,message:any,revision=message.sourceAutomationRevision??c.automationRevision??0){
+    const epoch=revision===0?{automationRevision:{$in:[0,null]}}:{automationRevision:revision};
+    const received=message.createdAt?new Date(message.createdAt):undefined;
+    // A delayed control, audio fallback or recovery cannot undo a later operator resume.
+    // The epoch also fences a resume that races the outbound journal write.
+    return {_id:c._id,restaurantId:connection.restaurantId,optedOut:{$ne:true},sessionClosedAt:{$exists:false},
+      ...(message.aiTurnOwner?{aiTurnOwner:message.aiTurnOwner,aiTurnExpiresAt:{$gt:new Date()}}:{}),
+      $and:[epoch,...(received&&Number.isFinite(+received)?[{$or:[{automationResumedAt:{$exists:false}},{automationResumedAt:{$lt:received}}]}]:[])]};
+  }
+  private async applyHandoff(connection:any,c:any,message:any,revision=message.sourceAutomationRevision??c.automationRevision??0){
+    if(!await this.ownsQueueTurn(connection,c._id,message.aiTurnOwner))throw new AiTurnSupersededError();
+    const result=await this.conversations.updateOne(this.handoffWriteFilter(connection,c,message,revision),{$set:{human:true,handoffRequestedAt:new Date()}});
+    if(!result.matchedCount&&!result.modifiedCount){
+      if(!await this.ownsQueueTurn(connection,c._id,message.aiTurnOwner))throw new AiTurnSupersededError();
+      await this.messages.updateOne({restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,status:'pending',controlReply:'handoff'},
+        {$set:{status:'cancelled',...messageRetention('cancelled'),error:'Encaminhamento automático invalidado pelo estado atual do atendimento.'}});
+    }
+  }
   private guardedConversation(connection:any,c:any,message:any){
     if(!message.aiTurnOwner)return c;
     const owner=message.aiTurnOwner,revision=c.automationRevision??0;
@@ -623,6 +677,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const stop=['sair','parar','stop'].includes(command);
     const forget=privacyCommand(message.text)==='FORGET';
     const resume=['menu','inicio'].includes(command);
+    const handoff=message.controlIntent==='handoff'||wantsHuman(message.text);
     // Resume is an idempotent control operation, not a replay of a purchase.
     // Never override a human takeover during recovery; the customer can send MENU again.
     if(resume&&connection.enabled&&c.optedOut&&!c.human&&!c.sessionClosedAt){
@@ -633,14 +688,14 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if(forget)await this.conversations.updateOne({_id:c._id,restaurantId:scope.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1,aiTurnMemory:1}});
     if(!existing&&connection.enabled&&(!c.human||stop)&&(!c.optedOut||stop)&&!c.sessionClosedAt){
       c=this.guardedConversation(connection,c,message);
-      if(!stop&&!forget&&!resume&&c.aiAssertActive)await c.aiAssertActive();
-      const orderReply=!validJournal&&!stop&&!forget&&!resume?await this.ai.recoverInterruptedOrder(c,message.key):null;
-      const payload=validJournal?{...journal,...scope,key}: {...scope,key,direction:'OUT',text:stop?'Atendimento automático pausado. Envie MENU para retomar.':resume?'Atendimento automático retomado. Como posso ajudar?':orderReply?.text||interruptedTurnText,status:'pending',source:orderReply?.source||'FALLBACK',controlReply:stop?'stop':'',sourceAutomationRevision:c.automationRevision??0,...(message.createdAt?{sourceReceivedAt:new Date(message.createdAt)}:{})};
+      if(!stop&&!forget&&!resume&&!handoff&&c.aiAssertActive)await c.aiAssertActive();
+      const orderReply=!validJournal&&!stop&&!forget&&!resume&&!handoff?await this.ai.recoverInterruptedOrder(c,message.key):null;
+      const payload=validJournal?{...journal,...scope,key}: {...scope,key,direction:'OUT',text:stop?'Atendimento automático pausado. Envie MENU para retomar.':resume?'Atendimento automático retomado. Como posso ajudar?':handoff?messageTemplates(connection).handoffText:orderReply?.text||interruptedTurnText,status:'pending',source:handoff?'RULE':orderReply?.source||'FALLBACK',controlReply:stop?'stop':handoff?'handoff':'',sourceAutomationRevision:c.automationRevision??0,...(message.createdAt?{sourceReceivedAt:new Date(message.createdAt)}:{})};
       await this.messages.updateOne({key},{$setOnInsert:payload},{upsert:true});
       existing=await this.messages.findOne({...scope,key,direction:'OUT'}).select('+sourceAutomationRevision').lean();
     }
     if(stop||existing?.controlReply==='stop'&&this.sameAutomationRevision(existing,c))await this.conversations.updateOne({_id:c._id,restaurantId:scope.restaurantId},{$set:{optedOut:true},$unset:{handoffRequestedAt:1,aiTurnMemory:1}});
-    else if(existing?.controlReply==='handoff'&&this.sameAutomationRevision(existing,c)&&connection.enabled&&!c.optedOut)await this.conversations.updateOne({_id:c._id,restaurantId:scope.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});
+    else if(existing?.controlReply==='handoff'&&this.sameAutomationRevision(existing,c)&&connection.enabled&&!c.optedOut)await this.applyHandoff(connection,c,message,existing.sourceAutomationRevision??0);
     await done();
   }
   private async tickLegacy() {
@@ -766,7 +821,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (await this.messages.exists({key:`bot:${message.key}`,restaurantId:connection.restaurantId})) {
-      if(connection.enabled&&!c.human&&!c.optedOut){const queued=await this.messages.findOne({key:`bot:${message.key}`,restaurantId:connection.restaurantId,conversationId:c._id,controlReply:'handoff'}).select('+sourceAutomationRevision').lean();if(queued&&this.sameAutomationRevision(queued,c))await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});}
+      if(connection.enabled&&!c.human&&!c.optedOut){const queued=await this.messages.findOne({key:`bot:${message.key}`,restaurantId:connection.restaurantId,conversationId:c._id,controlReply:'handoff'}).select('+sourceAutomationRevision').lean();if(queued&&this.sameAutomationRevision(queued,c))await this.applyHandoff(connection,c,message,queued.sourceAutomationRevision??0);}
       await this.messages.updateOne({_id:message._id},{$set:{status:'received',...messageRetention('received')}}); return; }
     // Reopen only on a new customer message; explicit opt-out remains respected.
     const sentMs=new Date(message.sentAt).getTime();
@@ -782,7 +837,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       // Keep the original text without expiry and surface the reconciliation to the staff.
       if(connection.enabled&&!c.human&&!c.optedOut&&!c.sessionClosedAt){
         await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:'Uma mensagem anterior chegou com atraso. Vou preservar seu pedido atual e encaminhar à equipe para conferir os detalhes.',source:'FALLBACK',controlReply:'handoff',status:'pending'});
-        await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});
+        await this.applyHandoff(connection,c,message);
       }
       await this.messages.updateOne({_id:message._id,restaurantId:connection.restaurantId},{$set:{status:'failed',error:'out_of_order_requires_review'},$unset:{retentionExpiresAt:1}});return;
     }
@@ -807,7 +862,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         const live=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).lean();
         if(live&&!live.human&&!live.optedOut){
           await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:reply.text,source:'RULE',controlReply:reply.human?'handoff':'',status:'pending'});
-          if(reply.human)await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{human:true,handoffRequestedAt:new Date()}});
+          if(reply.human)await this.applyHandoff(connection,c,message);
         }
       }
       await this.messages.updateOne({_id:message._id},{$set:{status:'received',...messageRetention('received')}});return;
@@ -899,7 +954,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const greetingMenus=(reply.sendGreetingMenu||reply.sendRequestedMenu)&&!reply.human&&!reply.optedOut?activeGreetingMenus(connection):[];
       const greetingMenu=greetingMenus.length===1&&!isUploaded(greetingMenus[0])?greetingMenus[0]:undefined;
       await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:reply.text,source:reply.source||'RULE',controlReply:reply.optedOut?'stop':reply.human?'handoff':'',status:'pending',...(reply.relatedConfirmation?{relatedConfirmation:reply.relatedConfirmation}:{}),...(greetingMenu?{greetingMenu}:greetingMenus.length?{greetingMenus}:{})});
-      if (reply.human || (nonText&&!locationReply)) await this.conversations.updateOne({ _id: c._id, restaurantId: connection.restaurantId, human: { $ne: true }, optedOut: { $ne: true } }, { $set: { human: true, handoffRequestedAt: new Date() } });
+      if (reply.human || (nonText&&!locationReply)) await this.applyHandoff(connection,c,message);
     }
     if (stop) await this.conversations.updateOne({ _id: c._id }, { $set: { optedOut: true }, $unset: { handoffRequestedAt: 1, aiTurnMemory:1 } });
     await this.messages.updateOne({ _id: message._id }, { $set: { status: 'received', ...messageRetention('received') }, ...(message.turnStartedAt?{$unset:{turnReply:1,turnRetryAt:1,error:1}}:{}) });

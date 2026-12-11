@@ -20,6 +20,8 @@ export type BurstRow={key:string;direction:string;text:string;incomingKind?:stri
 const stamp=(v:unknown)=>v==null?NaN:new Date(v as string|number|Date).getTime();
 export function burstText(row:BurstRow):boolean {
  if(row.direction!=='IN'||row.incomingKind!=='text'||row.mediaKind||row.status!=='pending'||row.batchedInto||row.turnStartedAt||typeof row.text!=='string'||!row.text.trim()||row.text.length>MAX_BURST_CHARS)return false;
+ // Questions stay separate from subsequent choices; normalization removes '?'.
+ if(/[?？]/u.test(row.text))return false;
  const s=checkoutCommand(row.text);
  // Never merge numbered choices, confirmations, payment/address commands, privacy, opt-out, handoff, or links.
  if(privacyCommand(row.text)||affirmative(row.text)||choiceNumbers(row.text)||wantsHuman(row.text)||casualThanks(row.text)||casualWait(row.text)||conversationalQuestion(row.text))return false;

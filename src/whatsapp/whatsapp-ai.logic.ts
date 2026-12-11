@@ -71,7 +71,7 @@ export function addonChoices(product:AiProduct){
 }
 
 // A natural confirmation is only interpreted by the checkout state machine.
-export function affirmative(text:string){return /^(sim|sim pode|sim por favor|pode|pode sim|pode confirmar|pode finalizar|pode fazer|pode mandar|confirmo|confirmado|confirmar|fechado|isso|isso mesmo|tudo certo|esta certo|ta certo|correto|ok|okay|beleza|combinado|manda ver|pode enviar|sim pode enviar|pode enviar o pedido|pode fechar|sim pode fechar|pode mandar o pedido|sim pode mandar|sim pode confirmar|blz|bora|pode fechar sim|pode mandar sim|sim obrigado|sim obrigada)$/.test(checkoutCommand(text).replace(/[,;]+\s*/g,' ').replace(/\s+/g,' '));}
+export function affirmative(text:string){return !/[?？]/u.test(text)&&/^(sim|sim pode|sim por favor|pode|pode sim|pode confirmar|pode finalizar|pode fazer|pode mandar|confirmo|confirmado|confirmar|fechado|isso|isso mesmo|tudo certo|esta certo|ta certo|correto|ok|okay|beleza|combinado|manda ver|pode enviar|sim pode enviar|pode enviar o pedido|pode fechar|sim pode fechar|pode mandar o pedido|sim pode mandar|sim pode confirmar|blz|bora|pode fechar sim|pode mandar sim|sim obrigado|sim obrigada)$/.test(checkoutCommand(text).replace(/[,;]+\s*/g,' ').replace(/\s+/g,' '));}
 // A sentence asking the service to act is not a name or an unlabelled address field.
 // Leave it to the semantic turn instead of silently saving the request as personal data.
 const requestsServiceAction=(text:string)=>/^(?:me |pode |podem |poderia |consegue |conseguem |tem como |gostaria |preciso |queria |quero |nao |por favor |alguem |sera |voce |voces |vcs |chama |chame |transfere |transfira |passa |passe )/.test(checkoutCommand(text));

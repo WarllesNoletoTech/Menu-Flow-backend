@@ -494,6 +494,54 @@ export class WhatsappAiService implements OnModuleInit {
   };
  }
  private async cartProducts(c:any,d:Draft){return this.catalog(c.restaurantId,'',d.items);}
+ private explicitCartQuestion(text:string){
+  return /[?？]/u.test(text)&&(isCartEdit(text)||/^(?:(?:voce|voces) )?(?:pode|podem|poderia|poderiam|consegue|conseguem) (?:me )?(?:adicionar|acrescentar|incluir|colocar|trocar|substituir|remover|tirar|retirar)\b/.test(commerceLanguage(text)));
+ }
+ /** Read-only answer to a question during checkout. Never save/prepare or consume
+  * an option just because checkoutCommand removed the question punctuation. */
+ private async checkoutQuestion(c:any,d:Draft,bot:Parameters<typeof botReply>[1],text:string,plan?:AgentPlan){
+  const reply=(value:string)=>({text:value,source:'RULE' as const,relatedConfirmation:this.readOnlyConfirmation(d)});
+  if(wantsHuman(text))return {...botReply('atendente',bot),source:'RULE' as const};
+  const command=checkoutCommand(text);
+  const info=operationalQuestion(text)||(command.startsWith('pagamento ')?'PAYMENT_INFO':undefined);
+  if(info){const answer=await this.informationalReply(info,c,d,bot,text,'RULE');if(answer)return answer;}
+  if(plan&&['HOURS','DELIVERY','PAYMENT_INFO','TRACK'].includes(plan.intent)){const answer=await this.informationalReply(plan.intent,c,d,bot,text,'AI');if(answer)return answer;}
+  if(plan?.intent==='MENU')return {...botReply('1',bot),source:'RULE' as const,sendRequestedMenu:true,relatedConfirmation:this.readOnlyConfirmation(d)};
+  const mentions=catalogMentions(text).filter(m=>m.purpose==='information');
+  if(mentions.length){const found=await this.namedProducts(c.restaurantId,mentions);if(found.length){const products=[...new Map(found.map(x=>[x.product.id,x.product])).values()];return reply(products.slice(0,4).map(p=>`${p.name} — ${aiMoney(p.priceCents)} por unidade.`).join('\n')+'\n'+resumeQuestion(d));}}
+  if(d.cartEditProposal){
+   const proposal=d.cartEditProposal;const old=d.items[proposal.edit.index];
+   const products=await this.catalog(c.restaurantId,'',d.items,proposal.edit.replacement?[proposal.edit.replacement.productId]:[]);
+   if(old){const before=this.summary([old],products);return reply('A alteração ainda não foi aplicada. '+(proposal.edit.replacement?`Posso trocar ${before} por ${this.summary([proposal.edit.replacement],products)}?`:`Posso retirar ${before} do pedido?`));}
+   return reply('A alteração ainda não foi aplicada. Qual item deseja revisar?');
+  }
+  if(d.agentProposal)return reply('A opção ainda não foi aplicada. '+(d.pendingQuestion||'Confirma a opção proposta?'));
+  // A flavor question still belongs to the products/size already shown. Read
+  // their live flavor groups without selecting a product or changing the draft.
+  if(d.stage==='choice'&&!d.pendingOfferId&&flavorQuestion(text.replace(/？/gu,'?'))){
+   const ids=d.pendingLine?[d.pendingLine.productId]:d.candidateIds||[];
+   if(ids.length){
+    const live=(await this.catalog(c.restaurantId,'',d.items,ids)).filter(p=>ids.includes(p.id)&&(!d.pendingVariant||!!d.pendingLine||productVariant(p)===d.pendingVariant));
+    const seen=new Set<string>();const lines:string[]=[];
+    for(const p of live){for(const g of p.groups.filter(g=>/sabor/i.test(g.name))){const key=g.addons.map(a=>a.name).join('|');if(!key||seen.has(key))continue;seen.add(key);lines.push(`${p.name}: ${g.addons.slice(0,6).map(a=>a.name).join(', ')}${g.addons.length>6?' e outros':''}.`);if(lines.length>=3)break;}if(lines.length>=3)break;}
+    if(lines.length)return reply(lines.join('\n')+'\nQual sabor você gostaria? Posso mostrar mais opções depois de escolher a pizza.');
+   }
+  }
+  if(d.pendingLine){
+   const line=d.pendingLine;const product=(await this.catalog(c.restaurantId,'',d.items,[line.productId])).find(p=>p.id===line.productId);
+   const group=product?.groups.find(g=>g.id===line.groupId);
+   if(group)return reply(`${product!.name}\n${group.name}:\n${compactAddonText(group,true,line.addonPage??0)}\n${group.min===0?'Quer acrescentar alguma opção ou prefere seguir sem esse adicional?':'Qual opção você prefere?'}`);
+   return reply(d.pendingQuestion||'Qual opção você quer escolher para esse produto?');
+  }
+  const offerId=d.pendingOfferId||d.offerId;
+  if(offerId){const product=(await this.catalog(c.restaurantId,'',d.items,[offerId])).find(p=>p.id===offerId);return reply(product?`${product.name} — ${aiMoney(product.priceCents)}. Quer incluir no pedido?`:'Essa opção precisa ser conferida no cardápio. Qual produto você gostaria?');}
+  if(d.stage==='fulfillment'){const modes=[bot.deliveryEnabled?'entrega':'',bot.pickupEnabled?'retirada':''].filter(Boolean);return reply(modes.length?`As opções disponíveis são ${modes.join(' ou ')}. Qual você prefere?`:'Não há modalidade disponível agora. Podemos consultar um atendente.');}
+  if(d.stage==='payment'){const answer=await this.informationalReply('PAYMENT_INFO',c,d,bot,text,'RULE');if(answer)return answer;}
+  if(d.stage==='change')return reply(d.needsChange===true?'Para quanto precisa de troco?':'Vai precisar de troco? Se sim, para quanto?');
+  if(d.stage==='confirm'&&d.quote)return reply('Seu resumo continua aguardando confirmação. Se quiser enviar o pedido como está, responda sim; se precisar, podemos revisar.');
+  if(plan?.intent==='SEARCH'&&plan.productIds.length){const products=(await this.catalog(c.restaurantId,text,d.items,plan.productIds)).filter(p=>plan.productIds.includes(p.id));if(products.length)return reply(compactProductChoices(products)+'\n'+resumeQuestion(d));}
+  return reply(d.pendingQuestion||resumeQuestion(d));
+ }
  /** Read-only interruption: no save/prepare, no quote mutation, no implicit confirmation. */
  private async contextualPrice(c:any,d:Draft):Promise<string>{
   const continuation=d.operationProposal||d.cartEditProposal||d.agentProposal?' A alteração proposta ainda está pendente.':d.stage==='confirm'?' Para enviar, confira a revisão do pedido.':` ${resumeQuestion(d)}`;
@@ -586,10 +634,12 @@ export class WhatsappAiService implements OnModuleInit {
   if(d.fulfillment==='DELIVERY'&&!d.address){const field=nextAddressField(d.addressPartial);return this.ask(c,d,'address',addressQuestions[field||'street']);}
   if(d.fulfillment==='DELIVERY'&&d.address&&!d.address.mapUrl&&!d.locationAsked)return this.ask(c,d,'location',locationQuestion);
   if(!d.paymentMethod){const pay=await this.payments.find({restaurantId:c.restaurantId,active:true}).select('method').lean();const methods:string[]=pay.map(p=>p.method).filter(m=>typeof m==='string'&&Object.hasOwn(paymentLabel,m));let preferred:string|undefined;if(config.memory&&historyAllowed(store.establishmentType)){try{const live=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+memoryAllowedAt +memoryForgotAt').lean();const prior=await this.previousOrder({...c,memoryAllowedAt:live?.memoryAllowedAt,memoryForgotAt:live?.memoryForgotAt},pref.retentionDays);if(prior&&methods.includes(prior.paymentMethod))preferred=prior.paymentMethod;}catch(e){if(!unifiedEnabled())throw e;this.logger.warn('IA RC9: preferência de pagamento indisponível; exibindo formas atuais');}}return this.ask(c,d,'payment',`Como prefere pagar?\n${methods.map((m,i)=>`${i+1}. ${paymentLabel[m]}${m===preferred?' (última compra)':''}`).join('\n')||'Nenhuma forma de pagamento disponível. Consulte o cardápio ou peça um atendente.'}`,methods.map(m=>'pagamento '+m));}
-  if(d.paymentMethod==='CASH'&&d.needsChange===undefined)return this.ask(c,d,'change','Vai precisar de troco? Se sim, para quanto?');
+  // Mixed snapshots may persist an unanswered optional boolean as null.
+  // Only an explicit boolean records the customer's choice about cash change.
+  if(d.paymentMethod==='CASH'&&typeof d.needsChange!=='boolean')return this.ask(c,d,'change','Vai precisar de troco? Se sim, para quanto?');
   if(!this.customerName(c,d))return this.ask(c,d,'name','Qual nome coloco no pedido? 😊');
   try{
-   const input=this.checkoutInput(c,d);const p=await this.validatedQuote(String(c.restaurantId),input,'AI');if(d.needsChange&&(!d.changeForCents||d.changeForCents<p.totalCents)){d.needsChange=undefined;return this.ask(c,d,'change',`O total é ${aiMoney(p.totalCents)}. Para quanto precisa de troco?`);}
+   const input=this.checkoutInput(c,d);const p=await this.validatedQuote(String(c.restaurantId),input,'AI');if(d.needsChange&&(!Number.isSafeInteger(d.changeForCents)||d.changeForCents!<p.totalCents)){d.needsChange=undefined;return this.ask(c,d,'change',`O total é ${aiMoney(p.totalCents)}. Para quanto precisa de troco?`);}
    const code=randomBytes(4).toString('hex').toUpperCase();d.stage='confirm';d.pendingQuestion='Posso enviar o pedido para a loja?';d.checkoutChoices=undefined;d.quote={code,pricing:{developmentFeeCents:p.developmentFeeCents,totalCents:p.totalCents},fingerprint:this.quoteFingerprint(c,d,products,p),expires:Date.now()+10*60000,...(c.aiMessageKey?{promptKey:`bot:${c.aiMessageKey}`}:{})};await this.save(c,d);
    const budget= commercialEnabled()&&config.sales?c.aiDialogue?.budgetCents:undefined;
    const budgetWarning=budget!==undefined&&p.totalCents>budget?`\nO total ficou ${aiMoney(p.totalCents-budget)} acima do orçamento informado. Se quiser, podemos ajustar o pedido antes de enviar.`:'';
@@ -895,6 +945,10 @@ export class WhatsappAiService implements OnModuleInit {
    return {text:await this.ask(c,d,'address','Claro! '+addressQuestions.street),source:'RULE'};
   }
   if(adaptiveEnabled()&&pilot&&!message.aiSafetyReview&&!historyTurn&&!cartOperation&&!purchaseNotice&&!d.pendingKey&&!d.pendingLine&&!d.cartEditProposal&&!d.agentProposal&&!d.operationProposal&&!d.reviewingCart&&!d.repeatActiveId&&d.items.length&&!['historyChoice','memoryAddress','offer'].includes(d.stage||'')){
+   if(d.paymentMethod==='CASH'&&d.stage==='change'&&contextualYes(text)){
+    d.needsChange=true;d.changeForCents=undefined;
+    return {text:await this.ask(c,d,'change','Para quanto precisa de troco?'),source:'RULE'};
+   }
    const cash=d.paymentMethod==='CASH'?cashAnswer(text,d.stage):undefined;
    if(cash){d.needsChange=cash.needsChange;d.changeForCents=cash.changeForCents;d.quote=undefined;await this.save(c,d);return {text:await this.prepare(c,d,store),source:'RULE'};}
    if(d.fulfillment==='DELIVERY'&&(!d.memoryDerivedAddress||memory&&canRememberHistory(consent))){
@@ -1083,7 +1137,7 @@ export class WhatsappAiService implements OnModuleInit {
     next.quote=undefined;next.checkoutChoices=undefined;next.stage=undefined;
     await this.save(c,next);return {text:await this.prepare(c,next,store),source:'AI'};
    }
-   if(operationalPlan.intent==='APPLY_DRAFT'&&Array.isArray(operationalPlan.stagedItems)&&!message.aiSafetyReview&&!operationalQuestion(text)&&!conversationalQuestion(text)&&!isProductQuestion(text)&&!casualGreeting(text)&&!casualThanks(text)&&!explicitWait(text)&&!affirmative(text)&&!incomingMap(text)&&!explicitAddressFragment(text)&&!['name','address','location','change'].includes(d.stage||'')){
+   if(operationalPlan.intent==='APPLY_DRAFT'&&Array.isArray(operationalPlan.stagedItems)&&!message.aiSafetyReview&&!operationalQuestion(text)&&!conversationalQuestion(text)&&!isProductQuestion(text)&&!casualGreeting(text)&&!casualThanks(text)&&!explicitWait(text)&&!affirmative(text)&&(!/[?？]/u.test(text)||this.explicitCartQuestion(text))&&!incomingMap(text)&&!explicitAddressFragment(text)&&!['name','address','location','change'].includes(d.stage||'')){
     if(operationalPlan.checkoutProposal?.useAddress)return {text:'Vamos conferir os itens e o endereço separadamente para não perder nenhuma informação.',source:'AI'};
     const proposed=operationalPlan.stagedItems as CheckoutItem[];
     const live=await this.catalog(c.restaurantId,'',proposed);
@@ -1124,6 +1178,35 @@ export class WhatsappAiService implements OnModuleInit {
    }
    // A model-only destructive interpretation cannot erase a draft without explicit evidence.
    if(!cartOperation&&semanticCart==='CLEAR_CART')return {text:'Você quer esvaziar todo o carrinho em montagem? Se sim, diga “limpar carrinho”.',source:'AI'};
+  }
+  // Questions can consult an active checkout or request a reviewable cart change.
+  // They cannot authorize the legacy setters/cancellations below after punctuation
+  // normalization. Preserve the durable draft and every pending confirmation.
+  // A validated map URL uses '?' as URL syntax, not as a customer's question.
+  if(pilot&&!d.pendingKey&&/[?？]/u.test(text)&&!incomingMap(text)&&(d.stage||d.items.length||d.pendingLine||d.cartEditProposal||d.agentProposal)){
+   if(this.explicitCartQuestion(text)&&d.stage==='choice'&&d.pendingLine?.groupId&&!d.cartEditProposal&&!d.agentProposal&&operationalPlan?.intent==='SELECT_ADDONS'){
+    const line=d.pendingLine;const product=(await this.catalog(c.restaurantId,'',d.items,[line.productId])).find(p=>p.id===line.productId);
+    const group=product?.groups.find(g=>g.id===line.groupId);
+    const proposed=product&&group?validateConfiguration(operationalPlan,product,group.id,line.quantity):null;
+    if(proposed&&group&&product){
+     const ids=proposed.addons.map(a=>a.addonId);
+     d.agentProposal={productId:product.id,groupId:group.id,addonIds:ids,...(operationalCoreEnabled()&&c.aiMessageKey?{promptKey:`bot:${c.aiMessageKey}`}:{})};d.shownChoices=undefined;
+     d.pendingQuestion=`Você quis ${ids.map(id=>group.addons.find(a=>a.id===id)!.name).join(' e ')}?`;await this.save(c,d);
+     return {text:d.pendingQuestion,source:'AI'};
+    }
+   }
+   if(this.explicitCartQuestion(text)&&!d.pendingLine&&!d.cartEditProposal&&!d.agentProposal){
+    const proposedIds=(operationalPlan?.items||[]).flatMap(i=>i&&typeof i==='object'&&'productId' in i&&aiOid(i.productId)?[i.productId]:[]);
+    if(operationalPlan?.intent==='EDIT_CART'){const live=await this.catalog(c.restaurantId,text,d.items,proposedIds);return this.proposeCartEdit(c,d,operationalPlan,live);}
+    if(operationalPlan?.intent==='CART'){
+     const live=await this.catalog(c.restaurantId,text,d.items,proposedIds);const proposed=parseAiItems(operationalPlan.items,live);
+     if(proposed&&preservesCart(d.items,proposed)&&JSON.stringify(proposed)!==JSON.stringify(d.items)){
+      d.operationProposal={items:proposed,base:this.cartFingerprint(d),expires:Date.now()+5*60000,...(c.aiMessageKey?{promptKey:`bot:${c.aiMessageKey}`}:{})};d.quote=undefined;await this.save(c,d);
+      return {text:'Posso deixar seu carrinho assim?\n'+this.summary(proposed,live)+'\nConfirma essa alteração?',source:'AI'};
+     }
+    }
+   }
+   return this.checkoutQuestion(c,d,botData,text,operationalPlan);
   }
   // Recover only drafts, never orders already sent or an uncertain pending confirmation.
   if(pilot&&!d.pendingKey&&(d.invalidCart||cartOperation==='REMOVE_UNAVAILABLE'||d.stage==='choice'&&!d.pendingLine&&d.items.length)){
@@ -1465,10 +1548,14 @@ export class WhatsappAiService implements OnModuleInit {
    const retryKey=current?.aiCheckoutRetryKey;
    const key=this.checkoutKeyFor(c,retryKey)?retryKey:`wa-ai:${c._id}:${d.quote.code}`;
    if(d.pendingKey)return this.recoverPendingOrder(c,d,message.key);
+   // A quote from an older snapshot cannot turn an unanswered cash question into
+   // "no change" merely because null is falsey. Ask before claiming any order.
+   if(d.paymentMethod==='CASH'&&typeof d.needsChange!=='boolean')return {text:await this.ask(c,d,'change','Vai precisar de troco? Se sim, para quanto?'),source:'RULE'};
    let createAttempted=false;
    try{
     const products=await this.cartProducts(c,d);
     const pricing=await this.validatedQuote(String(c.restaurantId),this.checkoutInput(c,d),'AI');
+    if(d.paymentMethod==='CASH'&&d.needsChange&&(!Number.isSafeInteger(d.changeForCents)||d.changeForCents!<pricing.totalCents)){d.needsChange=undefined;return {text:await this.ask(c,d,'change',`O total é ${aiMoney(pricing.totalCents)}. Para quanto precisa de troco?`),source:'RULE'};}
     if(this.quoteFingerprint(c,d,products,pricing)!==d.quote.fingerprint){
      d.quote=undefined;await this.save(c,d);
      return {text:'O pedido sofreu alterações. Revise o novo resumo:\n'+await this.prepare(c,d,store)};

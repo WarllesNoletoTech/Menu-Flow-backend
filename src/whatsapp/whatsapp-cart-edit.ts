@@ -25,7 +25,7 @@ export function applyCartEdit(items:CheckoutItem[],products:AiProduct[],edit:Car
  return next;
 }
 export function exactCartEdit(text:string,items:CheckoutItem[],products:AiProduct[]):CartEdit|null {
- const v=commerceLanguage(text).replace(/[.!]+$/g,'');if(text.includes('?')||!isCartEdit(text))return null;
+ const v=commerceLanguage(text).replace(/[.!]+$/g,'');if(/[?？]/u.test(text)||!isCartEdit(text))return null;
  const prefix=/^(?:(?:por favor |eu |quero |queria |gostaria de |pode |poderia |voce pode |preciso |agora )+)?/;
  const s=v.replace(prefix,'');
  const change=/^(?:troca(?:r)?|substitu(?:ir|i|a)|muda(?:r)?)\s+(?:(.*?)\s+)?(?:por|para)\s+(.+)$/.exec(s);

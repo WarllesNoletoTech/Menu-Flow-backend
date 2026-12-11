@@ -67,6 +67,16 @@ test('RC4.8 full screenshot conversation: 8 variants grouped, size understood, f
  r=await f.respond('Vou querer metade calabresa e metade frango ao creme');assert.match(r.text,/borda/i);assert.doesNotMatch(r.text,/Qual opção de sabores/);assert.deepEqual(f.draft.pendingLine.addons.map(a=>a.addonId),[rc48oid(500),rc48oid(514)]);assert.equal(f.draft.pendingLine.productId,docs[4]._id);assert.equal(f.providerCalls,1);
  r=await f.respond('não');assert.match(r.text,/Calabresa/);assert.match(r.text,/Frango ao Creme/);assert.match(r.text,/entrega ou retirada/);assert.equal(f.draft.items.length,1);assert.equal(f.draft.items[0].productId,docs[4]._id);assert.equal(f.createCalls,0);
 });});
+test('Audit flavor questions preserve the whole draft and use only live products of the selected size',async()=>{const docs=rc48pizza(),f=fixture(docs,[{_id:cat,name:'Pizzas'}]);await withEnv(f,async()=>{
+ await f.respond('quero uma pizza');await f.respond('vou querer uma de 10 fatias');
+ const before=structuredClone(f.draft),providerCalls=f.providerCalls;
+ for(const text of ['Quais sabores?','Quais são os sabores disponíveis?','Quais sabores？']){
+  const r=await f.respond(text);assert.match(r.text,/Calabresa/,text);assert.match(r.text,/Nutella/,text);assert.doesNotMatch(r.text,/6 fatias|8 fatias|12 fatias/,text);assert.deepEqual(f.draft,before,text);assert.equal(f.providerCalls,providerCalls);assert.equal(f.createCalls,0);
+ }
+ // The saved candidates are context, not permission to show a removed product.
+ docs.splice(5,1);
+ const r=await f.respond('Quais sabores?');assert.match(r.text,/Calabresa/);assert.doesNotMatch(r.text,/Nutella|Pizza Doce|6 fatias|8 fatias|12 fatias/);assert.deepEqual(f.draft,before);assert.equal(f.providerCalls,providerCalls);assert.equal(f.createCalls,0);
+});});
 test('RC4.8 flavor list can expand and numbered choices remain tied to what was displayed',async()=>{const docs=rc48pizza(),f=fixture(docs,[{_id:cat,name:'Pizzas'}]);await withEnv(f,async()=>{
  await f.respond('quero uma pizza');await f.respond('vou querer uma de 10 fatias');await f.respond('1');assert.equal(f.draft.shownChoices.length,6);
  let r=await f.respond('15');assert.match(r.text,/1 a 6/);assert.equal(f.draft.pendingLine.addons.length,0);

@@ -121,3 +121,5 @@ WhatsappMessageSchema.index({ retentionExpiresAt:1 }, { name:'whatsapp_completed
 WhatsappMessageSchema.index({restaurantId:1,createdAt:-1,aiQualityEvents:1});
 
 WhatsappMessageSchema.index({ status:1, restaurantId:1, createdAt:1 });
+// Background observation uses terminal updates, so a late delivery is not lost.
+WhatsappMessageSchema.index({ restaurantId:1, updatedAt:1, _id:1 });

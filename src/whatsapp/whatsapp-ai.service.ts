@@ -87,9 +87,8 @@ export class WhatsappAiService implements OnModuleInit {
   }
   return result;
  }
- private async chooseModel(rid:Types.ObjectId,month:string,configured:string,ctx:RoutingContext,calls=1,held={sol:0,astra:0}){
-  const saved=await this.settings.findById(rid).select('aiModelMode').lean();
-  const mode=effectiveAiMode(saved?.aiModelMode);
+ private async chooseModel(rid:Types.ObjectId,month:string,configured:string,ctx:RoutingContext,calls=1,held={sol:0,astra:0},reservedMode?:AiMode){
+  const mode=reservedMode??effectiveAiMode((await this.settings.findById(rid).select('aiModelMode').lean())?.aiModelMode);
   if(mode!=='HYBRID')return routeModel(mode,configured,ctx,{total:0,sol:0,astra:0});
   const usage=await this.monthlyModelUsage(rid,month);
   return routeModel(mode,configured,ctx,{total:usage.total,sol:usage.sol+held.sol,astra:usage.astra+held.astra},calls);
@@ -354,17 +353,20 @@ export class WhatsappAiService implements OnModuleInit {
   // get usage rows, so unused tool slots never appear in billing or statistics.
   const reserve=async(index:number)=>this.admission.run(capacityKey,async()=>{
    await assertActiveAiTurn(c);
-   if(index<0||index>=maxSteps||capacity?.remaining===0||!await this.enabled(rid))return null;
+   if(index<0||index>=maxSteps||capacity?.remaining===0)return null;
+   // One fresh snapshot for every paid reservation, including tool continuations.
+   // No cross-turn authorization/budget/model cache and no guard is skipped.
+   const settings=await this.settings.findById(rid).select('aiEnabled aiBudget aiModelMode').lean();
+   if(!settings?.aiEnabled)return null;
    const day=dateKey(),month=day.slice(0,7);
    const [daily,monthly,perChat]=await Promise.all([this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.countDocuments(this.usageScope(c,day))]);
-   const limits=await this.limits(rid);
+   const limits=effectiveLimits(settings.aiBudget,installationLimits(process.env));
    const held=this.heldCapacity(rid,day,String(c._id),capacity);
    const calls=Math.min(capacity?.remaining??maxSteps,limits.daily-daily-held.daily,
     limits.monthly-monthly-held.monthly,limits.conversation-perChat-held.conversation);
    if(calls<=0){this.logger.warn(`IA: limite de chamadas atingido loja=${rid}`);return null;}
-   const model=capacity?.model??await this.chooseModel(rid,month,configured,context,calls,held);
+   const model=capacity?.model??await this.chooseModel(rid,month,configured,context,calls,held,effectiveAiMode(settings.aiModelMode));
    if(capacity&&(model===AI_MODELS.sol||model===AI_MODELS.astra)){
-    const settings=await this.settings.findById(rid).select('aiModelMode').lean();
     // Other processes can record usage despite the local reservation. Keep the chosen
     // model, but check its actual share before sending another paid request.
     if(effectiveAiMode(settings?.aiModelMode)==='HYBRID'&&!hybridCapacityAllows(model,await this.monthlyModelUsage(rid,month)))return null;

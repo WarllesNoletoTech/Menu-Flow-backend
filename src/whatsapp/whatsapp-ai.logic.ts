@@ -84,7 +84,13 @@ export function naturalName(text:string){
 export function categoryWords(name:string){return name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=4).map(w=>w.endsWith('ueres')?w.slice(0,-2):w.endsWith('s')?w.slice(0,-1):w);}
 export function categoryMatch(text:string,name:string){const words=new Set(categoryWords(expandCatalogAliases(text)));return categoryWords(expandCatalogAliases(name)).some(w=>words.has(w));}
 export function splitCategoryCorrection(text:string){const v=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();const m=v.match(/^(.*?)\s+(?:e\s+)?(?:nao|em vez de|ao inves de)\s+(.*)$/);return m?{positive:m[1],negative:m[2]}:{positive:v,negative:''};}
-export function nextAddressField(address:Record<string,string>={}){return (['street','number','neighborhood'] as const).find(k=>!address[k]);}
+// aiDraft is a Mixed document: MongoDB can persist an undefined nested field as
+// null. Legacy/malformed values must ask for the missing field, never crash the
+// normal reply and its recovery path or become invented checkout data.
+export function nextAddressField(address?:unknown){
+ const record:Record<string,unknown>=address&&typeof address==='object'&&!Array.isArray(address)?address as Record<string,unknown>:{};
+ return (['street','number','neighborhood'] as const).find(k=>typeof record[k]!=='string'||!(record[k] as string).trim());
+}
 export function addressAnswer(field:string,text:string){const v=text.trim().replace(/[.!?]+$/g,'');if(!v||v.length>100)return null;if(field==='zipCode')return /^\d{5}-?\d{3}$/.test(v.replace(/^cep\s*:?\s*/i,''))?v.replace(/^cep\s*:?\s*/i,''):null;if(field==='number')return /^(?:n[º°o.]?\s*)?(?:\d+[a-zA-Z]?(?:[ /-]\d+)?|s\/?n|sem n[uú]mero)$/i.test(v)?v.replace(/^n[º°o.]?\s*/i,''):null;if(!/\p{L}/u.test(v)||casualThanks(v)||requestsServiceAction(v)||affirmative(v)||/^(?:nao|quero|cancelar|trocar|adicionar|pix|dinheiro|menu|oi|ola)\b/.test(checkoutCommand(v)))return null;return v.replace(field==='neighborhood'?/^bairro\s*:?\s*/i:/^endere[çc]o\s*:?\s*/i,'').trim()||null;}
 
 // Variant aliases are grounded in the catalog and only resolved when a product context exists.

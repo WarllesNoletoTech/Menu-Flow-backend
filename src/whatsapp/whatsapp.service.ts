@@ -1,6 +1,6 @@
 import { splitWhatsappText, whatsappTextLimit } from './whatsapp-text';
 import { whatsappMetrics } from './whatsapp-observability';
-import { queueEnabled, queueLimit, queueLeaseMs, queueHeartbeatMs, queueRetryDelay, queueMaxAttempts, retryAfterMilliseconds, messageRetention, parallelQueue, rotateQueue, interruptedTurnText } from './whatsapp-queue';
+import { queueEnabled, queueLimit, queueLeaseMs, queueHeartbeatMs, queueRetryDelay, queueMaxAttempts, retryAfterMilliseconds, messageRetention, rotateQueue, interruptedTurnText } from './whatsapp-queue';
 import { operationalCoreEnabled } from './whatsapp-operational-state';
 import { unifiedEnabled, contextualYes } from './whatsapp-orchestrator';
 import { configuredGreetingMenu, parseGreetingMenu, greetingMenuKey, greetingMenuLabel, greetingMenuPayload, greetingDelivered, GreetingMenuType, GreetingAttachment, GreetingUpload, UploadedGreetingMenu, greetingLimit, validateGreetingLimit, listGreetingMenus, activeGreetingMenus, attachmentId, sameAttachment, isUploaded, uploadedTotal, ensureGreetingCapacity, validateGreetingUpload, uploadedGreetingPayload, MAX_GREETING_TOTAL_BYTES } from './whatsapp-greeting-menu';
@@ -41,6 +41,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private nextSendingSweep = 0;
   private queueCursor = 0;
   private readonly activeTenants = new Map<string,Promise<void>>();
+  private readonly activeTenantRefills = new Map<string,()=>void>();
   constructor(
     @InjectModel(WhatsappConnection.name) private readonly connections: Model<WhatsappConnection>,
     @InjectModel(WhatsappConversation.name) private readonly conversations: Model<WhatsappConversation>,
@@ -336,7 +337,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async tickParallel(waitForBatch:boolean) {
     const capacity=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_TENANTS,3,6):1;
-    if(this.stopping||this.busy||this.activeTenants.size>=capacity||!this.readiness().ready)return;
+    if(this.stopping||!this.readiness().ready)return;
+    // A durable arrival can use an idle lane without acquiring a second tenant lease.
+    // The periodic tick also sees arrivals accepted by another application process.
+    for(const refill of this.activeTenantRefills.values())refill();
+    if(this.busy||this.activeTenants.size>=capacity)return;
     this.busy=true;
     let endScan!:()=>void;
     this.scheduling=new Promise(resolve=>{endScan=resolve;});
@@ -399,46 +404,68 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       // Oldest pending conversation first; one head per conversation, not one message per store.
       const limit=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_CONVERSATIONS,4,8):1;
       const pageSize=limit*4;
-      // Let free lanes fetch another page while a slow sibling holds the tenant lease.
-      // Bound both the scan window and the number of IDs retained for one reservation.
-      const started=Date.now();
-      const selected:Types.ObjectId[]=[];
+      const running=new Map<string,{cid:Types.ObjectId;job:Promise<void>}>();
+      const deferred=new Map<string,Types.ObjectId>();
+      const original=new Set<string>();
       let available:Types.ObjectId[]=[];
-      let fetching:Promise<void>|undefined;
-      let exhausted=false;
+      let rescan=true,version=0,generation=0;
+      let wake:undefined|(()=>void);
+      const signal=()=>{version++;const resolve=wake;wake=undefined;resolve?.();};
+      const refill=()=>{generation++;deferred.clear();rescan=true;signal();};
       const fetchPage=async()=>{
+        const excluded=[...running.values()].map(row=>row.cid).concat([...deferred.values()]);
+        const now=new Date();
         const heads=await this.messages.aggregate<{_id:Types.ObjectId}>([
-          {$match:{restaurantId:rid,status:'pending',...(selected.length?{conversationId:{$nin:selected}}:{})}},
+          {$match:{restaurantId:rid,status:'pending',...(excluded.length?{conversationId:{$nin:excluded}}:{})}},
           {$sort:{createdAt:1,_id:1}},
-          {$group:{_id:'$conversationId',first:{$first:'$createdAt'},retryAt:{$first:'$turnRetryAt'},control:{$max:'$controlIntent'}}},
-          {$match:{$or:[{retryAt:null},{retryAt:{$lte:new Date()}},{control:{$in:['stop','handoff','forget']}}]}},
+          {$group:{_id:'$conversationId',first:{$first:'$createdAt'},retryAt:{$first:'$turnRetryAt'},control:{$max:'$controlIntent'},
+            manualReady:{$max:{$cond:[{$and:[{$eq:['$direction','OUT']},{$eq:['$source','MANUAL']},{$lte:[{$ifNull:['$turnRetryAt',new Date(0)]},now]}]},1,0]}}}},
+          {$match:{$or:[{retryAt:null},{retryAt:{$lte:now}},{control:{$in:['stop','handoff','forget']}},{manualReady:1}]}},
           {$sort:{first:1,_id:1}},{$limit:pageSize}
         ]);
-        available=heads.map(head=>head._id);
-        selected.push(...available);
-        exhausted=heads.length<pageSize;
+        return heads.map(head=>head._id).filter(cid=>!running.has(String(cid))&&!deferred.has(String(cid)));
       };
-      await fetchPage();
-      const take=async()=>{
-        while(valid()&&!this.stopping){
-          const next=available.shift();
-          if(next)return next;
-          if(exhausted||selected.length>=pageSize*4||Date.now()-started>=750)return;
-          fetching??=fetchPage().finally(()=>{fetching=undefined;});
-          await fetching;
+      this.activeTenantRefills.set(String(rid),refill);
+      try{
+        available=await fetchPage();
+        for(const cid of available)original.add(String(cid));
+        // This initial cohort is finite. New arrivals may fill free lanes while it runs,
+        // but cannot extend the reservation after its last original conversation finishes.
+        while(valid()&&original.size){
+          const observed=version;
+          while(available.length&&running.size<limit&&valid()&&original.size){
+            const cid=available.shift()!,id=String(cid);
+            if(running.has(id)||deferred.has(id))continue;
+            const admittedAt=generation;
+            const job=Promise.resolve().then(async()=>{
+              let awaitingWake=false;
+              try{
+                for(let i=0;i<4&&valid();i++){
+                  if(!await this.processConversation(connection,cid,valid)){awaitingWake=true;break;}
+                  madeProgress=true;
+                }
+              }catch{awaitingWake=true;this.logger.warn('WhatsApp: falha na fila de conversa.');}
+              finally{
+                // Debounce/backoff must wait for a new wake, not spin in another page.
+                if(awaitingWake&&generation===admittedAt)deferred.set(id,cid);
+                running.delete(id);original.delete(id);rescan=true;signal();
+              }
+            });
+            running.set(id,{cid,job});
+          }
+          if(!original.size||!valid())break;
+          if(!available.length&&running.size<limit&&rescan){
+            rescan=false;available=await fetchPage();
+            continue;
+          }
+          if(!running.size)break;
+          if(version!==observed)continue;
+          await new Promise<void>(resolve=>{wake=resolve;});
         }
-      };
-      const lanes=available.slice(0,limit);
-      await parallelQueue(lanes,limit,async()=>{
-        for(let cid=await take();cid;cid=await take()){
-          try{
-            for(let i=0;i<4&&valid();i++){
-              if(!await this.processConversation(connection,cid,valid))break;
-              madeProgress=true;
-            }
-          }catch{this.logger.warn('WhatsApp: falha na fila de conversa.');}
-        }
-      },()=>this.logger.warn('WhatsApp: falha ao buscar a próxima conversa.'));
+      }finally{
+        if(this.activeTenantRefills.get(String(rid))===refill)this.activeTenantRefills.delete(String(rid));
+        await Promise.allSettled([...running.values()].map(row=>row.job));
+      }
     }finally{
       clearInterval(timer);await renewal;
       // A stale worker can never release another worker's reservation.
@@ -456,8 +483,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const control=oldest.direction==='IN'&&(oldest.controlIntent||wantsHuman(oldest.text)||['sair','parar','stop','menu','inicio'].includes(normalize(oldest.text).replace(/[!?.,]+$/g,'').trim())||privacyCommand(oldest.text)==='FORGET');
     const urgent=await this.messages.findOne({...scope,direction:'IN',controlIntent:{$in:['stop','handoff','forget']}}).select(select).sort({createdAt:1,_id:1}).lean();
     const urgentReply=await this.messages.findOne({...scope,direction:'OUT',controlReply:{$in:['stop','handoff']}}).select(select).sort({createdAt:1,_id:1}).lean();
-    // Revocation may overtake a recovery/backoff; it never replays the interrupted purchase.
-    const message:any=urgent||urgentReply||(oldest.direction==='IN'&&(oldest.turnStartedAt||control)?oldest:
+    // An operator takeover may reply while an interrupted input waits for recovery.
+    // Keep manual FIFO and its own provider backoff; revocations still take precedence.
+    const manual=!urgent&&!urgentReply&&oldest.direction==='IN'&&oldest.turnStartedAt&&!control?
+      await this.messages.findOne({...scope,direction:'OUT',source:'MANUAL'}).select(select).sort({createdAt:1,_id:1}).lean():null;
+    const message:any=urgent||urgentReply||manual||(oldest.direction==='IN'&&(oldest.turnStartedAt||control)?oldest:
       await this.messages.findOne({...scope,direction:'OUT'}).select(select).sort({createdAt:1,_id:1}).lean()||oldest);
     if(message.turnRetryAt&&new Date(message.turnRetryAt).getTime()>Date.now())return;
     if(!leaseValid())return;

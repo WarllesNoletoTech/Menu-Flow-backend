@@ -18,7 +18,7 @@ export class ProviderLimiter {
   private active = 0;
   private readonly byTenant = new Map<string, number>();
   private waiting: Waiting[] = [];
-  private lastTenant?: string;
+  private readonly tenantRotation: string[] = [];
   constructor(private readonly maximum: number, private readonly perTenant: number, private readonly maxPending: number) {
     if (![maximum, perTenant, maxPending].every(value => Number.isInteger(value) && value > 0)) throw new Error('invalid_provider_limits');
   }
@@ -33,21 +33,41 @@ export class ProviderLimiter {
       const row: Waiting = { tenant, resolve, reject, signal, abort: () => {
         const index = this.waiting.indexOf(row);
         if (index < 0) return;
-        this.waiting.splice(index, 1); signal.removeEventListener('abort', row.abort); reject(signal.reason); this.drain();
+        this.waiting.splice(index, 1);
+        if (!this.waiting.some(waiter => waiter.tenant === tenant)) {
+          const turn = this.tenantRotation.indexOf(tenant);
+          if (turn >= 0) this.tenantRotation.splice(turn, 1);
+        }
+        signal.removeEventListener('abort', row.abort); reject(signal.reason); this.drain();
       } };
-      this.waiting.push(row); signal.addEventListener('abort', row.abort, { once: true }); this.drain();
+      this.waiting.push(row);
+      if (!this.tenantRotation.includes(tenant)) this.tenantRotation.push(tenant);
+      signal.addEventListener('abort', row.abort, { once: true }); this.drain();
     });
   }
   private drain() {
     while (this.active < this.maximum) {
-      const eligible = (row: Waiting) => (this.byTenant.get(row.tenant) || 0) < this.perTenant;
-      let index = this.waiting.findIndex(row => eligible(row) && row.tenant !== this.lastTenant);
-      if (index < 0) index = this.waiting.findIndex(eligible);
+      let index = -1;
+      // Visit each waiting tenant at most once. Merely avoiding the last tenant
+      // lets two busy tenants alternate forever ahead of a third eligible one.
+      const turns = this.tenantRotation.length;
+      for (let turn = 0; turn < turns; turn++) {
+        const tenant = this.tenantRotation.shift()!;
+        const first = this.waiting.findIndex(row => row.tenant === tenant);
+        if (first < 0) continue;
+        if ((this.byTenant.get(tenant) || 0) >= this.perTenant) {
+          this.tenantRotation.push(tenant);
+          continue;
+        }
+        index = first;
+        break;
+      }
       if (index < 0) return;
       const [row] = this.waiting.splice(index, 1);
+      if (this.waiting.some(waiter => waiter.tenant === row.tenant)) this.tenantRotation.push(row.tenant);
       row.signal.removeEventListener('abort', row.abort);
       if (row.signal.aborted) { row.reject(row.signal.reason); continue; }
-      this.lastTenant = row.tenant; this.active++; this.byTenant.set(row.tenant, (this.byTenant.get(row.tenant) || 0) + 1);
+      this.active++; this.byTenant.set(row.tenant, (this.byTenant.get(row.tenant) || 0) + 1);
       let released = false;
       row.resolve(() => {
         if (released) return;

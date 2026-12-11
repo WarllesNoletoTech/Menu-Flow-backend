@@ -23,7 +23,8 @@ export function checkoutFingerprint(input: CheckoutInput, source: 'WEB' | 'AI'):
     aiSuggestedProductId: source === 'AI' ? input.aiSuggestedProductId ?? null : null,
     confirmedPricing: input.confirmedPricing ?? null,
     items: input.items?.map(item => ({ productId: item.productId, quantity: item.quantity,
-      observation: item.observation ?? '', addons: item.addons ?? [], addonNames: item.addonNames ?? [] })),
+      // Absent selections use legacy addonNames; an explicit [] disables them.
+      observation: item.observation ?? '', addons: item.addons ?? null, addonNames: item.addonNames ?? [] })),
   };
   return createHash('sha256').update(JSON.stringify(canonical(payload))).digest('hex');
 }

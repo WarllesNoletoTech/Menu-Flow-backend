@@ -22,16 +22,22 @@ test('restaurant and customer listings query canonical ObjectIds', async () => {
   const service = serviceWithOrderModel(orders);
 
   await service.list(restaurantId);
+  assert.ok(filters.length > 0);
+  for (const filter of filters) {
+    assert.ok(filter.restaurantId instanceof Types.ObjectId);
+    assert.equal(filter.restaurantId.toHexString(), restaurantId);
+  }
+  filters.length = 0;
   await service.forCustomer(customerId);
-
-  assert.ok(filters[0].restaurantId instanceof Types.ObjectId);
-  assert.equal(filters[0].restaurantId.toHexString(), restaurantId);
-  assert.ok(filters[1].customerId instanceof Types.ObjectId);
-  assert.equal(filters[1].customerId.toHexString(), customerId);
+  assert.ok(filters.length > 0);
+  for (const filter of filters) {
+    assert.ok(filter.customerId instanceof Types.ObjectId);
+    assert.equal(filter.customerId.toHexString(), customerId);
+  }
 });
 
-test('listing rejects malformed tenant and account identifiers before querying', () => {
+test('listing rejects malformed tenant and account identifiers before querying', async () => {
   const service = serviceWithOrderModel({ find: () => assert.fail('database must not be queried') });
-  assert.throws(() => service.list('invalid'), BadRequestException);
+  await assert.rejects(() => service.list('invalid'), BadRequestException);
   assert.throws(() => service.forCustomer('invalid'), BadRequestException);
 });

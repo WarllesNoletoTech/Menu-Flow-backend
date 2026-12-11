@@ -367,13 +367,13 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY') return;
-    if (['PENDING', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(order.status)) return;
+    if (!['ACCEPTED', 'PREPARING', 'READY'].includes(order.status)) return;
     if (order.rappidexDeliveryId) return;
 
     const activated = await this.orders.updateOne(
       {
         _id: order._id,
-        status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
+        status: { $in: ['ACCEPTED', 'PREPARING', 'READY'] },
         rappidexDeliveryId: { $in: [null, ''] },
         rappidexCancelRequested: { $ne: true },
         rappidexSyncRequested: { $ne: true },
@@ -395,7 +395,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY' || !order.rappidexSyncRequested) return;
-    if (['PENDING', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(order.status)) return;
+    if (!['ACCEPTED', 'PREPARING', 'READY'].includes(order.status)) return;
 
     if (order.rappidexDeliveryId) {
       await this.orders.updateOne(
@@ -410,7 +410,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     const claimed = await this.orders.updateOne(
       {
         _id: order._id,
-        status: { $in: ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'] },
+        status: { $in: ['ACCEPTED', 'PREPARING', 'READY'] },
         rappidexDeliveryId: { $in: [null, ''] },
         rappidexSyncRequested: true,
         rappidexCancelRequested: { $ne: true },
@@ -647,8 +647,9 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       return;
     }
 
+    const attemptAt = new Date();
     const delayMinutes = Math.min(30, 2 ** Math.min(order.rappidexCancelAttempts ?? 0, 5));
-    const nextAttemptAt = new Date(Date.now() + delayMinutes * 60_000);
+    const nextAttemptAt = new Date(attemptAt.getTime() + delayMinutes * 60_000);
     const cancellation = await this.orders.updateOne(
       {
         _id: order._id,
@@ -656,8 +657,13 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         rappidexSyncStatus: { $ne: 'CANCELLED' },
         ...(readyAt ? {
           rappidexCancelRequested: true,
-          $or: [{ rappidexCancelNextAttemptAt: null }, { rappidexCancelNextAttemptAt: { $lte: readyAt } }],
-        } : {}),
+          $or: rappidexDue('rappidexCancelNextAttemptAt', readyAt),
+        } : {
+          $or: [
+            { rappidexCancelRequested: { $ne: true } },
+            ...rappidexDue('rappidexCancelNextAttemptAt', attemptAt),
+          ],
+        }),
       },
       {
         $inc: { rappidexCancelAttempts: 1 },
@@ -670,7 +676,20 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         },
       },
     );
-    if (!cancellation.matchedCount) return;
+    if (!cancellation.matchedCount) {
+      // An interactive cancellation must not report success while another worker
+      // still owns the remote request. The caller may only commit CANCELLED after
+      // a confirmed response; background jobs can simply leave the durable retry.
+      if (!retryOnFailure) throw new ConflictException('O cancelamento da entrega está em andamento. Aguarde a confirmação antes de tentar novamente.');
+      return;
+    }
+    const cancellationAttempt = {
+      _id: order._id,
+      rappidexCancelRequested: true,
+      rappidexCancelNextAttemptAt: nextAttemptAt,
+      rappidexSyncStatus: { $ne: 'CANCELLED' },
+      rappidexStatus: { $nin: ['CANCELADO', 'FINALIZADO'] },
+    };
 
     try {
       const response = await this.requestDeliveryAction<RappidexCancelResponse>(
@@ -680,22 +699,30 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       const responseStatus = String(response?.status || '').trim();
 
       if (response?.locked) {
+        // A webhook can overtake this HTTP response. Only apply the response's
+        // provisional status when the snapshot used for the request is unchanged.
+        // In particular a late ACAMINHO response cannot undo FINALIZADO/COLETADO.
+        if (RAPPIDEX_ASSIGNED_STATUSES.has(responseStatus) &&
+            RAPPIDEX_STATUS_RANK[responseStatus] >= (RAPPIDEX_STATUS_RANK[order.rappidexStatus ?? ''] ?? -1)) {
+          await this.orders.updateOne(
+            { ...cancellationAttempt,
+              rappidexStatus: order.rappidexStatus ?? null,
+              rappidexLastUpdateAt: order.rappidexLastUpdateAt ?? null },
+            { $set: {
+              rappidexStatus: responseStatus,
+              rappidexStatusLabel: RAPPIDEX_STATUS_LABELS[responseStatus],
+              // Only webhooks supply an authoritative remote event timestamp.
+            } },
+          );
+        }
         await this.orders.updateOne(
-          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
+          cancellationAttempt,
           {
             $set: {
               rappidexCancelRequested: false,
               rappidexSyncStatus: 'SYNCED',
               rappidexSyncError:
                 'A entrega já foi assumida por um motoboy e não pode mais ser cancelada pelo Menu Flow.',
-              ...(responseStatus
-                ? {
-                    rappidexStatus: responseStatus,
-                    rappidexStatusLabel:
-                      RAPPIDEX_STATUS_LABELS[responseStatus] || responseStatus,
-                    rappidexLastUpdateAt: new Date(),
-                  }
-                : {}),
             },
             $unset: { rappidexCancelNextAttemptAt: 1 },
           },
@@ -708,7 +735,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       if (response?.finished) {
         const message = 'A entrega já foi finalizada na Rappidex e não pode ser cancelada pelo Menu Flow.';
         await this.orders.updateOne(
-          { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' } },
+          cancellationAttempt,
           {
             $set: {
               rappidexCancelRequested: false, rappidexSyncStatus: 'SYNCED',
@@ -731,9 +758,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         );
       }
 
-      const cancelledAt = new Date();
-      await this.orders.updateOne(
-        { _id: order._id },
+      const cancelled = await this.orders.updateOne(
+        cancellationAttempt,
         {
           $set: {
             rappidexSyncRequested: false,
@@ -743,11 +769,19 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
             rappidexSyncError: '',
             rappidexStatus: 'CANCELADO',
             rappidexStatusLabel: RAPPIDEX_STATUS_LABELS.CANCELADO,
-            rappidexLastUpdateAt: cancelledAt,
+            // Preserve the webhook cursor: HTTP receipt time is not remote event time.
           },
           $unset: { rappidexCancelNextAttemptAt: 1 },
         },
       );
+      if (!cancelled.matchedCount && !retryOnFailure) {
+        // A stale HTTP response cannot authorize the caller's local CANCELLED
+        // write. Only another already-confirmed cancellation is equivalent.
+        const fresh = await this.orders.findById(order._id).lean();
+        const confirmed = fresh && fresh.rappidexStatus !== 'FINALIZADO' &&
+          (fresh.rappidexSyncStatus === 'CANCELLED' || fresh.rappidexStatus === 'CANCELADO');
+        if (!confirmed) throw new ConflictException('O estado da entrega mudou durante o cancelamento. Atualize o pedido antes de tentar novamente.');
+      }
     } catch (error) {
       if (error instanceof ConflictException) throw error;
       await this.orders.updateOne(
@@ -823,7 +857,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     this.retryRunning = true;
     try {
       const readyAt = new Date();
-      const live = ['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'];
+      const live = ['ACCEPTED', 'PREPARING', 'READY'];
       // Repair legacy orders that were accepted just before a restart. NOT_LINKED and
       // other explicit remote refusals are not reset to PENDING.
       const recoverable = ['ACCEPTED', 'PREPARING', 'READY'];

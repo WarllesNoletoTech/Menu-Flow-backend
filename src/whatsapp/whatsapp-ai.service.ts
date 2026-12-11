@@ -667,6 +667,8 @@ export class WhatsappAiService implements OnModuleInit {
   if(persist)await this.save(c,d);return undefined;
  }
  async respond(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]){
+  // Ephemeral diagnostics shared with the worker; no customer text or credentials.
+  c.aiTurnDiagnostics={stage:'configuration'};
   const config=await this.config(c.restaurantId);
   if(!config.enabled)return null;
   const milestones=new Set<string>();const events=new Set<QualityCode>();const turn={...c,aiMessageKey:message.key,aiReceivedAt:message.createdAt,aiConfig:config,aiMilestones:milestones,aiQualityEvents:events,aiBotData:botData};
@@ -700,12 +702,17 @@ export class WhatsappAiService implements OnModuleInit {
   if(c.aiMilestones instanceof Set)c.aiMilestones.add('CONFIRMED');
   return {text:response,source:'RULE' as const};
  }
- // Recovery-only entry point for an interrupted worker. Never calls checkout/create or OpenAI.
+ // Recovery-only entry point for an interrupted worker. Never replays the input,
+ // calls checkout/create or OpenAI. Resume only from the durable draft.
  async recoverInterruptedOrder(c:any,messageKey:string){
   const live=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId,human:{$ne:true},optedOut:{$ne:true},sessionClosedAt:{$exists:false}}).select('+aiDraft +aiStateRevision').lean();
   const d=live?.aiDraft as unknown as Draft|undefined;
-  if(!live||!d?.pendingKey)return null;
-  return this.recoverPendingOrder({...c,...live},d,messageKey);
+  if(!live||!d)return null;
+  if(d.pendingKey)return this.recoverPendingOrder({...c,...live},d,messageKey);
+  if(Array.isArray(d.items)&&d.items.length&&['address','location','payment','change','name','fulfillment'].includes(d.stage||'')){
+   return {...recoveryQuestion(d),source:'FALLBACK' as const};
+  }
+  return null;
  }
  private async recoverPendingOrder(c:any,d:Draft,messageKey:string){
   const key=d.pendingKey;
@@ -761,6 +768,7 @@ export class WhatsappAiService implements OnModuleInit {
   if(typeof message.text !== 'string')return null;
   let text: string = message.text.trim();c.aiOriginalText=text;c.aiStore=store;
   let command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft +memoryAllowedAt +memoryForgotAt +aiTurnMemory +aiCheckoutRetryKey +aiStateRevision').lean();c.aiTurnMemory=current?.aiTurnMemory;if(guardedAiTurn(c))c.aiStateRevision=current?.aiStateRevision??0;let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
+  if(c.aiTurnDiagnostics)c.aiTurnDiagnostics.stage=d.stage||'catalog';
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
   if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
   if(!d.pendingKey&&!message.aiSafetyReview&&casualWait(text))return {text:conversationalReply('WAIT',d)!,source:'RULE'};

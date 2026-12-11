@@ -986,14 +986,20 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException("Este status é exclusivo de pedidos de mesa.");
     const hasRappidexDelivery =
       order.fulfillment === "DELIVERY" && Boolean(order.rappidexDeliveryId);
+    // Match the existing UI rule even when a client invokes the endpoint directly:
+    // an uncertain remote creation may already have produced a courier delivery.
+    const rappidexManaged = order.fulfillment === "DELIVERY" && (
+      hasRappidexDelivery || Boolean(order.rappidexSyncRequested) ||
+      ['SYNCED', 'PENDING', 'FAILED', 'RELEASE_PENDING', 'CANCEL_PENDING'].includes(order.rappidexSyncStatus || '')
+    );
     const rappidexAssigned = this.rappidex?.isDeliveryAssignedStatus(
       order.rappidexStatus,
     );
-    if (hasRappidexDelivery && status === "OUT_FOR_DELIVERY")
+    if (rappidexManaged && status === "OUT_FOR_DELIVERY")
       throw new ConflictException(
         "O andamento da entrega é controlado pela Rappidex.",
       );
-    if (hasRappidexDelivery && status === "COMPLETED")
+    if (rappidexManaged && status === "COMPLETED")
       throw new ConflictException(
         "A conclusão desta entrega será recebida automaticamente da Rappidex.",
       );

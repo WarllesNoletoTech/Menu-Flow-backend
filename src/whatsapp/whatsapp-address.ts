@@ -46,10 +46,13 @@ export function collectAddress(text:string,previous:Record<string,string>,city:s
  let parts=[...leading.split(/[,;\n]+/).map(clean).filter(Boolean),...remainder];
  // Only split an unlabelled suffix when it matches a registered, active neighborhood.
  // Preserve street names such as "Rua Jardim Ipiranga" when no street body remains.
- if(parts.length&&streetPrefix.test(parts[0])&&!matches.some(m=>fold(m[1])==='bairro')){
+ // While the street is still missing, also accept an unprefixed name with at
+ // least two supplied name words before a registered neighborhood suffix.
+ const collectingStreet=!partial.street&&nextAddressField(partial)==='street';
+ if(parts.length&&(streetPrefix.test(parts[0])||collectingStreet&&!referencePrefix.test(parts[0]))&&!matches.some(m=>fold(m[1])==='bairro')){
   const words=parts[0].split(/\s+/);const suffixes=knownNeighborhoods.map(name=>({name,words:fold(name).split(/\s+/)})).filter(z=>z.words.length&&z.words.length<words.length).sort((a,b)=>b.words.length-a.words.length);
   const found=suffixes.find(z=>fold(words.slice(-z.words.length).join(' '))===z.words.join(' '));
-  if(found){const street=words.slice(0,-found.words.length).join(' ');if(streetPrefix.test(street)&&(!partial.neighborhood||fold(partial.neighborhood)===fold(found.name))&&put('neighborhood',found.name))parts[0]=street;}
+  if(found){const street=words.slice(0,-found.words.length).join(' ');const namedStreet=streetPrefix.test(parts[0])?streetPrefix.test(street):collectingStreet&&(street.match(/\p{L}[\p{L}'’.-]*/gu)||[]).length>=2&&!!addressAnswer('street',street);if(namedStreet&&(!partial.neighborhood||fold(partial.neighborhood)===fold(found.name))&&put('neighborhood',found.name))parts[0]=street;}
  }
  // A number followed by a neighborhood can be given in one reply without punctuation.
  if(partial.street&&parts.length){const m=parts[0].match(/^(\d+[a-z]?|s\/n)\s+([\p{L}].+)$/iu);if(m&&!partial.neighborhood)parts=[m[1],m[2],...parts.slice(1)];}

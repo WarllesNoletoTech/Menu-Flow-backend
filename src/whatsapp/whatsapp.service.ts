@@ -849,7 +849,12 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
           if((error as Error)?.name==='AiTurnSupersededError')throw error;
           // Never replay a failed turn: it may already have persisted a cart or an order.
           const code=(error as {code?:unknown}|null)?.code;
-          this.logger.warn(`IA: falha interna no fluxo loja=${connection.restaurantId} tipo=${error instanceof Error?error.name:'unknown'}${typeof code==='number'&&Number.isSafeInteger(code)?` codigo=${code}`:''}`);
+          const kind=error instanceof Error&&['Error','TypeError','ReferenceError','RangeError','ValidationError','CastError','MongoServerError','MongoNetworkError','MongoServerSelectionError','MongooseError','VersionError','TimeoutError','AbortError','BadRequestException','ServiceUnavailableException','AiRequestError','ProviderControlError'].includes(error.name)?error.name:'unknown';
+          const safeCode=typeof code==='number'&&Number.isSafeInteger(code)?code:typeof code==='string'&&['ECONNRESET','ETIMEDOUT','ECONNREFUSED','EAI_AGAIN','ENOTFOUND'].includes(code)?code:undefined;
+          const safeId=(value:unknown)=>typeof value==='string'&&/^[a-f0-9]{24}$/i.test(value)?value:'unknown';
+          const stage=c.aiTurnDiagnostics?.stage;
+          const safeStage=['configuration','catalog','choice','offer','memoryAddress','historyChoice','address','location','payment','change','name','fulfillment','confirm'].includes(stage)?stage:'unknown';
+          this.logger.warn(`IA: falha interna no fluxo loja=${safeId(String(connection.restaurantId))} conversa=${safeId(String(c._id))} mensagem=${safeId(String(message._id))} etapa=${safeStage} tipo=${kind}${safeCode!==undefined?` codigo=${safeCode}`:''}`);
           // A journaled turn has a recovery-only path. Do not force a handoff or
           // re-run a business action merely because a dependency threw an exception.
           if(message.turnStartedAt)throw new ServiceUnavailableException('Atendimento interrompido; recuperação pendente.');

@@ -144,7 +144,10 @@ export class RestaurantsService {
     if (enabled && !normalized) throw new BadRequestException('Vincule um merchantId antes de ativar o widget iFood.');
     try {
       const updated = await this.restaurants.findByIdAndUpdate(restaurantId,
-        { $set: { ifoodWidgetEnabled: enabled, ifoodWidgetMerchantId: normalized || undefined } },
+        {
+          $set: { ifoodWidgetEnabled: enabled, ...(normalized ? { ifoodWidgetMerchantId: normalized } : {}) },
+          ...(!normalized ? { $unset: { ifoodWidgetMerchantId: 1 } } : {}),
+        },
         { new: true, runValidators: true }).lean();
       if (!updated) throw new NotFoundException('Estabelecimento não encontrado.');
       return { restaurantId, enabled: Boolean(updated.ifoodWidgetEnabled), merchantId: updated.ifoodWidgetMerchantId ?? '' };

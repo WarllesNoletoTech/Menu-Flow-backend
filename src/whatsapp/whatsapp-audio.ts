@@ -34,7 +34,7 @@ export function opusDuration(bytes:Buffer):number {
   eos=!!(flags&4);offset=start+size;
  }
  if(!eos)invalidOgg('missing_eos');
- if(preSkip===undefined||last<=BigInt(preSkip))invalidOgg('invalid_duration');
+ if(preSkip===undefined||last<=BigInt(preSkip))return invalidOgg('invalid_duration');
  const seconds=Number(last-BigInt(preSkip))/48000;
  if(!Number.isFinite(seconds)||seconds>MAX_AUDIO_SECONDS)throw new VoiceError('audio_too_long');
  return seconds;

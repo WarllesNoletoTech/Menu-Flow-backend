@@ -52,7 +52,7 @@ export class WhatsappController {
   @Patch('admin/stores/:id/greeting-menu-limit') @Roles(Role.SUPER_ADMIN) greetingLimit(@Param('id') id:string,@Body() dto:GreetingMenuLimitDto){return this.service.setGreetingLimit(id,dto.limit);}
   @Get('conversations') @Header('Cache-Control', 'no-store, private') inbox(@Req() r: ActorRequest) { return this.service.inbox(r.user.restaurantId); }
   @Get('handoffs/pending') @Header('Cache-Control', 'no-store, private') pendingHandoffs(@Req() r: ActorRequest) { return this.service.pendingHandoffs(r.user.restaurantId); }
-  @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string) { return this.service.history(r.user.restaurantId, id, r.user.sub); }
+  @Get('conversations/:id') @Header('Cache-Control', 'no-store, private') history(@Req() r: ActorRequest, @Param('id') id: string, @Query('since') since?: string) { return this.service.history(r.user.restaurantId, id, r.user.sub, since); }
   @Patch('conversations/:id') mode(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ModeDto) { return this.service.mode(r.user.restaurantId, id, dto.human, r.user.sub); }
   @Post('conversations/:id/messages') reply(@Req() r: ActorRequest, @Param('id') id: string, @Body() dto: ReplyDto) { return this.service.reply(r.user.restaurantId, id, dto.text, dto.requestId, r.user.sub); }
   @Post('admin/ai-diagnose') @HttpCode(200) @Roles(Role.SUPER_ADMIN) @Throttle({ default: { limit: 3, ttl: 60_000 } }) @Header('Cache-Control', 'no-store, private') aiDiagnose() { return this.service.aiDiagnose(); }

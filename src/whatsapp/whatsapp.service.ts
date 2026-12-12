@@ -1,6 +1,7 @@
 import { splitWhatsappText, whatsappTextLimit } from './whatsapp-text';
 import { whatsappMetrics } from './whatsapp-observability';
 import { queueEnabled, queueLimit, queueLeaseMs, queueHeartbeatMs, queueRetryDelay, queueMaxAttempts, retryAfterMilliseconds, messageRetention, rotateQueue, interruptedTurnText } from './whatsapp-queue';
+import { whatsappHistoryCursor, whatsappHistorySince } from './whatsapp-history-sync';
 import { operationalCoreEnabled } from './whatsapp-operational-state';
 import { unifiedEnabled, contextualYes } from './whatsapp-orchestrator';
 import { configuredGreetingMenu, parseGreetingMenu, greetingMenuKey, greetingMenuLabel, greetingMenuPayload, greetingDelivered, GreetingMenuType, GreetingAttachment, GreetingUpload, UploadedGreetingMenu, greetingLimit, validateGreetingLimit, listGreetingMenus, activeGreetingMenus, attachmentId, sameAttachment, isUploaded, uploadedTotal, ensureGreetingCapacity, validateGreetingUpload, uploadedGreetingPayload, MAX_GREETING_TOTAL_BYTES } from './whatsapp-greeting-menu';
@@ -221,7 +222,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private reserveOperator(operatorId?: string) {
     return operatorId ? { operatorId, operatorUntil: new Date(Date.now() + 15 * 60_000) } : {};
   }
-  async history(id: string, cid: string, actorId?: string) {
+  async history(id: string, cid: string, actorId?: string, since?: string) {
+    // Capture the cursor before reads to avoid losing updates made in-flight.
+    const cursor = whatsappHistoryCursor();
     const row = await this.conversations.findOne({ _id: this.oid(cid), restaurantId: this.oid(id) })
       .select('+operatorId +operatorUntil').lean();
     if (!row) throw new NotFoundException('Conversa não encontrada.');
@@ -229,8 +232,18 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const reserved = !!(row.human && operatorId && operatorUntil && operatorUntil > new Date());
     const assignedElsewhere = reserved && operatorId !== actorId;
     const needsOperator = row.human && !reserved && !row.optedOut && !row.sessionClosedAt;
-    const messages = await this.messages.find({ restaurantId: row.restaurantId, conversationId: row._id }).sort({ createdAt: -1, _id: -1 }).limit(100).lean();
-    return { conversation, assignedElsewhere, needsOperator, canReply: !assignedElsewhere && withinWindow(row.lastIncomingAt) && !row.optedOut && !row.sessionClosedAt, messages: messages.reverse() };
+    const common = {conversation, assignedElsewhere, needsOperator,
+      canReply: !assignedElsewhere && withinWindow(row.lastIncomingAt) && !row.optedOut && !row.sessionClosedAt, cursor};
+    const scope = {restaurantId:row.restaurantId, conversationId:row._id};
+    const after = whatsappHistorySince(since);
+    if(after){
+      // Includes status changes to old messages; too many changes get a full snapshot.
+      const changes = await this.messages.find({...scope, updatedAt:{$gte:after}})
+        .sort({updatedAt:-1,_id:-1}).limit(101).lean();
+      if(changes.length<=100)return {...common, incremental:true, messages:changes.reverse()};
+    }
+    const messages = await this.messages.find(scope).sort({ createdAt: -1, _id: -1 }).limit(100).lean();
+    return {...common, incremental:false, messages:messages.reverse()};
   }
   async mode(id: string, cid: string, human: boolean, actorId?: string) {
     const c = await this.conversation(id, cid);
@@ -779,8 +792,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async readAudio(connection:any,c:any,message:any):Promise<string|undefined>{
     const scope={_id:message._id,restaurantId:connection.restaurantId,conversationId:c._id,direction:'IN'};
-    let code='audio_text_only';
-    if(connection.enabled&&!c.human&&!c.optedOut&&audioConfig().ready&&message.mediaId){
+    const audioSettings=audioConfig();
+    let code=audioSettings.code||'missing_media_id';
+    if(connection.enabled&&!c.human&&!c.optedOut&&audioSettings.ready&&message.mediaId){
       try{
         const result=await this.ai.transcribeAudio(this.guardedConversation(connection,c,message),message.key,()=>{
           const token=decryptToken(connection.encryptedToken,process.env.WHATSAPP_ENCRYPTION_KEY!);
@@ -798,6 +812,8 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if(!['audio_disabled','audio_quota','invalid_transcript','audio_too_long','audio_too_large'].includes(code))
           this.logger.warn('WhatsApp: falha de áudio '+code+(failure.reason?' reason='+failure.reason:''));
       }
+    }else if(audioSettings.ready&&!message.mediaId&&connection.enabled&&!c.human&&!c.optedOut){
+      this.logger.warn('WhatsApp: áudio recebido sem mediaId válido.');
     }
     await this.messages.updateOne(scope,{$set:{transcriptionStatus:'UNAVAILABLE',error:code},$unset:{mediaId:1}});
     if(connection.enabled&&!c.human&&!c.optedOut){

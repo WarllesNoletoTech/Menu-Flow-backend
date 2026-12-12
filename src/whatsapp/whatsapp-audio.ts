@@ -60,10 +60,63 @@ export async function downloadVoice(mediaId:string,phoneNumberId:string,version:
   return downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);
  }
 }
-export async function transcribeVoice(bytes:Buffer,key:string,fetcher:typeof fetch=fetch){
- const form=new FormData();form.set('model',AUDIO_MODEL);form.set('languages[]','pt');form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');form.set('prompt','Português brasileiro. Transcreva fielmente nomes de produtos, tamanhos, quantidades, valores e endereços. Não invente palavras.');
- const res=await audioStage('openai_audio',()=>fetcher('https://api.openai.com/v1/audio/transcriptions',{method:'POST',headers:{Authorization:`Bearer ${key}`},body:form,redirect:'error',signal:AbortSignal.timeout(18000)}));
- if(!res.ok)throw await providerError(res,`openai_audio_${res.status}`);const data:any=await res.json().catch(()=>{throw new VoiceError('openai_audio_invalid_response');});const text=typeof data?.text==='string'?data.text.trim():'';
- if(!text||text.length>4000)throw new VoiceError('invalid_transcript');return text;
+const minuteRates = {'gpt-transcribe':0.0045,'gpt-4o-mini-transcribe':0.003} as const;
+export type VoiceModel = keyof typeof minuteRates;
+export function audioConfig(env=process.env) {
+ const model=env.WHATSAPP_AI_AUDIO_MODEL?.trim()||AUDIO_MODEL;
+ const maxSeconds=Number(env.WHATSAPP_AI_AUDIO_MAX_SECONDS?.trim()||MAX_AUDIO_SECONDS);
+ const usdBrl=Number(env.WHATSAPP_AI_USD_BRL);
+ const code=env.WHATSAPP_AI_AUDIO_ENABLED!=='true'?'audio_text_only':
+  !env.OPENAI_API_KEY?.trim()||!env.WHATSAPP_AI_MODEL?.trim()?'missing_ai':
+  !Object.hasOwn(minuteRates,model)?'invalid_model':
+  !Number.isSafeInteger(maxSeconds)||maxSeconds<1||maxSeconds>MAX_AUDIO_SECONDS?'invalid_duration':
+  !Number.isFinite(usdBrl)||usdBrl<=0?'missing_exchange':undefined;
+ return {model:Object.hasOwn(minuteRates,model)?model as VoiceModel:AUDIO_MODEL,maxSeconds,usdBrl,code,ready:!code};
 }
-export function voiceCost(seconds:number,usdBrl:number):number|null{return Number.isFinite(usdBrl)&&usdBrl>0?seconds/60*0.0045*usdBrl:null;}
+export function voiceCost(seconds:number,usdBrl:number,model:VoiceModel=AUDIO_MODEL):number|null{
+ if(!Number.isFinite(usdBrl)||usdBrl<=0||!Number.isFinite(seconds)||seconds<=0||!Object.hasOwn(minuteRates,model))return null;
+ return seconds/60*minuteRates[model]*usdBrl;
+}
+
+// Only short, literal terms from the merchant's active catalog. No customer
+// name, address, chat history, free-form observations or prices in the prompt.
+export function voiceKeywords(names:string[]):string[]{
+ const terms=names.map(s=>s.trim()).filter(s=>s.length>=3&&s.length<=52&&
+  /^[\p{L}\p{M}\d '’&+().,/-]+$/u.test(s)&&!/\d{6,}/.test(s));
+ return [...new Set(terms)].slice(0,16);
+}
+const voicePrompt='Mensagem de voz em português do Brasil para uma loja. Preserve nomes, quantidades, tamanhos, sabores, números de endereço, negações e correções. Em trechos sem fala compreensível, use [inaudível].';
+export function voiceTranscript(data:{text?:unknown;logprobs?:unknown}|null,seconds?:number){
+ const text=typeof data?.text==='string'?data.text.trim():'';
+ const folded=text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+ if(!text||text.length>4000||!/[a-z0-9]/.test(folded)||text.includes(voicePrompt)||
+   /\b(?:inaudivel|ininteligivel|incompreensivel|som ambiente|sem fala|legendas pela comunidade)\b|\[(?:musica|silencio|ruido|barulho|aplausos|noise|inaudible)\]/.test(folded)||
+   /\b([a-z]{2,})(?:[\s,.!]+\1\b){5,}/.test(folded)||
+   (seconds!==undefined&&text.split(/\s+/).length>8+seconds*7))
+  throw new VoiceError('invalid_transcript');
+ if(Array.isArray(data?.logprobs)){
+  const scores=data.logprobs.map(x=>x?.logprob).filter(Number.isFinite);
+  if(scores.length && scores.reduce((a,b)=>a+b,0)/scores.length < -1)throw new VoiceError('invalid_transcript');
+ }
+ return text;
+}
+export async function transcribeVoice(bytes:Buffer,key:string,fetcher:typeof fetch=fetch,
+ options:{model?:VoiceModel;keywords?:string[];seconds?:number}={}){
+ const form=new FormData();
+ const model=options.model??AUDIO_MODEL;
+ form.set('model',model);
+ if(model===AUDIO_MODEL){
+  form.set('languages[]','pt');
+  for(const term of voiceKeywords(options.keywords||[]))form.append('keywords[]',term);
+ }else{
+  form.set('language','pt');
+  form.set('response_format','json');
+  form.append('include[]','logprobs');
+ }
+ form.set('file',new Blob([Uint8Array.from(bytes)],{type:'audio/ogg'}),'voice.ogg');
+ form.set('prompt',voicePrompt);
+ const res=await audioStage('openai_audio',()=>fetcher('https://api.openai.com/v1/audio/transcriptions',{method:'POST',headers:{Authorization:'Bearer '+key},body:form,redirect:'error',signal:AbortSignal.timeout(30000)}));
+ if(!res.ok)throw await providerError(res,'openai_audio_'+res.status);
+ const data=await res.json().catch(()=>{throw new VoiceError('openai_audio_invalid_response');});
+ return voiceTranscript(data,options.seconds);
+}

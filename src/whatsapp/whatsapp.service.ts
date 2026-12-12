@@ -10,7 +10,8 @@ import { incomingLocation, locationRecoveryReply } from './whatsapp-location';
 import { closeReason, isIdle, SESSION_IDLE_MS } from './whatsapp-session';
 import { audioPolicy, orderAuthorization } from './whatsapp-quality';
 import { privacyCommand } from './whatsapp-personalization';
-import { choiceNumbers } from './whatsapp-choice';
+import { audioConfig, downloadVoice, safeVoiceError } from './whatsapp-audio';
+import { choiceNumbers, voiceRecoveryMessage } from './whatsapp-choice';
 import { WhatsappAiService } from './whatsapp-ai.service';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -309,6 +310,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         const at = new Date(Number(message.timestamp) * 1000);
         if (!withinWindow(at) || !Number.isFinite(at.getTime())) continue;
         const audio = message.type === 'audio';
+        const mediaId = audio && connection.enabled && audioConfig().ready && typeof message.audio?.id==='string' && /^\d{1,40}$/.test(message.audio.id) ? message.audio.id : undefined;
         const location = incomingLocation(message);
         const text = (location?.text || (audio ? '[Áudio recebido]' : message.type === 'text' ? message.text?.body : message.interactive?.button_reply?.id || message.interactive?.list_reply?.id)) || '[Mensagem não textual: consulte o atendimento humano]';
         if (typeof text !== 'string') continue;
@@ -322,7 +324,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         // in queue order against the actual prompt, never cancel an earlier turn.
         const controlIntent=['sair','parar','stop'].includes(command)?'stop':command!=='4'&&wantsHuman(text)?'handoff':privacyCommand(text)==='FORGET'?'forget':undefined;
         const key = `in:${phoneNumberId}:${message.id}`;
-        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(controlIntent?{controlIntent}:{}), ...(location?.incomingKind?{incomingKind:location.incomingKind}:message.type==='text'?{incomingKind:'text'}:text.startsWith('[Mensagem não textual')?{incomingKind:'non_text'}:{}), ...(audio?{mediaKind:'audio'}:{}) }); }
+        try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(controlIntent?{controlIntent}:{}), ...(location?.incomingKind?{incomingKind:location.incomingKind}:message.type==='text'?{incomingKind:'text'}:text.startsWith('[Mensagem não textual')?{incomingKind:'non_text'}:{}), ...(audio?{mediaKind:'audio',mediaId}:{}) }); }
         catch (error: any) {
           if (error.code !== 11000) throw error;
           whatsappMetrics.increment('duplicate_incoming');
@@ -577,7 +579,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       await this.process(connection,{...turn,...(turnOwner?{aiTurnOwner:turnOwner}:{})});
       if(turn.direction==='IN')whatsappMetrics.increment('processed');
       if(turn.direction==='IN'){
-        const completed=await this.messages.updateOne({restaurantId:connection.restaurantId,conversationId:cid,_id:turn._id,status:{$ne:'pending'}},{$unset:{turnReply:1,turnRetryAt:1}},{timestamps:false});
+        const completed=await this.messages.updateOne({restaurantId:connection.restaurantId,conversationId:cid,_id:turn._id,status:{$ne:'pending'}},{$unset:{turnReply:1,turnRetryAt:1,mediaId:1}},{timestamps:false});
         if((completed.matchedCount||completed.modifiedCount)&&turn.batchMemberKeys?.length)await this.messages.updateMany({restaurantId:connection.restaurantId,conversationId:cid,batchedInto:turn.key,status:'received'},{$set:messageRetention('received')},{timestamps:false});
       }
       return true;
@@ -586,7 +588,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if(error instanceof AiTurnSupersededError||(error as Error)?.name==='AiTurnSupersededError'){
         whatsappMetrics.increment('stale_turn');
         // An expired owner cannot complete the journal or overwrite another worker's recovery.
-        if(message.direction==='IN'&&leaseValid())await this.messages.updateOne({...scope,_id:message._id},{$set:{status:'received',...messageRetention('received'),error:'automatic_turn_superseded'},$unset:{turnRetryAt:1,turnReply:1}});
+        if(message.direction==='IN'&&leaseValid())await this.messages.updateOne({...scope,_id:message._id},{$set:{status:'received',...messageRetention('received'),error:'automatic_turn_superseded'},$unset:{turnRetryAt:1,turnReply:1,mediaId:1}});
         return true;
       }
       const reason=error instanceof BadRequestException||error instanceof ServiceUnavailableException?error.message:'Erro interno ao processar mensagem. Contate o administrador.';
@@ -706,7 +708,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if(withinWindow(message.sentAt))await this.conversations.updateOne({_id:message.conversationId,restaurantId:connection.restaurantId},{$max:{lastIncomingAt:message.sentAt}},{timestamps:false});
     let c:any=await this.conversations.findOne({_id:message.conversationId,restaurantId:connection.restaurantId}).select('+aiTurnOwner +aiTurnExpiresAt +aiStateRevision +automationRevision').lean();
     const store=await this.restaurants.findById(connection.restaurantId).lean();
-    const done=async()=>{await this.messages.updateOne({...scope,_id:message._id,status:'pending'},{$set:{status:'received',...messageRetention('received')},$unset:{turnRetryAt:1,error:1,turnReply:1}});if(message.batchMemberKeys?.length)await this.messages.updateMany({...scope,batchedInto:message.key,status:'received'},{$set:messageRetention('received')},{timestamps:false});};
+    const done=async()=>{await this.messages.updateOne({...scope,_id:message._id,status:'pending'},{$set:{status:'received',...messageRetention('received')},$unset:{turnRetryAt:1,error:1,turnReply:1,mediaId:1}});if(message.batchMemberKeys?.length)await this.messages.updateMany({...scope,batchedInto:message.key,status:'received'},{$set:messageRetention('received')},{timestamps:false});};
     if(!c||!store||store.blocked||c.phoneNumberId!==connection.phoneNumberId||!withinWindow(c.lastIncomingAt)||!withinWindow(message.sentAt)){await done();return;}
     const key=`bot:${message.key}`;
     let existing=await this.messages.findOne({...scope,key,direction:'OUT'}).select('+sourceAutomationRevision').lean();
@@ -774,6 +776,46 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     for(const member of members){if(member!.status==='received')continue;const marked=await this.messages.updateOne({...scope,_id:member!._id,status:'pending',batchedInto:{$exists:false}},{$set:{status:'received',batchedInto:message.key}});if(!marked.modifiedCount)throw new BadRequestException('Agrupamento em conferência. Consulte a conversa.');}
     const all=[message,...members];const text=joinBurst(all);
     return {...message,text,fragments:all.map(r=>r.text),sentAt:members.at(-1)!.sentAt};
+  }
+  private async readAudio(connection:any,c:any,message:any):Promise<string|undefined>{
+    const scope={_id:message._id,restaurantId:connection.restaurantId,conversationId:c._id,direction:'IN'};
+    let code='audio_text_only';
+    if(connection.enabled&&!c.human&&!c.optedOut&&audioConfig().ready&&message.mediaId){
+      try{
+        const result=await this.ai.transcribeAudio(this.guardedConversation(connection,c,message),message.key,()=>{
+          const token=decryptToken(connection.encryptedToken,process.env.WHATSAPP_ENCRYPTION_KEY!);
+          return downloadVoice(message.mediaId,connection.phoneNumberId,process.env.WHATSAPP_GRAPH_VERSION!,token);
+        });
+        const saved=await this.messages.updateOne({...scope,status:'pending'},{
+          $set:{text:result.text,audioSeconds:result.seconds,transcriptionStatus:'TRANSCRIBED'},
+          $unset:{mediaId:1,error:1},
+        });
+        if(!saved.matchedCount&&!saved.modifiedCount)throw new AiTurnSupersededError();
+        return result.text;
+      }catch(error){
+        if((error as Error)?.name==='AiTurnSupersededError')throw error;
+        code=safeVoiceError(error).code;
+        if(!['audio_disabled','audio_quota','invalid_transcript','audio_too_long','audio_too_large'].includes(code))
+          this.logger.warn('WhatsApp: falha de áudio '+code);
+      }
+    }
+    await this.messages.updateOne(scope,{$set:{transcriptionStatus:'UNAVAILABLE',error:code},$unset:{mediaId:1}});
+    if(connection.enabled&&!c.human&&!c.optedOut){
+      const reply=audioPolicy(c.audioPromptKey,message.key);
+      if(!reply.human){
+        if(code==='invalid_transcript')reply.text='Não consegui entender o áudio com segurança. Pode repetir mais devagar ou escrever? Mantive seu pedido como estava.';
+        else if(code==='audio_too_long'||code==='audio_too_large')reply.text='Pode enviar um áudio menor, de até '+audioConfig().maxSeconds+' segundos e 4 MB, ou escrever a mensagem?';
+        else if(code!=='audio_text_only'&&code!=='audio_disabled')reply.text=voiceRecoveryMessage(code);
+        await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{audioPromptKey:message.key}});
+      }
+      const live=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).lean();
+      if(live&&!live.human&&!live.optedOut){
+        await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:'bot:'+message.key,direction:'OUT',text:reply.text,source:'RULE',controlReply:reply.human?'handoff':'',status:'pending'});
+        if(reply.human)await this.applyHandoff(connection,c,message);
+      }
+    }
+    await this.messages.updateOne(scope,{$set:{status:'received',...messageRetention('received')}});
+    return undefined;
   }
   private async process(connection: any, message: any) {
     if(connection._queueLease&&!connection._queueLease.valid())throw new AiTurnSupersededError();
@@ -891,27 +933,16 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     }
     if(!c.sessionStartedAt){const started=new Date();await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,sessionStartedAt:{$exists:false}},{$set:{sessionStartedAt:started}},{timestamps:false});c={...c,sessionStartedAt:started};}
     await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId},{$max:{lastProcessedIncomingAt:message.sentAt}},{timestamps:false});
-    const isAudio=message.mediaKind==='audio';
-    if(isAudio){
-      // No download, no transcription, no paid model call. Mark every audio, including legacy queued media.
-      await this.messages.updateOne({_id:message._id,restaurantId:connection.restaurantId},{$set:{transcriptionStatus:'UNAVAILABLE',error:'audio_text_only'},$unset:{mediaId:1}});
-      if(connection.enabled&&!c.human&&!c.optedOut){
-        const reply=audioPolicy(c.audioPromptKey,message.key);
-        // Retrying the same input after a crash must not count as a second audio.
-        if(!reply.human)await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId,human:{$ne:true},optedOut:{$ne:true}},{$set:{audioPromptKey:message.key}});
-        const live=await this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId}).lean();
-        if(live&&!live.human&&!live.optedOut){
-          await this.queueTurnReply(message,{restaurantId:connection.restaurantId,conversationId:c._id,key:`bot:${message.key}`,direction:'OUT',text:reply.text,source:'RULE',controlReply:reply.human?'handoff':'',status:'pending'});
-          if(reply.human)await this.applyHandoff(connection,c,message);
-        }
-      }
-      await this.messages.updateOne({_id:message._id},{$set:{status:'received',...messageRetention('received')}});return;
+    if(message.mediaKind==='audio'){
+      const text=await this.readAudio(connection,c,message);
+      if(!text)return;
+      message.text=text;
     }
     if(c.audioPromptKey&&(message.incomingKind==='text'||!message.text.startsWith('[')))await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId},{$unset:{audioPromptKey:1}});
     const command = normalize(message.text).replace(/[!?.,]+$/g,'').trim();
     // Revocation is honored even if the bot was disabled or a human took over. No automatic reply is forced in these cases.
     if(privacyCommand(message.text)==='FORGET')await this.conversations.updateOne({_id:c._id,restaurantId:connection.restaurantId},{$set:{memoryForgotAt:new Date()},$unset:{memoryAllowedAt:1,aiTurnMemory:1}});
-    const resume = ['menu','inicio'].includes(command);
+    const resume = message.mediaKind!=='audio'&&['menu','inicio'].includes(command);
     const stop = ['sair','parar','stop'].includes(command);
     const eligible = connection.enabled && (resume || stop || (!c.human && !c.optedOut));
     if (resume && connection.enabled) {

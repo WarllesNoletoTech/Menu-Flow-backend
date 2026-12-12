@@ -1,3 +1,5 @@
+import { audioConfig, transcribeVoice, VoiceError } from './whatsapp-audio';
+import { audioFields, audioReport, checkAudioStore, parseAudioBudget, reserveVoice } from './whatsapp-audio-budget';
 import { commercialEnabled, commercialQuery, commercialOptions, commercialSubtotal, renderCommercialOptions, type CommercialQuery } from './whatsapp-commercial';
 import { dialogueContextEnabled, readDialogue, observeDialogue, contextualUtterance, cartPriceQuestion, fieldAcknowledgement, dialogueProjection, explicitDialogueBudget } from './whatsapp-dialogue-context';
 import { applyAddonPricing } from '../orders/addon-pricing';
@@ -101,11 +103,67 @@ export class WhatsappAiService implements OnModuleInit {
  private async limits(rid:Types.ObjectId){const saved=await this.settings.findById(rid).select('aiBudget').lean();return effectiveLimits(saved?.aiBudget,installationLimits(process.env));}
  async budget(rid:Types.ObjectId){
   const day=dateKey(),month=day.slice(0,7);const global=installationLimits(process.env);
-  const [saved,daily,monthly,rows]=await Promise.all([this.settings.findById(rid).select('aiBudget aiModelMode').lean(),this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.aggregate([{$match:{restaurantId:rid,month}},{$group:{_id:{$ifNull:['$kind','TEXT']},requests:{$sum:1},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},audioSeconds:{$sum:'$audioSeconds'},cost:{$sum:'$estimatedCostBrl'},unknown:{$sum:{$cond:[{$or:[{$ne:['$status','OK']},{$eq:[{$ifNull:['$estimatedCostBrl',null]},null]}]},1,0]}}}}])]);
+  const [saved,daily,monthly,rows]=await Promise.all([this.settings.findById(rid).select('aiBudget aiModelMode '+audioFields).lean(),this.usage.countDocuments({restaurantId:rid,day}),this.usage.countDocuments({restaurantId:rid,month}),this.usage.aggregate([{$match:{restaurantId:rid,month}},{$group:{_id:{$ifNull:['$kind','TEXT']},requests:{$sum:1},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},audioSeconds:{$sum:'$audioSeconds'},cost:{$sum:'$estimatedCostBrl'},unknown:{$sum:{$cond:[{$or:[{$ne:['$status','OK']},{$eq:[{$ifNull:['$estimatedCostBrl',null]},null]}]},1,0]}}}}])]);
   const modelRows=await this.usage.aggregate([{$match:{restaurantId:rid,month}},{$group:{_id:'$model',requests:{$sum:1},inputTokens:{$sum:'$inputTokens'},outputTokens:{$sum:'$outputTokens'},audioSeconds:{$sum:'$audioSeconds'},cost:{$sum:'$estimatedCostBrl'},unknown:{$sum:{$cond:[{$or:[{$ne:['$status','OK']},{$eq:[{$ifNull:['$estimatedCostBrl',null]},null]}]},1,0]}}}},{$sort:{requests:-1}}]);
-  return {modelMode:effectiveAiMode(saved?.aiModelMode),configuredModel:process.env.WHATSAPP_AI_MODEL?.trim()||null,modelUsage:summarizeUsage(modelRows).map(({kind,...row})=>({model:kind,...row})),day,month,global,saved:saved?.aiBudget??{daily:null,monthly:null,conversation:null},limits:effectiveLimits(saved?.aiBudget,global),daily,monthly,usage:summarizeUsage(rows)};
+  return {audio:audioReport(saved,month),modelMode:effectiveAiMode(saved?.aiModelMode),configuredModel:process.env.WHATSAPP_AI_MODEL?.trim()||null,modelUsage:summarizeUsage(modelRows).map(({kind,...row})=>({model:kind,...row})),day,month,global,saved:saved?.aiBudget??{daily:null,monthly:null,conversation:null},limits:effectiveLimits(saved?.aiBudget,global),daily,monthly,usage:summarizeUsage(rows)};
  }
- async setBudget(rid:Types.ObjectId,input:unknown){let budget:AiBudget;let mode:AiMode|undefined;try{if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Informe os limites.');const {modelMode,...limits}=input as Record<string,unknown>;budget=parseBudget(limits);if(modelMode!==undefined)mode=parseAiMode(modelMode);}catch(e){throw new BadRequestException(e instanceof Error?e.message:'Limites inválidos.');}await this.admission.run(String(rid),async()=>{await this.settings.updateOne({_id:rid},{$set:{aiBudget:budget,...(mode?{aiModelMode:mode}:{})}},{upsert:true,runValidators:true});});return this.budget(rid);}
+ async setBudget(rid:Types.ObjectId,input:unknown){
+  let budget:AiBudget,mode:AiMode|undefined,audioSettings:ReturnType<typeof parseAudioBudget>|undefined;
+  try{
+   if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Informe os limites.');
+   const {modelMode,audio,...limits}=input as Record<string,unknown>;
+   budget=parseBudget(limits);
+   if(modelMode!==undefined)mode=parseAiMode(modelMode);
+   if(audio!==undefined)audioSettings=parseAudioBudget(audio);
+  }catch(e){throw new BadRequestException(e instanceof Error?e.message:'Limites inválidos.');}
+  await this.admission.run(String(rid),async()=>{
+   await this.settings.updateOne({_id:rid},{$set:{aiBudget:budget,...(mode?{aiModelMode:mode}:{}),...audioSettings}},{upsert:true,runValidators:true});
+  });
+  return this.budget(rid);
+ }
+ async transcribeAudio(c:any,messageKey:string,download:()=>Promise<{bytes:Buffer;seconds:number}>){
+  const rid=c.restaurantId as Types.ObjectId;
+  const config=audioConfig();
+  if(!config.ready)throw new VoiceError('audio_disabled');
+  const store=await this.settings.findById(rid).select(audioFields+' aiBudget').lean();
+  checkAudioStore(store,dateKey().slice(0,7));
+  if(quotaReached(effectiveLimits(store?.aiBudget,installationLimits(process.env)),0,0))throw new VoiceError('audio_quota');
+  await assertActiveAiTurn(c);
+  const {bytes,seconds}=await download();
+  if(seconds>config.maxSeconds)throw new VoiceError('audio_too_long');
+  await assertActiveAiTurn(c);
+  // Prefer visible choices and items already being assembled. Without a cart,
+  // use a small sample from the live menu of this store only.
+  const row=await this.conversations.findOne({_id:c._id,restaurantId:rid}).select('+aiDraft').lean();
+  const draft=row?.aiDraft as unknown as Draft|undefined;
+  const ids=[...(draft?.pendingLine?[draft.pendingLine.productId]:[]),...(draft?.candidateIds||[])];
+  const live=await this.catalog(rid,ids.length||draft?.items?.length?'':'quais produtos tem?',draft?.items||[],ids,undefined,8);
+  const keywords=live.flatMap(p=>[p.name,...p.groups.flatMap(g=>g.addons.map(a=>a.name)).slice(0,4)]);
+  const key='audio:'+messageKey;
+  const model=await this.admission.run(String(rid),async()=>{
+   await assertActiveAiTurn(c);
+   const day=dateKey();
+   return reserveVoice(this.settings,this.usage,{rid,cid:c._id,key,day,seconds,
+    sessionStartedAt:c.sessionStartedAt,held:this.heldCapacity(rid,day,String(c._id))});
+  });
+  const scope={restaurantId:rid,conversationId:c._id,key,kind:'AUDIO'};
+  let text:string;
+  try{
+   await assertActiveAiTurn(c);
+   if(!await this.settings.exists({_id:rid,aiEnabled:true,aiAudioEnabled:true,aiAudioMonthlyCents:{$gt:0}}))
+    throw new VoiceError('audio_disabled');
+   text=await transcribeVoice(bytes,process.env.OPENAI_API_KEY!.trim(),fetch,{model,keywords,seconds});
+  }catch(error){
+   // Even an uncertain response can be billable. Never replay a paid request.
+   await this.usage.updateOne(scope,{$set:{status:'UNCONFIRMED'}});
+   throw error;
+  }
+  await this.usage.updateOne(scope,{$set:{status:'OK'}});
+  await assertActiveAiTurn(c);
+  if(!await this.settings.exists({_id:rid,aiEnabled:true,aiAudioEnabled:true,aiAudioMonthlyCents:{$gt:0}}))
+   throw new VoiceError('audio_disabled');
+  return {text,seconds};
+ }
  async recoveryCandidates(rid:Types.ObjectId){
   const start=new Date(Date.now()-7*86400000);
   // Only the latest closed session, never opted-out customers or confirmed sessions.
@@ -426,7 +484,10 @@ export class WhatsappAiService implements OnModuleInit {
    }
   }
  }
- async diagnoseAudio(){return {ok:false,apiConnected:false,model:'disabled',elapsedMs:0,code:'audio_text_only'};}
+ async diagnoseAudio(){
+  const {ready,code,model,maxSeconds}=audioConfig();
+  return {ok:ready,apiConnected:false,configurationOnly:true,model,elapsedMs:0,code,maxSeconds};
+ }
  async diagnose(){
   const model=process.env.WHATSAPP_AI_MODEL?.trim()||'';const started=Date.now();
   if(!this.ready())return {ok:false,structuredResponse:false,model,elapsedMs:0,code:'configuration_missing'};
@@ -668,7 +729,7 @@ export class WhatsappAiService implements OnModuleInit {
    const budget= commercialEnabled()&&config.sales?c.aiDialogue?.budgetCents:undefined;
    const budgetWarning=budget!==undefined&&p.totalCents>budget?`\nO total ficou ${aiMoney(p.totalCents-budget)} acima do orçamento informado. Se quiser, podemos ajustar o pedido antes de enviar.`:'';
    const fees=[['Entrega',p.deliveryFeeCents],['Taxa de serviço',p.customerServiceFeeCents],['Taxa de desenvolvimento',p.developmentFeeCents],['Desconto',-p.discountCents]] as const;
-   return `Confere seu pedido? 😊\n${summary}\n${d.fulfillment==='DELIVERY'?'Entrega: '+[d.address?.street,d.address?.number,d.address?.neighborhood,d.address?.zipCode,d.address?.complement,d.address?.reference].filter(Boolean).join(', '):'Retirada no local'}${d.fulfillment==='DELIVERY'&&d.address?.mapUrl?' · Localização recebida':''} · ${paymentLabel[d.paymentMethod]||d.paymentMethod}${d.needsChange?` (troco para ${aiMoney(d.changeForCents!)})`:''}\nNome: ${this.customerName(c,d)}\nProdutos: ${aiMoney(p.subtotalCents)}${fees.filter(([,n])=>n!==0).map(([label,n])=>`\n${label}: ${aiMoney(n)}`).join('')}\n*Total: ${aiMoney(p.totalCents)}*${d.needsChange&&d.changeForCents!==undefined?`\nTroco: ${aiMoney(d.changeForCents-p.totalCents)}`:''}${budgetWarning}\n\nPosso enviar o pedido para a loja?`;
+   return `Confere seu pedido? 😊\n${summary}\n${d.fulfillment==='DELIVERY'?'Entrega: '+[d.address?.street,d.address?.number,d.address?.neighborhood,d.address?.zipCode,d.address?.complement,d.address?.reference].filter(Boolean).join(', '):'Retirada no local'}${d.fulfillment==='DELIVERY'&&d.address?.mapUrl?' · Localização recebida':''} · ${paymentLabel[d.paymentMethod]||d.paymentMethod}${d.needsChange?` (troco para ${aiMoney(d.changeForCents!)})`:''}\nNome: ${this.customerName(c,d)}\nProdutos: ${aiMoney(p.subtotalCents)}${fees.filter(([,n])=>n!==0).map(([label,n])=>`\n${label}: ${aiMoney(n)}`).join('')}\n*Total: ${aiMoney(p.totalCents)}*${d.needsChange&&d.changeForCents!==undefined?`\nTroco: ${aiMoney(d.changeForCents-p.totalCents)}`:''}${budgetWarning}\n\nPosso enviar o pedido para a loja?${c.aiVoice?' Se estiver certo, escreva SIM para confirmar.':''}`;
   }catch(e){this.quality(c,'FALLBACK');d.quote=undefined;d.reviewingCart=true;await this.save(c,d);return `${e instanceof BadRequestException?e.message:'Não consegui validar o pedido agora.'} Seus itens estão mantidos. Pode ajustar o pedido ou pedir para finalizar novamente.`;}
  }
  private quoteFingerprint(c:any,d:Draft,products:AiProduct[],pricing:unknown){
@@ -842,7 +903,7 @@ export class WhatsappAiService implements OnModuleInit {
  }
  private async respondCore(c:any,message:any,store:Restaurant,botData:Parameters<typeof botReply>[1]):Promise<{text:string;human?:boolean;optedOut?:boolean;source?:'AI'|'RULE'|'FALLBACK';sendGreetingMenu?:boolean;sendRequestedMenu?:boolean;relatedConfirmation?:string}|null>{
   if(typeof message.text !== 'string')return null;
-  let text: string = message.text.trim();c.aiOriginalText=text;c.aiStore=store;
+  let text: string = message.text.trim();c.aiOriginalText=text;c.aiStore=store;c.aiVoice=message.mediaKind==='audio';
   let command = checkoutCommand(text);const current=await this.conversations.findOne({_id:c._id,restaurantId:c.restaurantId}).select('+aiDraft +memoryAllowedAt +memoryForgotAt +aiTurnMemory +aiCheckoutRetryKey +aiStateRevision').lean();c.aiTurnMemory=current?.aiTurnMemory;if(guardedAiTurn(c))c.aiStateRevision=current?.aiStateRevision??0;let d=(current?.aiDraft as unknown as Draft|undefined)||{items:[]};const pilot=this.orderPilot();
   if(c.aiTurnDiagnostics)c.aiTurnDiagnostics.stage=d.stage||'catalog';
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
@@ -1583,6 +1644,9 @@ export class WhatsappAiService implements OnModuleInit {
   if(pilot&&['cancelar carrinho','cancelar meu carrinho','desistir','nao quero mais','cancelar o pedido','cancela o pedido'].includes(command)&&!d.pendingKey&&d.items.length){if(d.pendingKey)return {text:'Já existe uma confirmação em processamento. Peça um atendente antes de iniciar outro pedido.',human:true};await this.save(c,null);return {text:'Carrinho descartado. Nenhum novo pedido foi criado.'};}
   if(pilot&&d.memoryDerivedAddress&&(!memory||!canRememberHistory(consent))&&!d.pendingKey){d.address=undefined;d.addressPartial=undefined;d.locationAsked=undefined;d.memoryDerivedAddress=undefined;d.quote=undefined;return {text:await this.prepare(c,d,store),source:'RULE'};}
   if(pilot&&d.stage==='confirm'&&d.quote&&!d.reviewingCart&&!d.pendingLine&&!d.cartEditProposal&&!/[?？]/u.test(text)&&(/^confirmar\s+[a-f0-9]{8}$/.test(command)||orderAuthorization(text))){
+   // Speech recognition can drop a negation. A voice note can prepare a
+   // purchase but only a typed confirmation can authorize the final submission.
+   if(c.aiVoice)return {text:await this.prepare(c,d,store),source:'RULE'};
    const code=/^confirmar\s+([a-f0-9]{8})$/.exec(command)?.[1]?.toUpperCase()||d.quote?.code;if(!d.quote||d.quote.code!==code)return {text:'Confirmação inválida. Quer revisar o pedido?'};if(!d.pendingKey&&d.quote.expires<Date.now())return {text:'Vou atualizar os valores antes de enviar.\n'+await this.prepare(c,d,store)};
    const retryKey=current?.aiCheckoutRetryKey;
    const key=this.checkoutKeyFor(c,retryKey)?retryKey:`wa-ai:${c._id}:${d.quote.code}`;

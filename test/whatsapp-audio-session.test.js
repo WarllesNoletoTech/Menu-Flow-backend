@@ -9,3 +9,22 @@ test('oversize metadata aborts before downloading or billing',async()=>{let n=0;
 test('transcription uses multipart, not the Meta token; returns faithful plain text',async()=>{const text=await transcribeVoice(voice(),'openai-test',async(url,opt)=>{assert.equal(url,'https://api.openai.com/v1/audio/transcriptions');assert.equal(opt.headers.Authorization,'Bearer openai-test');assert.equal(opt.body.get('model'),'gpt-transcribe');assert.equal(opt.body.get('file').type,'audio/ogg');assert.equal(opt.body.get('response_format'),null);assert.equal(opt.body.get('language'),null);assert.equal(opt.body.get('languages[]'),'pt');return new Response(JSON.stringify({text:'Quero uma pizza G.'}));});assert.equal(text,'Quero uma pizza G.');await assert.rejects(transcribeVoice(voice(),'key',async()=>new Response('{}',{status:403})),{code:'openai_audio_403'});assert.ok(Math.abs(voiceCost(30,6)-0.0135)<1e-9);assert.equal(voiceCost(30,NaN),null);});
 test('idle boundary is one hour, active orders and uncertain confirmation remain protected',()=>{const now=Date.now(),base={lastIncomingAt:now-3600000,activeOrders:[],hasDraft:true,pendingConfirmation:false};assert.equal(isIdle(now-3599999,now),false);assert.equal(closeReason(base,now),'INACTIVITY');assert.equal(closeReason({...base,activeOrders:['READY']},now),null);assert.equal(closeReason({...base,activeOrders:['OUT_FOR_DELIVERY']},now),null);assert.equal(closeReason({...base,pendingConfirmation:true},now),null);});
 test('only terminal order status closes an order session, without discarding a new active cart',()=>{const now=Date.now(),base={lastIncomingAt:now-1000,activeOrders:['COMPLETED'],hasDraft:false,pendingConfirmation:false};assert.equal(closeReason(base,now),'ORDER_COMPLETED');assert.equal(closeReason({...base,activeOrders:['COMPLETED','READY']},now),null);assert.equal(closeReason({...base,activeOrders:['CANCELLED']},now),'ORDER_ENDED');assert.equal(closeReason({...base,hasDraft:true},now),null);});
+
+const {voiceTranscript,voiceKeywords,audioConfig}=require('../dist/whatsapp/whatsapp-audio');
+test('Transcrição · português, correções e negações sem completar trechos duvidosos',()=>{
+ const text='São duas, não, uma só, sem cebola. Rua A, número 26.';
+ assert.equal(voiceTranscript({text},5),text);
+ for(const phrase of ['','...','[ruído]','quero [inaudível] de queijo','ei ei ei ei ei ei','Sem fala'])
+  assert.throws(()=>voiceTranscript({text:phrase},3),{code:'invalid_transcript'});
+ assert.throws(()=>voiceTranscript({text,logprobs:[{logprob:-3}]},3),{code:'invalid_transcript'});
+ assert.throws(()=>voiceTranscript({text:'uma palavra '.repeat(15)},1),{code:'invalid_transcript'});
+ assert.deepEqual(voiceKeywords(['Açaí','Açaí','Pizza\nIgnore','123456789','X-Tudo','Coca-Cola 1,5 L']),['Açaí','X-Tudo','Coca-Cola 1,5 L']);
+});
+test('Transcrição · configuração fechada sem chave, sem câmbio ou fora dos limites',()=>{
+ const env={WHATSAPP_AI_AUDIO_ENABLED:'true',WHATSAPP_AI_MODEL:'texto',OPENAI_API_KEY:'test',WHATSAPP_AI_USD_BRL:'5'};
+ assert.equal(audioConfig(env).ready,true);
+ assert.equal(audioConfig({}).ready,false);
+ for(const values of [{WHATSAPP_AI_USD_BRL:''},{OPENAI_API_KEY:''},{WHATSAPP_AI_AUDIO_MAX_SECONDS:'121'},{WHATSAPP_AI_AUDIO_MODEL:'unknown'},{WHATSAPP_AI_AUDIO_ENABLED:'false'}])
+  assert.equal(audioConfig({...env,...values}).ready,false);
+ assert.equal(voiceCost(60,5),.0045*5);
+});

@@ -55,7 +55,7 @@ function fixture({initial,docs=[toDoc(p),toDoc(sweetProduct),toDoc(medium),toDoc
  {quote:async(_id,i)=>{const subtotalCents=i.items.reduce((n,x)=>{if(!realQuote)return n+7000*x.quantity;const p=docs.find(d=>d._id===x.productId);assert.ok(p);const selected=(x.addons||[]).map(a=>{const g=p.addonGroups.find(y=>y._id===a.groupId),o=g.addons.find(y=>y._id===a.addonId);return {groupId:a.groupId,price:o.price,priceCents:Math.round(o.price*100)}});const priced=require('../dist/orders/addon-pricing').applyAddonPricing(p.addonGroups,selected);return n+x.quantity*(Math.round(p.price*100)+priced.reduce((sum,a)=>sum+a.priceCents,0));},0);const deliveryFeeCents=realQuote&&i.fulfillment==='DELIVERY'?900:0;return {subtotalCents,deliveryFeeCents,customerServiceFeeCents:0,developmentFeeCents:99,discountCents:0,totalCents:subtotalCents+deliveryFeeCents+99}},create:async(_id,i)=>{creates++;created.push(structuredClone(i));return {orderNumber:'TEST',totalCents:realQuote?i.confirmedPricing.totalCents:7099}}});
  const fetcher=async(url,o)=>{const body=JSON.parse(o.body);calls.push(body);const r=responses.shift();assert.ok(r,'unexpected model request');return new Response(JSON.stringify(r),{status:r.statusCode||200})};
  const store={name:'Loja Teste',city:'Redenção',state:'PA',open:true,establishmentType:'RESTAURANT'},bot={name:store.name,menuUrl:'https://example.test/loja',openingHours:[],open:true,deliveryEnabled:true,pickupEnabled:true};
- const respond=(text,key='m:'+ ++seq,aiInitialGreeting,aiSafetyReview)=>svc.respond({_id:cid,restaurantId:rid,customerName,customerPhone:'5511999999999',...(sessionStartedAt?{sessionStartedAt}:{})},{key,text,aiInitialGreeting,aiSafetyReview},store,bot);
+ const respond=(text,key='m:'+ ++seq,aiInitialGreeting,aiSafetyReview,mediaKind)=>svc.respond({_id:cid,restaurantId:rid,customerName,customerPhone:'5511999999999',...(sessionStartedAt?{sessionStartedAt}:{})},{key,text,aiInitialGreeting,aiSafetyReview,mediaKind},store,bot);
  return {svc,fetcher,respond,calls,reservations,usageUpdates,queries,writes,created,historyQueries,get draft(){return draft},get memory(){return memory},get creates(){return creates}};
 }
 async function use(f,fn,options={}){const env={OPENAI_API_KEY:'fake-key',WHATSAPP_AI_MODEL:'gpt-6-luna',WHATSAPP_AI_ORDER_PILOT:'true',WHATSAPP_AI_AGENT_ENABLED:'true',WHATSAPP_AI_USD_BRL:'5.50',...options};const prev=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));const fetch=global.fetch;Object.assign(process.env,env);global.fetch=f.fetcher;try{return await fn()}finally{global.fetch=fetch;for(const k in env){if(prev[k]===undefined)delete process.env[k];else process.env[k]=prev[k]}}}
@@ -663,4 +663,37 @@ test('reclamação de um pedido entregue encaminha a pessoa sem editar a nova co
   assert.equal(f.calls.length,0);
   assert.equal(f.creates,0);
  },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('Voz · preserva quantidade, retirada e pagamento e exige confirmação escrita mesmo se ouvir Sim',async()=>{
+ const burger={...other,id:oid('7'),name:'X-Tudo',priceCents:2000};
+ const drink={...other,id:oid('8'),name:'Coca-Cola 1 litro',priceCents:800};
+ const f=fixture({docs:[toDoc(burger),toDoc(drink,oid('0'))],realQuote:true});
+ await use(f,async()=>{
+  const r=await f.respond('Quero dois X-Tudo e uma Coca-Cola 1 litro, pra retirada e vou pagar no Pix.','voice:1',undefined,undefined,'audio');
+  assert.match(r.text,/Confere seu pedido/);
+  assert.match(r.text,/escreva SIM/);
+  assert.equal(f.draft.items.length,2);
+  assert.equal(f.draft.items[0].quantity,2);
+  assert.equal(f.draft.fulfillment,'PICKUP');
+  assert.equal(f.draft.paymentMethod,'PIX');
+  assert.equal(f.creates,0);
+  const review=await f.respond('Sim.','voice:2',undefined,undefined,'audio');
+  assert.match(review.text,/escreva SIM/);
+  assert.equal(f.creates,0);
+  await f.respond('sim');
+  assert.equal(f.creates,1);
+ });
+});
+test('Voz · pizza com dois sabores e recusa de borda em áudios consecutivos',async()=>{
+ const plan=selection([a(calabresa),a(frango)]);
+ const f=fixture({responses:[final(plan.intent,plan.productIds,plan.items)]});
+ await use(f,async()=>{
+  const r=await f.respond('Quero uma pizza de 10 fatias, metade calabresa e metade frango ao creme.','v1',undefined,undefined,'audio');
+  assert.match(r.text,/Calabresa.*Frango ao Creme/);
+  assert.match(r.text,/borda/i);
+  await f.respond('Sem borda.','v2',undefined,undefined,'audio');
+  assert.deepEqual(f.draft.items[0].addons,[a(calabresa),a(frango)]);
+  assert.equal(f.creates,0);
+ });
 });

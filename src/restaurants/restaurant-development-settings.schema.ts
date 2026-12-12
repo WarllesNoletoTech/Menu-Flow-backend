@@ -29,6 +29,19 @@ export class RestaurantDevelopmentSettings {
   @Prop({ type: Object, default: undefined })
   aiBudget?: Record<string, unknown>;
 
+  @Prop({ default:false })
+  aiAudioEnabled!:boolean;
+
+  @Prop({ default:0, min:0, max:10000000 })
+  aiAudioMonthlyCents!:number;
+
+  // Updated in the same transaction as each unique AUDIO usage row.
+  @Prop({select:false})
+  aiAudioMonth?:string;
+
+  @Prop({select:false, min:0})
+  aiAudioReservedMicros?:number;
+
   @Prop({ type: String, enum: ['CONFIGURED','HYBRID','ECONOMY','ADVANCED','PREMIUM'], default: undefined })
   aiModelMode?: string;
 }

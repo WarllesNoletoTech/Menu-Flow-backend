@@ -85,6 +85,8 @@ export class Restaurant {
   @Prop({ select: false }) ifoodUpdatedAt?: Date;
   @Prop({ type: Types.ObjectId, ref: "User", select: false }) ifoodUpdatedBy?: Types.ObjectId;
   @Prop({ select: false }) ifoodPdvSince?: Date;
+  // Bind the explicit management grant to the exact merchant, never to a store name.
+  @Prop({ select: false, match: IFOOD_UUID }) ifoodManagedMerchantId?: string;
   @Prop({ select: false }) ifoodPollAfter?: Date;
   @Prop({ min: 0, select: false }) ifoodRevision?: number;
   @Prop({ enum: EstablishmentType, default: EstablishmentType.RESTAURANT })

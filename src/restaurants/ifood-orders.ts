@@ -55,6 +55,10 @@ type Details = {
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number }; items: { name: string; quantity: number }[];
 };
+function canManage(order: { test?: boolean }, store: Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodManagedMerchantId'>) {
+  return order.test === true || (!!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId);
+}
+
 type Store = { _id: Types.ObjectId; ifoodWidgetMerchantId: string; ifoodPdvSince: Date };
 
 export function eventMode() {
@@ -91,7 +95,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   async list(restaurantId: string, query: Query = {}) {
     if (!pdvConfigured()) return { enabled: false, items: [] };
     const store = await this.stores.findOne({ _id: restaurantId, blocked: false })
-      .select('ifoodWidgetMerchantId ifoodPdvSince timezone').lean();
+      .select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId timezone').lean();
     if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) return { enabled: false, items: [] };
     const base = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, placedAt: { $gte: store.ifoodPdvSince } };
     const fields = 'orderId displayId status placedAt totalCents items test -_id';
@@ -119,7 +123,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     ]);
     const items = rows.map(({ actionUntil, ...order }) => {
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
-      return { ...order, waiting, actions: waiting ? [] : allowedActions(order) };
+      const manageable = canManage(order, store);
+      return { ...order, manageable, waiting, actions: manageable && !waiting ? allowedActions(order) : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
     const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
@@ -147,17 +152,17 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
-  private async testOrder(restaurantId: string, orderId: string) {
-    const missing = () => new NotFoundException('Pedido de teste indisponível para esta loja.');
+  private async managedOrder(restaurantId: string, orderId: string) {
+    const missing = () => new NotFoundException('Pedido indisponível para gestão nesta loja.');
     if (!pdvConfigured() || !IFOOD_UUID.test(orderId)) throw missing();
     const store = await this.stores.findOne({ _id: restaurantId, blocked: false })
-      .select('_id ifoodWidgetMerchantId ifoodPdvSince').lean();
+      .select('_id ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId').lean();
     if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) throw missing();
     const order = await this.orders.findOne({
       restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: orderId.toLowerCase(),
-      placedAt: { $gte: store.ifoodPdvSince }, test: true,
+      placedAt: { $gte: store.ifoodPdvSince },
     }).lean();
-    if (!order) throw missing();
+    if (!order || !canManage(order, store)) throw missing();
     return { store, order, path: '/order/v1.0/orders/' + order.orderId };
   }
 
@@ -168,13 +173,13 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   }
 
   async cancelOptions(restaurantId: string, orderId: string) {
-    const { order, path } = await this.testOrder(restaurantId, orderId);
+    const { order, path } = await this.managedOrder(restaurantId, orderId);
     if (!allowedActions(order).includes('requestCancellation')) throw new ConflictException('Pedido fora da etapa de cancelamento.');
     return this.reasons(path);
   }
 
   async submit(actor: { sub: string; restaurantId: string }, orderId: string, input: IfoodActionDto) {
-    const { store, order, path } = await this.testOrder(actor.restaurantId, orderId);
+    const { store, order, path } = await this.managedOrder(actor.restaurantId, orderId);
     const { action, eventId } = input;
     if (order.eventId !== eventId || !allowedActions(order).includes(action)) {
       throw new ConflictException('Ação indisponível para o status atual. Atualize os pedidos.');
@@ -187,7 +192,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     }
     // Compare and set on the event shown to the operator. A second tab or dyno
     // cannot submit another command while the provider processes this one.
-    const key = { _id: order._id, restaurantId: store._id, merchantId: order.merchantId, eventId, test: true };
+    const key = { _id: order._id, restaurantId: store._id, merchantId: order.merchantId, eventId,
+      ...(order.test === true ? { test: true } : {}) };
     const actionUntil = new Date(Date.now() + 90000);
     const claimed = await this.orders.updateOne({
       ...key, $or: [{ actionUntil: null }, { actionUntil: { $lte: new Date() } }],
@@ -195,8 +201,10 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     if (!claimed.modifiedCount) throw new ConflictException('Aguarde a atualização do iFood antes de continuar.');
     const release = () => this.orders.updateOne({ ...key, actionUntil }, { $unset: { actionUntil: 1 } });
     try {
-      await this.audits.create({ actorId: actor.sub, action: 'IFOOD_TEST_ACTION_REQUESTED', targetType: 'IfoodOrder',
-        targetId: order._id, metadata: { restaurantId: actor.restaurantId, action, eventId } });
+      await this.audits.create({ actorId: actor.sub, targetType: 'IfoodOrder', targetId: order._id,
+        action: order.test === true ? 'IFOOD_TEST_ACTION_REQUESTED' : 'IFOOD_ACTION_REQUESTED',
+        metadata: { restaurantId: actor.restaurantId, action, eventId } });
+      // The projection includes the exact merchant grant. Recheck it after remote reason lookup and claim.
       if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, actionUntil })) {
         throw new ConflictException('O vínculo ou o pedido mudou. Atualize os pedidos.');
       }

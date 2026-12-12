@@ -20,7 +20,7 @@ type RestaurantInput = Omit<Partial<Restaurant>, 'establishmentTypeId'> & { esta
 type DevelopmentSettings = Pick<RestaurantDevelopmentSettings, 'developmentFeeEnabled' | 'developmentFeeMode' | 'aiEnabled'>;
 
 const ifoodConflict = 'A configuração mudou. Atualize os dados antes de salvar novamente.';
-const ifoodFields = 'ifoodWidgetMerchantId ifoodWidgetEnabled ifoodStoreName ifoodUpdatedAt ifoodRevision ifoodPdvSince';
+const ifoodFields = 'ifoodWidgetMerchantId ifoodWidgetEnabled ifoodStoreName ifoodUpdatedAt ifoodRevision ifoodPdvSince ifoodManagedMerchantId';
 
 function publicWidgetConfig({ name, widgetId, enabled, revision }: IfoodWidgetConfig) {
   return { name, widgetId, enabled, revision };
@@ -30,6 +30,7 @@ function ifoodBinding(store: Restaurant) {
   return {
     merchantId: store.ifoodWidgetMerchantId ?? '', storeName: store.ifoodStoreName ?? '',
     enabled: store.ifoodWidgetEnabled === true, revision: store.ifoodRevision ?? 0,
+    pdvManageAll: !!store.ifoodPdvSince && !!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId,
     updatedAt: store.ifoodUpdatedAt ?? null, pdvEnabled: !!store.ifoodPdvSince, pdvConfigured: pdvConfigured(),
   };
 }
@@ -189,13 +190,13 @@ export class RestaurantsService {
   }
 
   async updateIfoodWidgetIntegration(restaurantId: string, input: {
-    enabled: boolean; revision: number; merchantId?: string; storeName?: string; unlink?: boolean; pdvEnabled?: boolean;
+    enabled: boolean; revision: number; merchantId?: string; storeName?: string; unlink?: boolean; pdvEnabled?: boolean; pdvManageAll?: boolean;
   }, actorId: string) {
     const { enabled, revision, unlink } = input;
     const normalized = input.merchantId?.trim().toLowerCase();
     const storeName = input.storeName?.trim();
     if (enabled && !normalized) throw new BadRequestException('Informe o Merchant ID para ativar o widget.');
-    if (unlink && (input.pdvEnabled || input.merchantId !== undefined || input.storeName !== undefined)) {
+    if (unlink && (input.pdvEnabled || input.pdvManageAll || input.merchantId !== undefined || input.storeName !== undefined)) {
       throw new BadRequestException('Não envie os dados da loja ao desvincular.');
     }
     if (!unlink && (!storeName || !normalized || !IFOOD_UUID.test(normalized))) {
@@ -208,22 +209,27 @@ export class RestaurantsService {
     try {
       return await this.restaurants.db.transaction(async session => {
         const filter = { _id: restaurantId, ifoodRevision: expected };
-        const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince').session(session).lean();
+        const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId').session(session).lean();
         if (!previous) throw new ConflictException(ifoodConflict);
         const sameMerchant = !unlink && previous.ifoodWidgetMerchantId === normalized;
         const since = sameMerchant ? previous.ifoodPdvSince : undefined;
         const receive = !unlink && (input.pdvEnabled ?? !!since);
+        if (input.pdvManageAll && !receive) throw new BadRequestException('Habilite o PDV para permitir a gestão de pedidos.');
+        const manageAll = receive && (input.pdvManageAll ?? (!!since && previous.ifoodManagedMerchantId === normalized));
         const updated = await this.restaurants.findOneAndUpdate(
           filter,
           {
             $set: {
               ifoodWidgetEnabled: enabled, ifoodUpdatedAt: new Date(), ifoodUpdatedBy: updatedBy,
               ...(receive ? { ifoodPdvSince: since ?? new Date() } : {}),
+              ...(manageAll ? { ifoodManagedMerchantId: normalized } : {}),
               ...(unlink ? {} : { ifoodWidgetMerchantId: normalized, ifoodStoreName: storeName }),
             },
             $inc: { ifoodRevision: 1 },
-            ...(!receive ? { $unset: {
-              ifoodPdvSince: 1, ifoodPollAfter: 1, ...(unlink ? { ifoodWidgetMerchantId: 1, ifoodStoreName: 1 } : {}),
+            ...(!manageAll ? { $unset: {
+              ifoodManagedMerchantId: 1,
+              ...(!receive ? { ifoodPdvSince: 1, ifoodPollAfter: 1 } : {}),
+              ...(unlink ? { ifoodWidgetMerchantId: 1, ifoodStoreName: 1 } : {}),
             } } : {}),
           },
           { new: true, runValidators: true, session },

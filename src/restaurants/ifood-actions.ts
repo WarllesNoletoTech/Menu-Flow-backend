@@ -15,9 +15,9 @@ export const statuses: Record<string, string> = {
   CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
 };
 
-type State = { test?: boolean; status: string; orderType?: string; deliveredBy?: string };
+type State = { status: string; orderType?: string; deliveredBy?: string };
+// The caller must first authorize the order against the active merchant binding.
 export function allowedActions(order: State): Command[] {
-  if (order.test !== true) return [];
   if (order.status === statuses.PLACED) return ['confirm', 'requestCancellation'];
   if (order.status === statuses.CONFIRMED) return ['startPreparation', 'requestCancellation'];
   if (order.status === statuses.PREPARATION_STARTED) {

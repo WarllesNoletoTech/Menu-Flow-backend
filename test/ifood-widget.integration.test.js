@@ -320,7 +320,7 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.ok(outgoing.filter(path => path.endsWith('/oauth/token')).length <= 1);
     assert.ok(outgoing.every(path => path.endsWith('/oauth/token') || path.endsWith('/orders/' + orderId)));
   });
-  test('manual PDV commands require a current test order, owner, event and official cancellation reason', async t => {
+  test('default PDV commands require a current test order, owner, event and official cancellation reason', async t => {
     const merchantId = randomUUID(), orderId = randomUUID(), eventId = randomUUID();
     const source = '/me/ifood-orders/' + orderId;
     const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: randomUUID() };
@@ -386,6 +386,100 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.equal(await send('confirm'), 409);
     await db.model('Restaurant').updateOne({ _id: b._id }, { $unset: { ifoodPdvSince: 1 } });
     assert.equal(await send('confirm'), 404);
+    assert.equal(await db.model('Order').countDocuments(), 0);
+  });
+
+  test('merchant grant allows manual control without a test flag and is revoked on a binding change', async t => {
+    const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
+    const service = app.get(IfoodOrders);
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: randomUUID() };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const path = '/' + b.id + root;
+    const merchantId = randomUUID(), orderId = randomUUID();
+    const current = (await call(root, admin, 200)).find(row => row.restaurantId === b.id);
+    const enable = { ...binding(merchantId, current.revision), pdvEnabled: true };
+    await call(path, ownerB, 403, { ...enable, pdvManageAll: true });
+    await call(path, admin, 400, { ...enable, pdvEnabled: false, pdvManageAll: true });
+    await call(path, admin, 400, { ...enable, pdvManageAll: 'true' });
+    const linked = await call(path, admin, 200, enable);
+    assert.equal(linked.pdvManageAll, false);
+    const store = await db.model('Restaurant').findById(b.id).select('ifoodWidgetMerchantId ifoodPdvSince').lean();
+    const query = async (group = 'pending') => (await call('/me/ifood-orders?group=' + group, ownerB, 200)).items[0];
+    const actionPath = '/me/ifood-orders/' + orderId;
+    const createdAt = new Date(Date.now() + 1000).toISOString();
+    const original = global.fetch, sent = [];
+    let revoke, flagged;
+    t.mock.method(global, 'fetch', async (urlOrPath, options) => {
+      if (urlOrPath.startsWith(url)) return original(urlOrPath, options);
+      if (urlOrPath.endsWith('/oauth/token')) return Response.json({ accessToken: 'demo', expiresIn: 3600 });
+      const api = 'https://merchant-api.ifood.com.br/order/v1.0/orders/' + orderId;
+      if (urlOrPath === api) return Response.json({
+        id: orderId, displayId: '4200', merchant: { id: merchantId }, createdAt, test: flagged,
+        delivery: { deliveredBy: 'MERCHANT' }, orderType: 'DELIVERY', total: { orderAmount: 27 },
+        items: [{ name: 'Produto', quantity: 1 }],
+      });
+      if (urlOrPath === api + '/cancellationReasons') {
+        if (revoke) await revoke();
+        return Response.json([{ cancelCodeId: '501', description: 'Loja fechada' }]);
+      }
+      assert.equal(options.method, 'POST');
+      assert.ok(urlOrPath.startsWith(api + '/'));
+      sent.push(urlOrPath.slice(api.length + 1));
+      return new Response(null, { status: 202 });
+    });
+    let seq = 0;
+    const receive = fullCode => service.receive(store, { fullCode, id: randomUUID(), orderId, merchantId,
+      createdAt: new Date(Date.parse(createdAt) + (++seq * 1000)).toISOString() });
+    const command = async (item, action, token = ownerB, extra = {}) => (await fetch(url + '/restaurants' + actionPath + '/actions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId: item.eventId, action, ...extra }),
+    })).status;
+
+    assert.equal(await receive('PLACED'), true);
+    const readOnly = await query();
+    assert.equal(readOnly.manageable, false);
+    assert.deepEqual(readOnly.actions, []);
+    assert.equal(await command(readOnly, 'confirm'), 404);
+    assert.equal(await command(readOnly, 'confirm', ownerB, { pdvManageAll: true }), 400);
+    const granted = await call(path, admin, 200, { ...enable, revision: linked.revision, pdvManageAll: true });
+    assert.equal(granted.pdvManageAll, true);
+    assert.equal((await call(root, admin, 200)).find(row => row.restaurantId === b.id).pdvManageAll, true);
+    assert.equal(await db.model('AuditLog').countDocuments({ targetId: b._id, 'metadata.pdvManageAll': true }), 1);
+    const item = await query();
+    assert.equal(item.test, false);
+    assert.equal(item.manageable, true);
+    assert.equal(item.eventId, readOnly.eventId);
+    assert.deepEqual(item.actions, ['confirm', 'requestCancellation']);
+    assert.equal(await command(item, 'confirm', ownerA), 404);
+    assert.equal(await command(item, 'confirm', employee), 403);
+    assert.equal(await command(item, 'confirm'), 202);
+    assert.equal(await command(item, 'confirm'), 409);
+    assert.equal((await query()).status, 'Recebido');
+    flagged = false;
+    assert.equal(await receive('CONFIRMED'), true);
+    const confirmed = await query('in_progress');
+    assert.equal(confirmed.status, 'Confirmado');
+    assert.equal(confirmed.waiting, false);
+    assert.equal(await command(confirmed, 'startPreparation'), 202);
+    assert.equal(await receive('PREPARATION_STARTED'), true);
+    const preparing = await query('in_progress');
+    assert.deepEqual(preparing.actions, ['dispatch', 'requestCancellation']);
+    let revoked;
+    revoke = async () => {
+      revoked = await call(path, admin, 200, { ...enable, revision: granted.revision, pdvManageAll: false });
+    };
+    assert.equal(await command(preparing, 'requestCancellation', ownerB, { cancellationCode: '501' }), 409);
+    assert.equal(revoked.pdvManageAll, false);
+    assert.equal((await query('in_progress')).manageable, false);
+    assert.equal(await command(preparing, 'dispatch'), 404);
+    await call(actionPath + '/cancellation-reasons', ownerB, 404);
+    const again = await call(path, admin, 200, { ...enable, revision: revoked.revision, pdvManageAll: true });
+    const changed = await call(path, admin, 200, { ...binding(randomUUID(), again.revision), pdvEnabled: true });
+    assert.equal(changed.pdvManageAll, false);
+    assert.equal(await command(preparing, 'dispatch'), 404);
+    assert.equal(await query('in_progress'), undefined);
+    assert.deepEqual(sent, ['confirm', 'startPreparation']);
     assert.equal(await db.model('Order').countDocuments(), 0);
   });
 });

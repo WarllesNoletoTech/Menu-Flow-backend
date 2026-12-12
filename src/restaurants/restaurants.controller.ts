@@ -64,6 +64,7 @@ class IfoodWidgetConfigDto extends IfoodUpdateDto {
 }
 class IfoodWidgetIntegrationDto extends IfoodUpdateDto {
   @ValidateIf((_, value) => value !== undefined) @IsBoolean() pdvEnabled?: boolean;
+  @ValidateIf((_, value) => value !== undefined) @IsBoolean() pdvManageAll?: boolean;
   @ValidateIf((_, value) => value !== undefined) @IsBoolean() unlink?: boolean;
   @ValidateIf((dto, value) => dto.unlink !== true || value !== undefined)
   @IsString() @Matches(IFOOD_UUID, { message: 'Informe um Merchant ID válido.' }) merchantId?: string;

@@ -8,6 +8,8 @@ import { MerchantOverviewController, MerchantOverviewService } from './merchant-
 import { PublicRestaurantsController } from './public-restaurants.controller';
 import { OrdersRealtimeModule } from '../orders/orders-realtime.module';
 import { IfoodWebhook, IfoodWebhookController, IfoodWebhookEvent, IfoodWebhookEventSchema } from './ifood-webhook';
+import { RappidexIntegrationGuard } from '../integrations/rappidex.guard';
+import { IfoodRappidexController, IfoodRappidexSync } from './ifood-rappidex';
 import { IfoodOrder, IfoodOrderSchema, IfoodOrders } from './ifood-orders';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
@@ -28,8 +30,8 @@ import { RestaurantsService } from './restaurants.service';
     { name: RestaurantTable.name, schema: RestaurantTableSchema },
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [IfoodWebhook, IfoodOrders, RestaurantsService, MerchantOverviewService],
+  controllers: [IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService],
 })
 export class RestaurantsModule {}

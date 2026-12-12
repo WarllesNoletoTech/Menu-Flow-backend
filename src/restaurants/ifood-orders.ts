@@ -22,10 +22,16 @@ export class IfoodOrder {
   @Prop() orderType?: string;
   @Prop() deliveredBy?: string;
   @Prop() actionUntil?: Date;
+  @Prop() acceptedInMenuFlow?: boolean;
+  @Prop() readyInMenuFlow?: boolean;
+  @Prop() rappidexDeliveryId?: string;
+  @Prop() rappidexStatus?: string;
+  @Prop() rappidexSyncAfter?: Date;
   @Prop({ required: true }) totalCents!: number;
   @Prop({ type: [{ _id: false, name: String, quantity: Number }] }) items!: { name: string; quantity: number }[];
 }
 export const IfoodOrderSchema = SchemaFactory.createForClass(IfoodOrder);
+IfoodOrderSchema.index({ rappidexSyncAfter: 1 }, { sparse: true });
 IfoodOrderSchema.index({ merchantId: 1, orderId: 1 }, { unique: true });
 IfoodOrderSchema.index({ restaurantId: 1, merchantId: 1, placedAt: -1 });
 IfoodOrderSchema.index({ restaurantId: 1, merchantId: 1, status: 1, eventAt: -1 });
@@ -57,7 +63,7 @@ type Details = {
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number }; items: { name: string; quantity: number }[];
 };
-function canManage(order: { test?: boolean }, store: Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodManagedMerchantId'>) {
+export function canManage(order: { test?: boolean }, store: Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodManagedMerchantId'>) {
   return order.test === true || (!!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId);
 }
 
@@ -147,19 +153,19 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       $or: scopes.map(({ base, range }) => range && (group === 'completed' || group === 'cancelled')
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
-    const fields = 'orderId displayId status placedAt totalCents items test orderType deliveredBy -_id'
-      + (owner ? ' eventId actionUntil' : ' restaurantId');
+    const fields = 'orderId displayId status placedAt totalCents items test orderType deliveredBy rappidexStatus -_id'
+      + (owner ? ' eventId actionUntil acceptedInMenuFlow' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
       this.orders.countDocuments(filter('pending')), this.orders.countDocuments(filter('in_progress')),
       this.orders.countDocuments(filter('completed')), this.orders.countDocuments(filter('cancelled')),
     ]);
-    const items = rows.map(({ actionUntil, restaurantId, ...order }) => {
+    const items = rows.map(({ actionUntil, restaurantId, acceptedInMenuFlow, ...order }) => {
       if (!owner) return { ...order, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
       const manageable = canManage(order, owner);
-      return { ...order, manageable, waiting, actions: manageable && !waiting ? allowedActions(order) : [] };
+      return { ...order, manageable, waiting, actions: manageable && !waiting ? allowedActions({ ...order, acceptedInMenuFlow }) : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
     const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
@@ -254,6 +260,17 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       // A lost response is ambiguous. Never automatically repeat a command.
       throw new BadGatewayException('Sem confirmação do iFood. Confira o Gestor antes de tentar novamente.');
     }
+    // Only successful PDV commands prove origin. The iFood event can arrive
+    // before this HTTP response, so match the original order, not its event.
+    if (order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT' &&
+        (action === 'confirm' || action === 'readyToPickup')) {
+      await this.orders.updateOne({
+        _id: order._id, restaurantId: store._id, merchantId: order.merchantId, orderId: order.orderId,
+      }, { $set: {
+        ...(action === 'confirm' ? { acceptedInMenuFlow: true } : { readyInMenuFlow: true }),
+        rappidexSyncAfter: new Date(),
+      } });
+    }
     return { submitted: true };
   }
 
@@ -320,6 +337,10 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const values = {
       eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true,
       orderType: order.orderType, deliveredBy: order.delivery?.deliveredBy,
+      // Read-only tracking also covers orders accepted in Gestor. Only a
+      // separate pair of PDV receipts authorizes a release.
+      ...(order.orderType === 'DELIVERY' && order.delivery?.deliveredBy === 'MERCHANT' &&
+        event.fullCode !== 'PLACED' && { rappidexSyncAfter: new Date() }),
       displayId: String(order.displayId || key.orderId), totalCents: Math.round(amount * 100),
       items: order.items.map(({ name, quantity }) => ({ name, quantity })),
     };

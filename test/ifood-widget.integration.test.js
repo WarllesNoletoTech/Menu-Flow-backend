@@ -543,4 +543,113 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     await x.updateOne({ $unset: { ifoodPdvSince: 1 } });
     assert.equal((await call(path + 'pending' + range, admin, 200)).items.length, 0);
   });
+
+  test('Logistics tracks all merchants, releases only a PDV acceptance and ready event, and isolates owners', async t => {
+    const { IfoodRappidexSync } = require('../dist/restaurants/ifood-rappidex');
+    const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
+    const sync = app.get(IfoodRappidexSync), pdv = app.get(IfoodOrders);
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: randomUUID(),
+      RAPPIDEX_API_URL: 'https://logistics.invalid/api/', RAPPIDEX_INTEGRATION_SECRET: randomUUID() };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const merchantId = randomUUID(), orderId = randomUUID(), deliveryId = randomUUID();
+    const since = new Date(Date.now() - 60000);
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $set: { ifoodWidgetMerchantId: merchantId, ifoodPdvSince: since } });
+    const store = { _id: b._id, ifoodWidgetMerchantId: merchantId, ifoodPdvSince: since };
+    const orders = db.model('IfoodOrder');
+    const key = { merchantId, orderId, restaurantId: b.id };
+    const now = Date.now(), original = global.fetch, calls = [];
+    let sequence = 0, stage, otherId, carrier = 'MERCHANT';
+    const receive = (fullCode, id = orderId) => pdv.receive(store, { fullCode, id: randomUUID(), orderId: id, merchantId,
+      createdAt: new Date(now + ++sequence * 100).toISOString() });
+    t.mock.method(global, 'fetch', async (path, opts) => {
+      if (path.startsWith(url)) return original(path, opts);
+      if (path.endsWith('/oauth/token')) return Response.json({ accessToken: 'demo', expiresIn: 3600 });
+      if (path.startsWith('https://merchant-api.ifood.com.br/')) {
+        if (opts.method === 'POST') return new Response(null, { status: 202 });
+        return Response.json({ id: path.split('/').at(-1), displayId: '9999', merchant: { id: merchantId },
+          createdAt: new Date(now).toISOString(), test: true, orderType: 'DELIVERY', delivery: { deliveredBy: carrier },
+          total: { orderAmount: 27 }, items: [{ name: 'Produto', quantity: 1 }] });
+      }
+      const info = JSON.parse(opts.body);
+      if (info.merchantId !== merchantId) return Response.json({ found: false, linked: false });
+      calls.push({ ...info, path, authorization: opts.headers.Authorization });
+      if (!stage) return Response.json({ found: false, linked: true });
+      return Response.json({ found: true, merchantId, orderId: info.orderId, deliveryId: otherId || deliveryId, status: stage });
+    });
+    const command = async action => {
+      const { eventId } = await orders.findOne({ orderId }).lean();
+      await pdv.submit({ sub: String(b._id), restaurantId: b.id }, orderId, { eventId, action });
+    };
+    const origin = async (data, token = env.RAPPIDEX_INTEGRATION_SECRET) => original(url + '/integrations/rappidex/ifood/origin', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify(data),
+    });
+    const tick = async () => {
+      await orders.updateOne({ orderId }, { $set: { rappidexSyncAfter: new Date(0) } });
+      await sync.tick();
+    };
+    assert.equal(await receive('PLACED'), true);
+    assert.equal((await origin(key, 'bad')).status, 401);
+    assert.equal((await origin({ ...key, accepted: true })).status, 400);
+    assert.deepEqual(await (await origin(key)).json(), { accepted: false });
+    await command('confirm');
+    assert.deepEqual(await (await origin(key)).json(), { accepted: true });
+    assert.deepEqual(await (await origin({ ...key, restaurantId: a.id })).json(), { accepted: false });
+    await receive('CONFIRMED');
+    await Promise.all([sync.tick(), new IfoodRappidexSync(sync.stores, orders, sync.gateway).tick()]);
+    assert.deepEqual(calls, [{ ...key, action: 'STATUS', path: 'https://logistics.invalid/api/integrations/menuflow/ifood/sync',
+      authorization: 'Bearer ' + env.RAPPIDEX_INTEGRATION_SECRET }]);
+    stage = 'AGUARDANDO_LIBERACAO';
+    await command('startPreparation');
+    await receive('PREPARATION_STARTED');
+    await sync.tick();
+    assert.equal((await orders.findOne({ orderId })).rappidexStatus, stage);
+    await command('readyToPickup');
+    await sync.tick();
+    assert.ok(calls.every(x => x.action === 'STATUS'));
+    stage = 'PENDENTE';
+    await receive('READY_TO_PICKUP');
+    await sync.tick();
+    assert.equal(calls.at(-1).action, 'READY');
+    assert.equal(calls.at(-1).deliveryId, deliveryId);
+    const list = async () => (await call('/me/ifood-orders?group=in_progress', ownerB, 200)).items.find(x => x.orderId === orderId);
+    const row = await list();
+    assert.equal(row.rappidexStatus, stage);
+    assert.equal(row.actions.includes('dispatch'), false);
+    assert.equal(row.rappidexDeliveryId, undefined);
+    assert.equal(row.acceptedInMenuFlow, undefined);
+    const grouped = await call('/integrations/ifood-orders?group=in_progress', admin, 200);
+    const adminRow = grouped.items.find(x => x.orderId === orderId);
+    assert.equal(adminRow.rappidexStatus, stage);
+    assert.deepEqual(adminRow.actions, []);
+    otherId = randomUUID();
+    stage = 'CANCELADO';
+    await tick();
+    assert.equal((await list()).rappidexStatus, 'PENDENTE');
+    otherId = undefined;
+    for (stage of ['ACAMINHO', 'CHEGOU_ESTABELECIMENTO', 'COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO']) {
+      await tick();
+      assert.equal(calls.at(-1).action, 'STATUS');
+      assert.equal((await list()).rappidexStatus, stage);
+    }
+    assert.equal((await orders.findOne({ orderId })).rappidexSyncAfter, undefined);
+    assert.equal((await list()).status, 'Pronto para retirada');
+    const gestor = randomUUID();
+    await receive('READY_TO_PICKUP', gestor);
+    stage = 'AGUARDANDO_LIBERACAO';
+    await sync.tick();
+    assert.equal(calls.at(-1).orderId, gestor);
+    assert.equal(calls.at(-1).action, 'STATUS');
+    assert.equal(calls.filter(x => x.action === 'READY').length, 1);
+    carrier = 'IFOOD';
+    const count = calls.length;
+    await receive('CONFIRMED', randomUUID());
+    await sync.tick();
+    assert.equal(calls.length, count);
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $unset: { ifoodPdvSince: 1 } });
+    assert.deepEqual(await (await origin(key)).json(), { accepted: false });
+    await orders.updateOne({ orderId: gestor }, { $set: { rappidexSyncAfter: new Date(0) } });
+    await sync.tick();
+    assert.equal(calls.length, count);
+  });
 });

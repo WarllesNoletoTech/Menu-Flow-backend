@@ -46,6 +46,21 @@ describe('phase 1 Rappidex leases and status races on real MongoDB', { skip: !ur
     return { service, orders, order, id: String(order._id), restaurantId: String(restaurantId), actorId: String(new Types.ObjectId()) };
   }
 
+  for (const checkoutSource of ['WEB', 'AI']) {
+    test('Rappidex updates delivery and order for ' + checkoutSource, async () => {
+      const f = await fixture({ checkoutSource });
+      let n = 0;
+      for (const status of ['PENDENTE', 'ACAMINHO', 'CHEGOU_ESTABELECIMENTO', 'COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO']) {
+        await f.service.applyStatusUpdate({ orderId: f.id, deliveryId: f.order.rappidexDeliveryId, status,
+          eventId: randomUUID(), updatedAt: new Date(Date.now() + ++n * 1000).toISOString() });
+        const row = await Order.findById(f.id).lean();
+        assert.equal(row.rappidexStatus, status);
+        assert.equal(row.checkoutSource, checkoutSource);
+        if (status === 'FINALIZADO') assert.equal(row.status, 'COMPLETED');
+      }
+    });
+  }
+
   test('two service instances share one cancellation lease; direct caller cannot assume confirmation', async () => {
     const f = await fixture();
     const worker2 = new RappidexIntegrationService(Order, Restaurant, {}, { publishOrderUpdated() {} });

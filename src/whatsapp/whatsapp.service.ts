@@ -794,9 +794,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         return result.text;
       }catch(error){
         if((error as Error)?.name==='AiTurnSupersededError')throw error;
-        code=safeVoiceError(error).code;
+        const failure=safeVoiceError(error);code=failure.code;
         if(!['audio_disabled','audio_quota','invalid_transcript','audio_too_long','audio_too_large'].includes(code))
-          this.logger.warn('WhatsApp: falha de áudio '+code);
+          this.logger.warn('WhatsApp: falha de áudio '+code+(failure.reason?' reason='+failure.reason:''));
       }
     }
     await this.messages.updateOne(scope,{$set:{transcriptionStatus:'UNAVAILABLE',error:code},$unset:{mediaId:1}});

@@ -1,4 +1,5 @@
-import { audioConfig, transcribeVoice, VoiceError } from './whatsapp-audio';
+import { audioConfig, opusDuration, safeVoiceError, transcribeVoice, VoiceError } from './whatsapp-audio';
+import { DIAGNOSTIC_VOICE } from './whatsapp-audio-sample';
 import { audioFields, audioReport, checkAudioStore, parseAudioBudget, reserveVoice } from './whatsapp-audio-budget';
 import { commercialEnabled, commercialQuery, commercialOptions, commercialSubtotal, renderCommercialOptions, type CommercialQuery } from './whatsapp-commercial';
 import { dialogueContextEnabled, readDialogue, observeDialogue, contextualUtterance, cartPriceQuestion, fieldAcknowledgement, dialogueProjection, explicitDialogueBudget } from './whatsapp-dialogue-context';
@@ -486,7 +487,21 @@ export class WhatsappAiService implements OnModuleInit {
  }
  async diagnoseAudio(){
   const {ready,code,model,maxSeconds}=audioConfig();
-  return {ok:ready,apiConnected:false,configurationOnly:true,model,elapsedMs:0,code,maxSeconds};
+  if(!ready)return {ok:false,apiConnected:false,configurationOnly:true,model,elapsedMs:0,code,maxSeconds};
+  // Explicit SUPER_ADMIN diagnostic: synthetic voice only, never customer media.
+  // One paid transcription per click; the controller rate-limits this endpoint.
+  const started=Date.now();
+  try{
+   const seconds=opusDuration(DIAGNOSTIC_VOICE);
+   const text=await transcribeVoice(DIAGNOSTIC_VOICE,process.env.OPENAI_API_KEY!.trim(),fetch,{model,seconds});
+   const sampleRecognized=/\bpizza\b/i.test(text);
+   return {ok:sampleRecognized,apiConnected:true,configurationOnly:false,model,elapsedMs:Date.now()-started,
+    maxSeconds,sampleRecognized,...(!sampleRecognized?{code:'unexpected_sample_transcript'}:{})};
+  }catch(error){
+   const failure=safeVoiceError(error);
+   return {ok:false,apiConnected:false,configurationOnly:false,model,elapsedMs:Date.now()-started,
+    maxSeconds,...failure};
+  }
  }
  async diagnose(){
   const model=process.env.WHATSAPP_AI_MODEL?.trim()||'';const started=Date.now();

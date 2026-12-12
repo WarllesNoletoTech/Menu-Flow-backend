@@ -3,8 +3,9 @@ export const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 export const MAX_AUDIO_SECONDS = 120;
 export const AUDIO_MODEL = 'gpt-transcribe';
 const safeCode=(v:unknown):string|undefined=>typeof v==='string'&&/^[a-zA-Z0-9_.-]{1,80}$/.test(v)&&!/^sk[-_]/i.test(v)?v:undefined;
-export class VoiceError extends Error { constructor(public readonly code:string,public readonly providerCode?:string,public readonly param?:string,public readonly requestId?:string){super(code);} }
-export function safeVoiceError(e:unknown){return e instanceof VoiceError?{code:e.code,providerCode:e.providerCode,param:e.param,requestId:e.requestId}:{code:e instanceof Error&&['TimeoutError','AbortError'].includes(e.name)?'audio_timeout':'transcription_unavailable'};}
+export class VoiceError extends Error { constructor(public readonly code:string,public readonly providerCode?:string,public readonly param?:string,public readonly requestId?:string,public readonly reason?:string){super(code);} }
+export function safeVoiceError(e:unknown):{code:string;providerCode?:string;param?:string;requestId?:string;reason?:string}{return e instanceof VoiceError?{code:e.code,providerCode:e.providerCode,param:e.param,requestId:e.requestId,reason:e.reason}:{code:e instanceof Error&&['TimeoutError','AbortError'].includes(e.name)?'audio_timeout':'transcription_unavailable'};}
+const invalidOgg=(reason:string):never=>{throw new VoiceError('invalid_ogg',undefined,undefined,undefined,reason);};
 // Keep provider failures distinguishable without logging credentials or raw provider text.
 async function audioStage<T>(stage:string,work:()=>Promise<T>):Promise<T>{
  try{return await work();}catch(e){if(e instanceof VoiceError)throw e;const timeout=e instanceof Error&&['TimeoutError','AbortError'].includes(e.name);throw new VoiceError(`${stage}_${timeout?'timeout':'network'}`);}
@@ -14,18 +15,29 @@ async function providerError(res:Response,code:string){const data:any=await res.
 export function opusDuration(bytes:Buffer):number {
  let offset=0,serial:number|undefined,preSkip:number|undefined,last=-1n,eos=false;
  while(offset<bytes.length){
-  if(eos||offset+27>bytes.length||bytes.toString('ascii',offset,offset+4)!=='OggS'||bytes[offset+4]!==0)throw new VoiceError('invalid_ogg');
+  if(eos)invalidOgg('bytes_after_eos');
+  if(offset+27>bytes.length)invalidOgg('truncated_page_header');
+  if(bytes.toString('ascii',offset,offset+4)!=='OggS')invalidOgg('invalid_capture');
+  if(bytes[offset+4]!==0)invalidOgg('invalid_version');
   const flags=bytes[offset+5],granule=bytes.readBigUInt64LE(offset+6),pageSerial=bytes.readUInt32LE(offset+14),segments=bytes[offset+26];
-  const start=offset+27+segments;if(start>bytes.length)throw new VoiceError('invalid_ogg');
-  let size=0;for(let i=offset+27;i<start;i++)size+=bytes[i];if(start+size>bytes.length)throw new VoiceError('invalid_ogg');
-  if(serial===undefined){if(!(flags&2)||size<19||bytes.toString('ascii',start,start+8)!=='OpusHead')throw new VoiceError('unsupported_audio');serial=pageSerial;preSkip=bytes.readUInt16LE(start+10);}
-  else if(serial!==pageSerial||(flags&2))throw new VoiceError('invalid_ogg');
-  if(granule!==0xffffffffffffffffn){if(granule<last)throw new VoiceError('invalid_ogg');last=granule;}
+  const start=offset+27+segments;if(start>bytes.length)invalidOgg('truncated_segment_table');
+  let size=0;for(let i=offset+27;i<start;i++)size+=bytes[i];
+  if(start+size>bytes.length)invalidOgg('truncated_page_body');
+  if(serial===undefined){
+   if(!(flags&2)||size<19||bytes.toString('ascii',start,start+8)!=='OpusHead')throw new VoiceError('unsupported_audio');
+   serial=pageSerial;preSkip=bytes.readUInt16LE(start+10);
+  }else if(serial!==pageSerial||(flags&2))invalidOgg('unexpected_stream');
+  if(granule!==0xffffffffffffffffn){
+   if(granule<last)invalidOgg('granule_regression');
+   last=granule;
+  }
   eos=!!(flags&4);offset=start+size;
  }
- if(!eos||preSkip===undefined||last<=BigInt(preSkip))throw new VoiceError('invalid_ogg');
+ if(!eos)invalidOgg('missing_eos');
+ if(preSkip===undefined||last<=BigInt(preSkip))invalidOgg('invalid_duration');
  const seconds=Number(last-BigInt(preSkip))/48000;
- if(!Number.isFinite(seconds)||seconds>MAX_AUDIO_SECONDS)throw new VoiceError('audio_too_long');return seconds;
+ if(!Number.isFinite(seconds)||seconds>MAX_AUDIO_SECONDS)throw new VoiceError('audio_too_long');
+ return seconds;
 }
 export function trustedMediaUrl(value:unknown):string {
  let u:URL;try{u=new URL(String(value));}catch{throw new VoiceError('invalid_media_url');}
@@ -50,12 +62,19 @@ async function downloadVoiceOnce(mediaId:string,phoneNumberId:string,version:str
  if(Number(response.headers.get('content-length'))>MAX_AUDIO_BYTES){await response.body.cancel();throw new VoiceError('audio_too_large');}
  const chunks:Buffer[]=[];let length=0;const reader=response.body.getReader();
  try{while(true){const {done,value}=await audioStage('meta_download',()=>reader.read());if(done)break;length+=value.byteLength;if(length>MAX_AUDIO_BYTES){await reader.cancel();throw new VoiceError('audio_too_large');}chunks.push(Buffer.from(value));}}finally{reader.releaseLock();}
- const bytes=Buffer.concat(chunks);return {bytes,seconds:opusDuration(bytes)};
+ const bytes=Buffer.concat(chunks);
+ const declaredSize=Number(data.file_size);
+ if(Number.isSafeInteger(declaredSize)&&declaredSize>0&&bytes.length!==declaredSize)invalidOgg('media_size_mismatch');
+ return {bytes,seconds:opusDuration(bytes)};
 }
 export async function downloadVoice(mediaId:string,phoneNumberId:string,version:string,token:string,fetcher:typeof fetch=fetch){
  const deadline=AbortSignal.timeout(40000);
  try{return await downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);}
- catch(e){const code=safeVoiceError(e).code;const retryable=/^meta_(?:media|download)_(?:429|5\d\d)$/.test(code)||code==='meta_download_404'||code==='audio_timeout'||/^meta_(?:media|download)_(?:network|timeout)$/.test(code)||e instanceof TypeError;
+ catch(e){const failure=safeVoiceError(e);const code=failure.code;
+  // A Meta media copy may be incomplete momentarily. Re-fetch once before any paid transcription.
+  // Never retry unsupported formats, structurally invalid pages, or a paid OpenAI request.
+  const incomplete=code==='invalid_ogg'&&['media_size_mismatch','truncated_page_header','truncated_segment_table','truncated_page_body','missing_eos'].includes(failure.reason||'');
+  const retryable=incomplete||/^meta_(?:media|download)_(?:429|5\d\d)$/.test(code)||code==='meta_download_404'||code==='audio_timeout'||/^meta_(?:media|download)_(?:network|timeout)$/.test(code)||e instanceof TypeError;
   if(!retryable||deadline.aborted)throw e;
   return downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);
  }

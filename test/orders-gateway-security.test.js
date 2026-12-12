@@ -17,5 +17,18 @@ test('gateway envia evento mínimo ao cliente e mantém conteúdo operacional',(
 test('gateway admite vínculo válido e remove monitor ao desconectar',async()=>{
  const c=client();const claim={sub:uid,role:Role.RESTAURANT_ADMIN,restaurantId:rid,exp:Date.now()/1000+60};
  const gateway=new OrdersGateway({verifyAsync:async()=>claim},{profile:async()=>({id:uid,role:claim.role,restaurantId:rid})});
- await gateway.handleConnection(c);assert.equal(c.connected,true);assert.deepEqual(c.rooms,[`user:${uid}`,`restaurant:${rid}`]);c.disconnect();
+ await gateway.handleConnection(c);assert.equal(c.connected,true);assert.deepEqual(c.rooms,[`user:${uid}`,`merchant:${rid}`,`restaurant:${rid}`]);c.disconnect();
+});
+
+test('iFood notifica somente o lojista do vínculo e não envia o pedido por socket', async () => {
+ const c = client(), events = [];
+ const claim = { sub: uid, role: Role.EMPLOYEE, restaurantId: rid, exp: Date.now()/1000 + 60 };
+ const gateway = new OrdersGateway({ verifyAsync: async () => claim },
+   { profile: async () => ({ id: uid, role: claim.role, restaurantId: rid }) });
+ await gateway.handleConnection(c);
+ assert.deepEqual(c.rooms, [`user:${uid}`, `restaurant:${rid}`]);
+ c.disconnect();
+ gateway.server = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
+ gateway.notifyIfoodChange(rid);
+ assert.deepEqual(events, [{ room: `merchant:${rid}`, event: 'order.updated', payload: {} }]);
 });

@@ -30,9 +30,15 @@ export class OrdersGateway implements OnGatewayConnection {
       client.once('disconnect', stop);
       if (!client.connected) { stop(); return; }
       await client.join(`user:${user.id}`);
+      if (user.role === Role.RESTAURANT_ADMIN && user.restaurantId) await client.join(`merchant:${user.restaurantId}`);
       if (user.role === Role.SUPER_ADMIN) await client.join('role:SUPER_ADMIN');
       if ((user.role === Role.RESTAURANT_ADMIN || user.role === Role.EMPLOYEE) && user.restaurantId) await client.join(`restaurant:${user.restaurantId}`);
     } catch { client.disconnect(true); }
+  }
+
+  // Only the authenticated store owner can reload the PDV inbox. Never broadcast order details.
+  notifyIfoodChange(restaurantId: string) {
+    this.server?.to(`merchant:${restaurantId}`).emit('order.updated', {});
   }
 
   publishNewOrder(restaurantId: string, order: unknown) {

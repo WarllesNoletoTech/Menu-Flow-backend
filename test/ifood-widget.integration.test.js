@@ -1,6 +1,6 @@
 const { describe, before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { createHmac, randomUUID } = require('node:crypto');
 const { Test } = require('@nestjs/testing');
 const { ValidationPipe } = require('@nestjs/common');
 const { ConfigModule } = require('@nestjs/config');
@@ -37,7 +37,7 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
       MongooseModule.forRoot(uri, { dbName: 'ifood_test_' + randomUUID().replaceAll('-', '') }),
       RestaurantsModule,
     ] }).compile();
-    app = module.createNestApplication();
+    app = module.createNestApplication({ rawBody: true });
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
     await app.listen(0, '127.0.0.1');
     url = await app.getUrl();
@@ -190,5 +190,167 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.equal(await db.model('Order').countDocuments(), 0);
     await call(source, admin, 200, { unlink: true, enabled: false, revision: linked.revision });
     assert.deepEqual(await call(path, ownerB, 200), { enabled: false, items: [] });
+  });
+  test('signed iFood webhook, retries, grouped PDV, replay and revoked bindings', async t => {
+    const { IfoodWebhook } = require('../dist/restaurants/ifood-webhook');
+    const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
+    const { OrdersGateway } = require('../dist/orders/orders.gateway');
+    const worker = app.get(IfoodWebhook);
+    const queue = db.model('IfoodWebhookEvent');
+    const merchantId = randomUUID(), orderId = randomUUID(), secret = randomUUID();
+    const signature = raw => createHmac('sha256', secret).update(raw).digest('hex');
+    const post = (event, custom) => {
+      const body = JSON.stringify(event, null, 2);
+      return fetch(url + '/integrations/ifood/webhook', { method: 'POST', body, headers: {
+        'content-type': 'application/json', 'x-ifood-signature': custom ?? signature(body),
+      } });
+    };
+    const since = new Date(Date.now() - 60000);
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $set: { ifoodPdvSince: since, ifoodWidgetMerchantId: merchantId } });
+    const placed = { id: randomUUID(), merchantId, orderId, code: 'PLC', fullCode: 'PLACED',
+      createdAt: new Date().toISOString(), metadata: { customer: 'sensitive' } };
+    const env = { IFOOD_CLIENT_SECRET: secret, IFOOD_CLIENT_ID: 'demo', IFOOD_PDV_ENABLED: 'true', IFOOD_EVENT_MODE: 'polling' };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    assert.equal((await post(placed)).status, 503);
+    process.env.IFOOD_EVENT_MODE = 'webhook';
+    assert.equal((await post(placed, '')).status, 401);
+    assert.equal((await post(placed, signature(JSON.stringify(placed)))).status, 401);
+    assert.equal((await post({ ...placed, orderId: 'wrong' })).status, 400);
+    const ping = await post({ code: 'KEEPALIVE', merchantIds: [merchantId, randomUUID()] });
+    assert.equal(ping.status, 202);
+    assert.deepEqual(await ping.json(), { merchantIds: [merchantId] });
+    assert.equal((await post({ ...placed, merchantId: randomUUID() })).status, 202);
+    await post({ ...placed, createdAt: new Date(since.getTime() - 1000).toISOString() });
+    await post({ ...placed, fullCode: 'UNSUPPORTED' });
+    assert.equal(await queue.countDocuments(), 0);
+    const original = global.fetch, outgoing = [], signals = [];
+    t.mock.method(app.get(OrdersGateway), 'notifyIfoodChange', id => signals.push(id));
+    let fail = true;
+    t.mock.method(global, 'fetch', async (path, options) => {
+      if (path.startsWith(url)) return original(path, options);
+      outgoing.push(path);
+      if (path.endsWith('/oauth/token')) return Response.json({ accessToken: 'demo', expiresIn: 3600 });
+      if (fail) { fail = false; return new Response(null, { status: 503 }); }
+      return Response.json({ id: orderId, displayId: '4746', test: true, merchant: { id: merchantId },
+        customer: { name: 'sensitive' }, createdAt: placed.createdAt, total: { orderAmount: 27 }, items: [{ name: 'Pizza', quantity: 1 }] });
+    });
+    await app.get(IfoodOrders).poll();
+    const received = await Promise.all([post(placed), post(placed)]);
+    assert.deepEqual(received.map(r => r.status), [202, 202]);
+    assert.equal(await queue.countDocuments(), 1);
+    assert.doesNotMatch(JSON.stringify(await queue.find().lean()), /sensitive/);
+    assert.deepEqual(outgoing, []);
+    await worker.drain();
+    assert.equal((await queue.findOne().lean()).attempts, 1);
+    assert.deepEqual(signals, []);
+    await queue.updateOne({}, { $set: { nextAttemptAt: new Date() } });
+    await worker.drain();
+    const path = '/me/ifood-orders?group=';
+    const pending = await call(path + 'pending&limit=1', ownerB, 200);
+    assert.deepEqual(pending.counts, { pending: 1, inProgress: 0, completed: 0, cancelled: 0 });
+    assert.equal(pending.items[0].displayId, '4746');
+    assert.equal(pending.items[0].test, true);
+    assert.deepEqual(pending.items[0].actions, ['confirm', 'requestCancellation']);
+    assert.equal(pending.items[0].totalCents, 2700);
+    assert.doesNotMatch(JSON.stringify(pending), /sensitive/);
+    assert.deepEqual((await call(path + 'pending&restaurantId=' + b.id, ownerA, 200)).items, []);
+    await call(path + 'pending&limit=5000', ownerB, 400);
+    await call(path + 'invalid', ownerB, 400);
+    await call(path + 'pending', employee, 403);
+    await post(placed);
+    await worker.drain();
+    assert.deepEqual(signals, [b.id]);
+    let seq = 0;
+    for (const [code, group] of [['CONFIRMED', 'in_progress'], ['CANCELLED', 'cancelled']]) {
+      await post({ ...placed, id: randomUUID(), fullCode: code, createdAt: new Date(Date.now() + (++seq * 1000)).toISOString() });
+      await worker.drain();
+      const page = await call(path + group, ownerB, 200);
+      assert.equal(page.items.length, 1);
+      assert.equal(page.counts.pending, 0);
+    }
+    await post({ ...placed, id: randomUUID() });
+    await worker.drain();
+    assert.equal((await call(path + 'cancelled&start=2000-01-01&end=2000-01-02', ownerB, 200)).items.length, 0);
+    assert.equal((await call(path + 'cancelled', ownerB, 200)).items.length, 1);
+    assert.equal(await db.model('IfoodOrder').countDocuments({ merchantId }), 1);
+    assert.equal(await db.model('Order').countDocuments(), 0);
+    await post({ ...placed, id: randomUUID(), orderId: randomUUID() });
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $unset: { ifoodPdvSince: 1 } });
+    await worker.drain();
+    assert.equal(await queue.countDocuments({ nextAttemptAt: { $exists: true } }), 0);
+    assert.deepEqual(signals, [b.id, b.id, b.id]);
+    // OAuth may already be cached from the polling test.
+    assert.equal(outgoing.filter(path => path.endsWith('/orders/' + orderId)).length, 4);
+    assert.ok(outgoing.filter(path => path.endsWith('/oauth/token')).length <= 1);
+    assert.ok(outgoing.every(path => path.endsWith('/oauth/token') || path.endsWith('/orders/' + orderId)));
+  });
+  test('manual PDV commands require a current test order, owner, event and official cancellation reason', async t => {
+    const merchantId = randomUUID(), orderId = randomUUID(), eventId = randomUUID();
+    const source = '/me/ifood-orders/' + orderId;
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: randomUUID() };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    await db.model('Restaurant').updateOne({ _id: b._id }, {
+      $set: { ifoodPdvSince: new Date(Date.now() - 60000), ifoodWidgetMerchantId: merchantId },
+    });
+    const row = await db.model('IfoodOrder').create({
+      orderId, eventId, merchantId, restaurantId: b._id, eventAt: new Date(), placedAt: new Date(),
+      displayId: '4746', status: 'Recebido', test: false, items: [{ name: 'Pizza', quantity: 2 }], totalCents: 2700,
+    });
+    const original = global.fetch, posts = [];
+    let reject = false;
+    t.mock.method(global, 'fetch', async (path, options) => {
+      if (path.startsWith(url)) return original(path, options);
+      if (path.endsWith('/oauth/token')) return Response.json({ accessToken: 'demo', expiresIn: 3600 });
+      assert.ok(path.startsWith('https://merchant-api.ifood.com.br/order/v1.0/orders/' + orderId + '/'));
+      if (path.endsWith('/cancellationReasons')) return Response.json([{ cancelCodeId: '501', description: 'Loja fechada' }]);
+      assert.equal(options.method, 'POST');
+      posts.push([path.split('/').pop(), options.body && JSON.parse(options.body)]);
+      return new Response(null, { status: reject ? 400 : 202 });
+    });
+    const send = async (action, args = {}, token = ownerB) => (await fetch(url + '/restaurants' + source + '/actions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId, action, ...args }),
+    })).status;
+    assert.equal(await send('confirm'), 404);
+    await row.updateOne({ $set: { test: true } });
+    assert.equal(await send('confirm', {}, ownerA), 404);
+    assert.equal(await send('confirm', {}, employee), 403);
+    assert.equal(await send('confirm', {}, admin), 403);
+    assert.equal(await send('confirm', { test: true }), 400);
+    assert.equal(await send('confirm', { eventId: randomUUID() }), 409);
+    assert.equal(await send('dispatch'), 409);
+    assert.equal(await send('anything'), 400);
+    assert.deepEqual(posts, []);
+    assert.deepEqual((await Promise.all([send('confirm'), send('confirm')])).sort(), [202, 409]);
+    assert.deepEqual(posts, [['confirm', undefined]]);
+    const pending = await call('/me/ifood-orders?group=pending', ownerB, 200);
+    assert.equal(pending.items[0].status, 'Recebido');
+    assert.equal(pending.items[0].waiting, true);
+    assert.deepEqual(pending.items[0].actions, []);
+    const transition = (status, extra = {}) => row.updateOne({ $set: { status, ...extra }, $unset: { actionUntil: 1 } });
+    await transition('Confirmado');
+    assert.equal(await send('startPreparation'), 202);
+    await transition('Em preparo', { orderType: 'DELIVERY', deliveredBy: 'IFOOD' });
+    assert.equal(await send('dispatch'), 409);
+    assert.equal(await send('readyToPickup'), 202);
+    await transition('Em preparo', { orderType: 'DELIVERY', deliveredBy: 'MERCHANT' });
+    assert.equal(await send('dispatch'), 202);
+    await transition('Recebido');
+    assert.deepEqual(await call(source + '/cancellation-reasons', ownerB, 200), [{ code: '501', description: 'Loja fechada' }]);
+    assert.equal(await send('requestCancellation', { cancellationCode: '404' }), 400);
+    assert.equal(await send('requestCancellation', { cancellationCode: '501' }), 202);
+    assert.deepEqual(posts.at(-1), ['requestCancellation', { cancellationCode: '501', reason: 'Loja fechada' }]);
+    assert.equal(await db.model('AuditLog').countDocuments({ targetId: row._id, action: 'IFOOD_TEST_ACTION_REQUESTED' }), 5);
+    await transition('Recebido');
+    reject = true;
+    assert.equal(await send('confirm'), 502);
+    assert.equal((await db.model('IfoodOrder').findById(row.id)).actionUntil, undefined);
+    await transition('Cancelado');
+    assert.equal(await send('confirm'), 409);
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $unset: { ifoodPdvSince: 1 } });
+    assert.equal(await send('confirm'), 404);
+    assert.equal(await db.model('Order').countDocuments(), 0);
   });
 });

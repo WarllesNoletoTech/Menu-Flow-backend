@@ -1,9 +1,12 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { IFOOD_UUID, Restaurant } from '../common/schemas';
+import { zonedDateRange } from '../common/date-range';
+import { OrdersGateway } from '../orders/orders.gateway';
+import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
+import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 
-// Read-only PDV inbox. Deliberately separate from Order and its financial,
+// iFood PDV inbox. Deliberately separate from Order and its financial,
 // printer, notification, status and Rappidex dispatch workers.
 @Schema({ timestamps: true })
 export class IfoodOrder {
@@ -15,28 +18,51 @@ export class IfoodOrder {
   @Prop({ required: true }) status!: string;
   @Prop({ required: true }) placedAt!: Date;
   @Prop({ required: true }) displayId!: string;
+  @Prop() test?: boolean;
+  @Prop() orderType?: string;
+  @Prop() deliveredBy?: string;
+  @Prop() actionUntil?: Date;
   @Prop({ required: true }) totalCents!: number;
   @Prop({ type: [{ _id: false, name: String, quantity: Number }] }) items!: { name: string; quantity: number }[];
 }
 export const IfoodOrderSchema = SchemaFactory.createForClass(IfoodOrder);
 IfoodOrderSchema.index({ merchantId: 1, orderId: 1 }, { unique: true });
 IfoodOrderSchema.index({ restaurantId: 1, merchantId: 1, placedAt: -1 });
+IfoodOrderSchema.index({ restaurantId: 1, merchantId: 1, status: 1, eventAt: -1 });
 
 const api = 'https://merchant-api.ifood.com.br';
-const statuses: Record<string, string> = {
-  PLACED: 'Recebido', CONFIRMED: 'Confirmado', PREPARATION_STARTED: 'Em preparo',
-  READY_TO_PICKUP: 'Pronto para retirada', DISPATCHED: 'Saiu para entrega',
-  CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
+class IfoodHttpError extends Error {
+  constructor(readonly status: number) { super('Falha na API do PDV'); }
+}
+const groups = {
+  pending: [statuses.PLACED],
+  in_progress: [statuses.CONFIRMED, statuses.PREPARATION_STARTED, statuses.READY_TO_PICKUP, statuses.DISPATCHED],
+  completed: [statuses.CONCLUDED],
+  cancelled: [statuses.CANCELLED],
 };
+type Query = { group?: string; page?: string; limit?: string; start?: string; end?: string };
 type OrderEvent = { id: string; merchantId: string; orderId: string; fullCode: string; createdAt: string };
+export function supportedOrderCode(code: string) { return Object.hasOwn(statuses, code); }
+export function isOrderEvent(value: unknown): value is OrderEvent {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as Partial<OrderEvent>;
+  return [event.id, event.merchantId, event.orderId].every(id => typeof id === 'string' && IFOOD_UUID.test(id))
+    && typeof event.fullCode === 'string' && supportedOrderCode(event.fullCode)
+    && typeof event.createdAt === 'string' && Number.isFinite(Date.parse(event.createdAt));
+}
 type Details = {
+  test?: boolean; orderType?: string; delivery?: { deliveredBy?: string };
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number }; items: { name: string; quantity: number }[];
 };
 type Store = { _id: Types.ObjectId; ifoodWidgetMerchantId: string; ifoodPdvSince: Date };
 
+export function eventMode() {
+  return process.env.IFOOD_EVENT_MODE?.trim().toLowerCase() || 'polling';
+}
+
 export function pdvConfigured() {
-  return process.env.IFOOD_PDV_ENABLED === 'true' && !!process.env.IFOOD_CLIENT_ID?.trim() && !!process.env.IFOOD_CLIENT_SECRET?.trim();
+  return ['polling', 'webhook'].includes(eventMode()) && process.env.IFOOD_PDV_ENABLED === 'true' && !!process.env.IFOOD_CLIENT_ID?.trim() && !!process.env.IFOOD_CLIENT_SECRET?.trim();
 }
 
 @Injectable()
@@ -47,12 +73,14 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   private running = false;
 
   constructor(
+    @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>,
+    private readonly gateway: OrdersGateway,
     @InjectModel(Restaurant.name) private readonly stores: Model<Restaurant>,
     @InjectModel(IfoodOrder.name) private readonly orders: Model<IfoodOrder>,
   ) {}
 
   onModuleInit() {
-    if (!pdvConfigured()) return;
+    if (!pdvConfigured() || eventMode() !== 'polling') return;
     const tick = () => void this.poll().catch(() => this.log.warn('Falha na consulta do PDV iFood. Confira as credenciais e a autorização.'));
     this.timer = setInterval(tick, 30000);
     this.timer.unref();
@@ -60,15 +88,42 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   }
   onModuleDestroy() { clearInterval(this.timer); }
 
-  async list(restaurantId: string) {
+  async list(restaurantId: string, query: Query = {}) {
     if (!pdvConfigured()) return { enabled: false, items: [] };
     const store = await this.stores.findOne({ _id: restaurantId, blocked: false })
-      .select('ifoodWidgetMerchantId ifoodPdvSince').lean();
+      .select('ifoodWidgetMerchantId ifoodPdvSince timezone').lean();
     if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) return { enabled: false, items: [] };
-    const items = await this.orders.find({
-      restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, placedAt: { $gte: store.ifoodPdvSince },
-    }).select('orderId displayId status placedAt totalCents items -_id').sort({ placedAt: -1 }).limit(30).lean();
-    return { enabled: true, items };
+    const base = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, placedAt: { $gte: store.ifoodPdvSince } };
+    const fields = 'orderId displayId status placedAt totalCents items test -_id';
+    // Preserve the original, ungrouped inbox for existing clients.
+    if (query.group === undefined) {
+      const items = await this.orders.find(base).select(fields).sort({ placedAt: -1 }).limit(30).lean();
+      return { enabled: true, items };
+    }
+    const page = Number(query.page ?? 1), limit = Number(query.limit ?? 10);
+    if (typeof query.group !== 'string' || !Object.hasOwn(groups, query.group) ||
+        !Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50 ||
+        !Number.isSafeInteger(page * limit) || !!query.start !== !!query.end) {
+      throw new BadRequestException('Filtro de pedidos iFood inválido.');
+    }
+    const range = query.start && query.end ? zonedDateRange(query.start, query.end, store.timezone) : undefined;
+    const filter = (group: keyof typeof groups) => ({
+      ...base, status: { $in: groups[group] },
+      ...(range && (group === 'completed' || group === 'cancelled') ? { eventAt: { $gte: range.start, $lte: range.end } } : {}),
+    });
+    const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
+      this.orders.find(filter(query.group as keyof typeof groups)).select(fields + ' eventId orderType deliveredBy actionUntil').sort({ placedAt: -1, orderId: -1 })
+        .skip((page - 1) * limit).limit(limit).lean(),
+      this.orders.countDocuments(filter('pending')), this.orders.countDocuments(filter('in_progress')),
+      this.orders.countDocuments(filter('completed')), this.orders.countDocuments(filter('cancelled')),
+    ]);
+    const items = rows.map(({ actionUntil, ...order }) => {
+      const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
+      return { ...order, waiting, actions: waiting ? [] : allowedActions(order) };
+    });
+    const counts = { pending, inProgress, completed, cancelled };
+    const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
+    return { enabled: true, items, counts, hasMore: page * limit < total };
   }
 
   private async call(path: string, init: RequestInit = {}) {
@@ -88,12 +143,79 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       redirect: 'error', signal: AbortSignal.timeout(8000),
     });
     if (result.status === 401) this.token = undefined;
-    if (!result.ok) throw new Error('Falha na API do PDV');
+    if (!result.ok) throw new IfoodHttpError(result.status);
     return result;
   }
 
+  private async testOrder(restaurantId: string, orderId: string) {
+    const missing = () => new NotFoundException('Pedido de teste indisponível para esta loja.');
+    if (!pdvConfigured() || !IFOOD_UUID.test(orderId)) throw missing();
+    const store = await this.stores.findOne({ _id: restaurantId, blocked: false })
+      .select('_id ifoodWidgetMerchantId ifoodPdvSince').lean();
+    if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) throw missing();
+    const order = await this.orders.findOne({
+      restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: orderId.toLowerCase(),
+      placedAt: { $gte: store.ifoodPdvSince }, test: true,
+    }).lean();
+    if (!order) throw missing();
+    return { store, order, path: '/order/v1.0/orders/' + order.orderId };
+  }
+
+  private async reasons(path: string) {
+    try {
+      return cancellationReasons(await (await this.call(path + '/cancellationReasons')).json());
+    } catch { throw new BadGatewayException('Não foi possível consultar os motivos de cancelamento no iFood.'); }
+  }
+
+  async cancelOptions(restaurantId: string, orderId: string) {
+    const { order, path } = await this.testOrder(restaurantId, orderId);
+    if (!allowedActions(order).includes('requestCancellation')) throw new ConflictException('Pedido fora da etapa de cancelamento.');
+    return this.reasons(path);
+  }
+
+  async submit(actor: { sub: string; restaurantId: string }, orderId: string, input: IfoodActionDto) {
+    const { store, order, path } = await this.testOrder(actor.restaurantId, orderId);
+    const { action, eventId } = input;
+    if (order.eventId !== eventId || !allowedActions(order).includes(action)) {
+      throw new ConflictException('Ação indisponível para o status atual. Atualize os pedidos.');
+    }
+    let body: string | undefined;
+    if (action === 'requestCancellation') {
+      const option = (await this.reasons(path)).find(reason => reason.code === input.cancellationCode);
+      if (!option) throw new BadRequestException('Selecione um motivo válido do iFood.');
+      body = JSON.stringify({ cancellationCode: option.code, reason: option.description });
+    }
+    // Compare and set on the event shown to the operator. A second tab or dyno
+    // cannot submit another command while the provider processes this one.
+    const key = { _id: order._id, restaurantId: store._id, merchantId: order.merchantId, eventId, test: true };
+    const actionUntil = new Date(Date.now() + 90000);
+    const claimed = await this.orders.updateOne({
+      ...key, $or: [{ actionUntil: null }, { actionUntil: { $lte: new Date() } }],
+    }, { $set: { actionUntil } });
+    if (!claimed.modifiedCount) throw new ConflictException('Aguarde a atualização do iFood antes de continuar.');
+    const release = () => this.orders.updateOne({ ...key, actionUntil }, { $unset: { actionUntil: 1 } });
+    try {
+      await this.audits.create({ actorId: actor.sub, action: 'IFOOD_TEST_ACTION_REQUESTED', targetType: 'IfoodOrder',
+        targetId: order._id, metadata: { restaurantId: actor.restaurantId, action, eventId } });
+      if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, actionUntil })) {
+        throw new ConflictException('O vínculo ou o pedido mudou. Atualize os pedidos.');
+      }
+    } catch (error) { await release(); throw error; }
+    try {
+      await this.call(path + '/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    } catch (error) {
+      if (error instanceof IfoodHttpError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+        await release();
+        throw new BadGatewayException('O iFood recusou a solicitação. Confira o status e as permissões do aplicativo.');
+      }
+      // A lost response is ambiguous. Never automatically repeat a command.
+      throw new BadGatewayException('Sem confirmação do iFood. Confira o Gestor antes de tentar novamente.');
+    }
+    return { submitted: true };
+  }
+
   async poll() {
-    if (this.running || !pdvConfigured()) return;
+    if (this.running || !pdvConfigured() || eventMode() !== 'polling') return;
     this.running = true;
     try {
       const now = new Date();
@@ -118,9 +240,9 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         const events = await response.json() as OrderEvent[];
         const accepted = [];
         for (const event of events) {
-          const store = batch.get(event?.merchantId?.toLowerCase());
-          if (!store || !IFOOD_UUID.test(event.orderId) || !IFOOD_UUID.test(event.id) ||
-              !Object.hasOwn(statuses, event.fullCode) || !Number.isFinite(Date.parse(event.createdAt))) continue;
+          if (!isOrderEvent(event)) continue;
+          const store = batch.get(event.merchantId.toLowerCase());
+          if (!store) continue;
           try {
             if (await this.receive(store, event)) accepted.push({ id: event.id });
           } catch { this.log.warn('Evento iFood pendente de nova tentativa.'); }
@@ -133,13 +255,16 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     } finally { this.running = false; }
   }
 
-  private async receive(store: Store, event: OrderEvent) {
+  async receive(store: Store, event: OrderEvent) {
+    if (!isOrderEvent(event) || event.merchantId.toLowerCase() !== store.ifoodWidgetMerchantId) return false;
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
-    const current = await this.orders.findOne(key).select('eventId eventAt placedAt').lean();
+    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
     if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
+    const terminal = [statuses.CANCELLED, statuses.CONCLUDED];
+    if (current && terminal.includes(current.status) && !terminal.includes(statuses[event.fullCode])) return true;
     const response = await this.call('/order/v1.0/orders/' + key.orderId);
     const order = await response.json() as Details;
     const placedAt = new Date(order.createdAt);
@@ -150,13 +275,17 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         order.items.some(item => !item.name?.trim() || !Number.isFinite(item.quantity) || item.quantity <= 0)) return false;
     if (!await this.stores.exists({ ...store, blocked: false })) return false;
     const values = {
-      eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt,
+      eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true,
+      orderType: order.orderType, deliveredBy: order.delivery?.deliveredBy,
       displayId: String(order.displayId || key.orderId), totalCents: Math.round(amount * 100),
       items: order.items.map(({ name, quantity }) => ({ name, quantity })),
     };
     // Never overwrite a newer status, including during a retry on another dyno.
-    const saved = await this.orders.updateOne({ ...key, eventAt: { $lte: eventAt } },
-      { $set: values }, { upsert: !current, runValidators: true });
+    const saved = await this.orders.updateOne({
+      ...key, eventAt: { $lte: eventAt }, ...(!terminal.includes(values.status) ? { status: { $nin: terminal } } : {}),
+    },
+      { $set: values, $unset: { actionUntil: 1 } }, { upsert: !current, runValidators: true });
+    if (saved.modifiedCount || saved.upsertedCount) this.gateway.notifyIfoodChange(String(store._id));
     return !!(saved.matchedCount || saved.upsertedCount);
   }
 }

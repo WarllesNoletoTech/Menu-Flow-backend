@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Header, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsMongoId, IsNumber, IsOptional, IsString, IsUrl, Matches, Max, MaxLength, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
 import { JwtGuard } from '../auth/jwt.guard';
@@ -7,6 +7,7 @@ import { Roles, RolesGuard } from '../common/roles.guard';
 import { DeliveryCoverageType, IFOOD_UUID } from '../common/schemas';
 import { TenantGuard } from '../common/tenant.guard';
 import { DevelopmentFeeMode } from './restaurant-development-settings.schema';
+import { IfoodActionDto } from './ifood-actions';
 import { IfoodOrders } from './ifood-orders';
 import { RestaurantsService } from './restaurants.service';
 
@@ -116,8 +117,22 @@ export class RestaurantsController {
 
   @Get('me/ifood-orders') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   @Header('Cache-Control', 'no-store, private')
-  myIfoodOrders(@Req() req: { user: { restaurantId: string } }) {
-    return this.ifoodOrders.list(req.user.restaurantId);
+  myIfoodOrders(@Req() req: { user: { restaurantId: string } },
+    @Query('group') group?: string, @Query('page') page?: string, @Query('limit') limit?: string,
+    @Query('start') start?: string, @Query('end') end?: string) {
+    return this.ifoodOrders.list(req.user.restaurantId, { group, page, limit, start, end });
+  }
+
+  @Get('me/ifood-orders/:orderId/cancellation-reasons') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  ifoodReasons(@Param('orderId') id: string, @Req() req: { user: { restaurantId: string } }) {
+    return this.ifoodOrders.cancelOptions(req.user.restaurantId, id);
+  }
+
+  @Post('me/ifood-orders/:orderId/actions') @HttpCode(202) @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  submitIfoodAction(@Param('orderId') id: string, @Body() input: IfoodActionDto,
+    @Req() req: { user: { sub: string; restaurantId: string } }) {
+    return this.ifoodOrders.submit(req.user, id, input);
   }
 
   @Get('me/ifood-widget') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)

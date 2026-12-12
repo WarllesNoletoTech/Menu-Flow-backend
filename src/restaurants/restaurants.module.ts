@@ -6,12 +6,15 @@ import { DevelopmentFeeModule } from '../development-fee/development-fee.module'
 import { LocationsModule } from '../locations/locations.module';
 import { MerchantOverviewController, MerchantOverviewService } from './merchant-overview';
 import { PublicRestaurantsController } from './public-restaurants.controller';
+import { OrdersRealtimeModule } from '../orders/orders-realtime.module';
+import { IfoodWebhook, IfoodWebhookController, IfoodWebhookEvent, IfoodWebhookEventSchema } from './ifood-webhook';
 import { IfoodOrder, IfoodOrderSchema, IfoodOrders } from './ifood-orders';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 
 @Module({
-  imports: [AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+  imports: [OrdersRealtimeModule, AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
+    { name: IfoodWebhookEvent.name, schema: IfoodWebhookEventSchema },
     { name: IfoodOrder.name, schema: IfoodOrderSchema },
     { name: IfoodWidgetConfig.name, schema: IfoodWidgetConfigSchema },
     { name: Restaurant.name, schema: RestaurantSchema },
@@ -25,8 +28,8 @@ import { RestaurantsService } from './restaurants.service';
     { name: RestaurantTable.name, schema: RestaurantTableSchema },
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [IfoodOrders, RestaurantsService, MerchantOverviewService],
+  controllers: [IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [IfoodWebhook, IfoodOrders, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService],
 })
 export class RestaurantsModule {}

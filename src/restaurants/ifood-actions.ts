@@ -1,0 +1,42 @@
+import { IsIn, IsOptional, IsString, Matches } from 'class-validator';
+import { IFOOD_UUID } from '../common/schemas';
+
+const commands = ['confirm', 'startPreparation', 'readyToPickup', 'dispatch', 'requestCancellation'] as const;
+type Command = typeof commands[number];
+export class IfoodActionDto {
+  @IsString() @Matches(IFOOD_UUID) eventId!: string;
+  @IsIn(commands) action!: Command;
+  @IsOptional() @IsString() @Matches(/^\d{1,10}$/) cancellationCode?: string;
+}
+
+export const statuses: Record<string, string> = {
+  PLACED: 'Recebido', CONFIRMED: 'Confirmado', PREPARATION_STARTED: 'Em preparo',
+  READY_TO_PICKUP: 'Pronto para retirada', DISPATCHED: 'Saiu para entrega',
+  CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
+};
+
+type State = { test?: boolean; status: string; orderType?: string; deliveredBy?: string };
+export function allowedActions(order: State): Command[] {
+  if (order.test !== true) return [];
+  if (order.status === statuses.PLACED) return ['confirm', 'requestCancellation'];
+  if (order.status === statuses.CONFIRMED) return ['startPreparation', 'requestCancellation'];
+  if (order.status === statuses.PREPARATION_STARTED) {
+    if (order.orderType === 'TAKEOUT' || (order.orderType === 'DELIVERY' && order.deliveredBy === 'IFOOD')) {
+      return ['readyToPickup', 'requestCancellation'];
+    }
+    if (order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
+    return ['requestCancellation'];
+  }
+  if (order.status === statuses.READY_TO_PICKUP) return ['requestCancellation'];
+  return [];
+}
+
+export function cancellationReasons(data: unknown) {
+  if (!Array.isArray(data)) throw new Error('Resposta inválida do iFood.');
+  return data.flatMap(item => {
+    const code = String(item?.cancelCodeId ?? item?.cancellationCode ?? '');
+    const description = item?.description;
+    return /^\d{1,10}$/.test(code) && typeof description === 'string' && description.trim()
+      ? [{ code, description: description.trim() }] : [];
+  });
+}

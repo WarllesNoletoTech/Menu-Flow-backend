@@ -8,7 +8,7 @@ import { casualWait, conversationalQuestion } from './whatsapp-conversation';
 export const MAX_BURST_MESSAGES=8;
 export const MAX_BURST_CHARS=600; // same bound as the provider's request redactor
 export function burstWindow(value:unknown):number {
- const n=Number(value??1800);return Number.isSafeInteger(n)&&n>=0&&n<=3000?n:1800;
+ const n=Number(value??1200);return Number.isSafeInteger(n)&&n>=0&&n<=3000?n:1200;
 }
 export function burstStage(draft:unknown):boolean {
  if(draft==null)return true;

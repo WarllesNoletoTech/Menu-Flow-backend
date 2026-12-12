@@ -116,6 +116,7 @@ WhatsappMessageSchema.index({ restaurantId: 1, metaId: 1 });
 WhatsappMessageSchema.index({ restaurantId:1, acceptedTextParts:1 }, { partialFilterExpression:{ acceptedTextParts:{$exists:true} } });
 WhatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
 WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, status: 1, createdAt: 1, _id: 1 });
+WhatsappMessageSchema.index({ restaurantId: 1, conversationId: 1, updatedAt: -1, _id: -1 });
 WhatsappMessageSchema.index({ restaurantId:1, aiSessionStartedAt:1, conversationId:1 });
 // Replacing an existing TTL requires the explicit check/apply migration shipped with this release.
 WhatsappMessageSchema.index({ retentionExpiresAt:1 }, { name:'whatsapp_completed_retention', expireAfterSeconds:0 });

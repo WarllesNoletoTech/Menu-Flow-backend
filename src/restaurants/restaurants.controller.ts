@@ -116,6 +116,13 @@ export class RestaurantsController {
     return this.restaurants.updateIfoodWidgetIntegration(id, body, req.user.sub);
   }
 
+  @Get('integrations/ifood-orders') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  adminIfoodOrders(@Query('group') group = 'pending', @Query('page') page?: string, @Query('limit') limit?: string,
+    @Query('start') start?: string, @Query('end') end?: string, @Query('city') city?: string, @Query('state') state?: string) {
+    return this.ifoodOrders.listAdmin({ group, page, limit, start, end, city, state });
+  }
+
   @Get('me/ifood-orders') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   @Header('Cache-Control', 'no-store, private')
   myIfoodOrders(@Req() req: { user: { restaurantId: string } },

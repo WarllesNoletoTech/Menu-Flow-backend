@@ -20,7 +20,7 @@ test('gateway admite vínculo válido e remove monitor ao desconectar',async()=>
  await gateway.handleConnection(c);assert.equal(c.connected,true);assert.deepEqual(c.rooms,[`user:${uid}`,`merchant:${rid}`,`restaurant:${rid}`]);c.disconnect();
 });
 
-test('iFood notifica somente o lojista do vínculo e não envia o pedido por socket', async () => {
+test('iFood avisa apenas o lojista vinculado e o superadmin sem enviar o pedido por socket', async () => {
  const c = client(), events = [];
  const claim = { sub: uid, role: Role.EMPLOYEE, restaurantId: rid, exp: Date.now()/1000 + 60 };
  const gateway = new OrdersGateway({ verifyAsync: async () => claim },
@@ -30,5 +30,8 @@ test('iFood notifica somente o lojista do vínculo e não envia o pedido por soc
  c.disconnect();
  gateway.server = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
  gateway.notifyIfoodChange(rid);
- assert.deepEqual(events, [{ room: `merchant:${rid}`, event: 'order.updated', payload: {} }]);
+ assert.deepEqual(events, [
+   { room: `merchant:${rid}`, event: 'order.updated', payload: {} },
+   { room: 'role:SUPER_ADMIN', event: 'order.updated', payload: {} },
+ ]);
 });

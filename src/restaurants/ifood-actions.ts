@@ -21,13 +21,16 @@ export function allowedActions(order: State): Command[] {
   if (order.status === statuses.PLACED) return ['confirm', 'requestCancellation'];
   if (order.status === statuses.CONFIRMED) return ['startPreparation', 'requestCancellation'];
   if (order.status === statuses.PREPARATION_STARTED) {
-    if (order.orderType === 'TAKEOUT' || (order.orderType === 'DELIVERY' && order.deliveredBy === 'IFOOD')) {
+    if (order.orderType === 'TAKEOUT' || (order.orderType === 'DELIVERY' && (order.deliveredBy === 'IFOOD' || order.deliveredBy === 'MERCHANT'))) {
       return ['readyToPickup', 'requestCancellation'];
     }
+    return ['requestCancellation'];
+  }
+  // Marking food ready never implies that a courier has picked it up.
+  if (order.status === statuses.READY_TO_PICKUP) {
     if (order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
     return ['requestCancellation'];
   }
-  if (order.status === statuses.READY_TO_PICKUP) return ['requestCancellation'];
   return [];
 }
 

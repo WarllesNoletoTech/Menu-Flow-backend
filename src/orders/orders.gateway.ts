@@ -36,9 +36,10 @@ export class OrdersGateway implements OnGatewayConnection {
     } catch { client.disconnect(true); }
   }
 
-  // Only the authenticated store owner can reload the PDV inbox. Never broadcast order details.
+  // Only the linked merchant and platform administrators need to reload. Never broadcast order details.
   notifyIfoodChange(restaurantId: string) {
     this.server?.to(`merchant:${restaurantId}`).emit('order.updated', {});
+    this.server?.to('role:SUPER_ADMIN').emit('order.updated', {});
   }
 
   publishNewOrder(restaurantId: string, order: unknown) {

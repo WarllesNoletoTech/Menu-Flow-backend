@@ -370,14 +370,28 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     await transition('Em preparo', { orderType: 'DELIVERY', deliveredBy: 'IFOOD' });
     assert.equal(await send('dispatch'), 409);
     assert.equal(await send('readyToPickup'), 202);
+    await transition('Pronto para retirada');
+    assert.equal(await send('dispatch'), 409);
     await transition('Em preparo', { orderType: 'DELIVERY', deliveredBy: 'MERCHANT' });
+    assert.equal(await send('dispatch'), 409);
+    assert.deepEqual((await Promise.all([send('readyToPickup'), send('readyToPickup')])).sort(), [202, 409]);
+    assert.deepEqual(posts.slice(-2), [['readyToPickup', undefined], ['readyToPickup', undefined]]);
+    await transition('Pronto para retirada');
+    assert.equal(await send('readyToPickup'), 409);
     assert.equal(await send('dispatch'), 202);
+    await transition('Em preparo', { orderType: 'TAKEOUT' });
+    assert.equal(await send('readyToPickup'), 202);
+    await transition('Pronto para retirada');
+    assert.equal(await send('dispatch'), 409);
+    await transition('Em preparo', { orderType: 'DELIVERY', deliveredBy: 'UNKNOWN' });
+    assert.equal(await send('readyToPickup'), 409);
+    assert.equal(await db.model('Order').countDocuments(), 0);
     await transition('Recebido');
     assert.deepEqual(await call(source + '/cancellation-reasons', ownerB, 200), [{ code: '501', description: 'Loja fechada' }]);
     assert.equal(await send('requestCancellation', { cancellationCode: '404' }), 400);
     assert.equal(await send('requestCancellation', { cancellationCode: '501' }), 202);
     assert.deepEqual(posts.at(-1), ['requestCancellation', { cancellationCode: '501', reason: 'Loja fechada' }]);
-    assert.equal(await db.model('AuditLog').countDocuments({ targetId: row._id, action: 'IFOOD_TEST_ACTION_REQUESTED' }), 5);
+    assert.equal(await db.model('AuditLog').countDocuments({ targetId: row._id, action: 'IFOOD_TEST_ACTION_REQUESTED' }), 7);
     await transition('Recebido');
     reject = true;
     assert.equal(await send('confirm'), 502);
@@ -464,22 +478,69 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.equal(await command(confirmed, 'startPreparation'), 202);
     assert.equal(await receive('PREPARATION_STARTED'), true);
     const preparing = await query('in_progress');
-    assert.deepEqual(preparing.actions, ['dispatch', 'requestCancellation']);
+    assert.deepEqual(preparing.actions, ['readyToPickup', 'requestCancellation']);
+    assert.equal(await command(preparing, 'readyToPickup'), 202);
+    assert.equal(await receive('READY_TO_PICKUP'), true);
+    const ready = await query('in_progress');
+    assert.deepEqual(ready.actions, ['dispatch', 'requestCancellation']);
     let revoked;
     revoke = async () => {
       revoked = await call(path, admin, 200, { ...enable, revision: granted.revision, pdvManageAll: false });
     };
-    assert.equal(await command(preparing, 'requestCancellation', ownerB, { cancellationCode: '501' }), 409);
+    assert.equal(await command(ready, 'requestCancellation', ownerB, { cancellationCode: '501' }), 409);
     assert.equal(revoked.pdvManageAll, false);
     assert.equal((await query('in_progress')).manageable, false);
-    assert.equal(await command(preparing, 'dispatch'), 404);
+    assert.equal(await command(ready, 'dispatch'), 404);
     await call(actionPath + '/cancellation-reasons', ownerB, 404);
     const again = await call(path, admin, 200, { ...enable, revision: revoked.revision, pdvManageAll: true });
     const changed = await call(path, admin, 200, { ...binding(randomUUID(), again.revision), pdvEnabled: true });
     assert.equal(changed.pdvManageAll, false);
-    assert.equal(await command(preparing, 'dispatch'), 404);
+    assert.equal(await command(ready, 'dispatch'), 404);
     assert.equal(await query('in_progress'), undefined);
-    assert.deepEqual(sent, ['confirm', 'startPreparation']);
+    assert.deepEqual(sent, ['confirm', 'startPreparation', 'readyToPickup']);
     assert.equal(await db.model('Order').countDocuments(), 0);
+  });
+
+  test('admin iFood inbox respects active bindings, city, timezone and read-only access', async t => {
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: randomUUID() };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const path = '/integrations/ifood-orders?group=';
+    await call(path + 'pending', ownerB, 403);
+    await call(path + 'pending', employee, 403);
+    await call(path + 'invalid', admin, 400);
+    await call(path + 'pending&limit=0', admin, 400);
+    const since = new Date('2026-03-01T00:00:00Z');
+    const makeStore = (name, city, blocked) => db.model('Restaurant').create({
+      name, city, state: 'PA', slug: randomUUID(), blocked, timezone: 'America/Belem',
+      ifoodPdvSince: since, ifoodWidgetMerchantId: randomUUID(),
+    });
+    const x = await makeStore('Loja X', 'Belém', false), y = await makeStore('Loja Y', 'Marabá', false);
+    const blocked = await makeStore('Bloqueada', 'Belém', true);
+    const create = (store, extra = {}) => db.model('IfoodOrder').create({
+      restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: randomUUID(), eventId: randomUUID(),
+      eventAt: new Date('2026-03-05T01:00:00Z'), placedAt: since, status: 'Recebido', test: true,
+      displayId: '1234', items: [{ name: 'Pizza', quantity: 1 }], totalCents: 1500, ...extra,
+    });
+    await create(x);
+    await create(y);
+    await create(blocked);
+    await create(x, { merchantId: y.ifoodWidgetMerchantId });
+    await create(x, { placedAt: new Date(since.getTime() - 1) });
+    await create(x, { status: 'Concluído' });
+    const range = '&start=2026-03-04&end=2026-03-04&city=Bel%C3%A9m&state=pa';
+    const adminList = await call(path + 'pending' + range, admin, 200);
+    assert.deepEqual(adminList.counts, { pending: 1, inProgress: 0, completed: 1, cancelled: 0 });
+    assert.equal(adminList.items.length, 1);
+    const item = adminList.items[0];
+    assert.equal(item.restaurantName, 'Loja X');
+    assert.equal(item.manageable, false);
+    assert.deepEqual(item.actions, []);
+    for (const field of ['merchantId', 'eventId', 'restaurantId', 'actionUntil']) assert.equal(field in item, false);
+    assert.equal((await call(path + 'pending&limit=1', admin, 200)).hasMore, true);
+    assert.equal((await call(path + 'completed' + range, admin, 200)).items.length, 1);
+    assert.equal((await call(path + 'completed' + range.replaceAll('03-04','03-05'), admin, 200)).items.length, 0);
+    await x.updateOne({ $unset: { ifoodPdvSince: 1 } });
+    assert.equal((await call(path + 'pending' + range, admin, 200)).items.length, 0);
   });
 });

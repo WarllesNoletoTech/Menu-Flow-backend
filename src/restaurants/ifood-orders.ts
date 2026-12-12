@@ -1,7 +1,7 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { zonedDateRange } from '../common/date-range';
+import { zonedDateRange, type ZonedRange } from '../common/date-range';
 import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
@@ -41,6 +41,8 @@ const groups = {
   cancelled: [statuses.CANCELLED],
 };
 type Query = { group?: string; page?: string; limit?: string; start?: string; end?: string };
+type ListingStore = Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodPdvSince' | 'timezone' | 'ifoodManagedMerchantId'>
+  & { _id: Types.ObjectId; name?: string; tradeName?: string };
 type OrderEvent = { id: string; merchantId: string; orderId: string; fullCode: string; createdAt: string };
 export function supportedOrderCode(code: string) { return Object.hasOwn(statuses, code); }
 export function isOrderEvent(value: unknown): value is OrderEvent {
@@ -104,26 +106,59 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       const items = await this.orders.find(base).select(fields).sort({ placedAt: -1 }).limit(30).lean();
       return { enabled: true, items };
     }
+    return this.grouped(query, [store], store);
+  }
+
+  async listAdmin(query: Query & { city?: string; state?: string }) {
+    if (!pdvConfigured()) return { enabled: false, items: [] };
+    if ([query.city, query.state].some(value => value !== undefined && (typeof value !== 'string' || value.length > 120))) {
+      throw new BadRequestException('Cidade ou estado inválido.');
+    }
+    const stores = await this.stores.find({
+      blocked: false, ifoodPdvSince: { $type: 'date' }, ifoodWidgetMerchantId: { $type: 'string' },
+      ...(query.city?.trim() && { city: query.city.trim() }),
+      ...(query.state?.trim() && { state: query.state.trim().toUpperCase() }),
+    }).select('name tradeName timezone ifoodWidgetMerchantId ifoodPdvSince').lean();
+    return this.grouped(query, stores);
+  }
+
+  private async grouped(query: Query, stores: ListingStore[], owner?: ListingStore) {
     const page = Number(query.page ?? 1), limit = Number(query.limit ?? 10);
     if (typeof query.group !== 'string' || !Object.hasOwn(groups, query.group) ||
         !Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50 ||
-        !Number.isSafeInteger(page * limit) || !!query.start !== !!query.end) {
+        !Number.isSafeInteger(page * limit) || !!query.start !== !!query.end ||
+        [query.start, query.end].some(value => value !== undefined && typeof value !== 'string')) {
       throw new BadRequestException('Filtro de pedidos iFood inválido.');
     }
-    const range = query.start && query.end ? zonedDateRange(query.start, query.end, store.timezone) : undefined;
-    const filter = (group: keyof typeof groups) => ({
-      ...base, status: { $in: groups[group] },
-      ...(range && (group === 'completed' || group === 'cancelled') ? { eventAt: { $gte: range.start, $lte: range.end } } : {}),
+    const names = new Map<string, string>();
+    const ranges = new Map<string, ZonedRange>();
+    // Keep each restaurant, current merchant and activation date in the same clause.
+    const scopes = stores.flatMap(store => {
+      if (!store.ifoodPdvSince || !store.ifoodWidgetMerchantId) return [];
+      const zone = store.timezone || 'America/Sao_Paulo';
+      if (query.start && query.end && !ranges.has(zone)) ranges.set(zone, zonedDateRange(query.start, query.end, zone));
+      names.set(String(store._id), store.tradeName || store.name || 'Estabelecimento');
+      return [{ base: { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId,
+        placedAt: { $gte: store.ifoodPdvSince } }, range: ranges.get(zone) }];
     });
+    if (!scopes.length) return { enabled: true, items: [], counts: { pending: 0, inProgress: 0, completed: 0, cancelled: 0 }, hasMore: false };
+    const filter = (group: keyof typeof groups) => ({
+      status: { $in: groups[group] },
+      $or: scopes.map(({ base, range }) => range && (group === 'completed' || group === 'cancelled')
+        ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
+    });
+    const fields = 'orderId displayId status placedAt totalCents items test orderType deliveredBy -_id'
+      + (owner ? ' eventId actionUntil' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
-      this.orders.find(filter(query.group as keyof typeof groups)).select(fields + ' eventId orderType deliveredBy actionUntil').sort({ placedAt: -1, orderId: -1 })
+      this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
       this.orders.countDocuments(filter('pending')), this.orders.countDocuments(filter('in_progress')),
       this.orders.countDocuments(filter('completed')), this.orders.countDocuments(filter('cancelled')),
     ]);
-    const items = rows.map(({ actionUntil, ...order }) => {
+    const items = rows.map(({ actionUntil, restaurantId, ...order }) => {
+      if (!owner) return { ...order, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
-      const manageable = canManage(order, store);
+      const manageable = canManage(order, owner);
       return { ...order, manageable, waiting, actions: manageable && !waiting ? allowedActions(order) : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };

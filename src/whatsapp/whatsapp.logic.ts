@@ -1,5 +1,6 @@
-import { casualGreeting, casualHuman } from './whatsapp-language';
+import { casualGreeting, casualHuman, casualThanks, declinesHuman, deliveredOrderProblem } from './whatsapp-language';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'crypto';
+import { casualWait, conversationalReply, operationalQuestion } from './whatsapp-conversation';
 import { openingStatus } from '../restaurants/business-hours';
 import type { BusinessDay } from '../common/schemas';
 
@@ -48,9 +49,7 @@ export function publicMenuBase(value=process.env.WHATSAPP_PUBLIC_MENU_URL) {
 export function publicMenuUrl(slug:string){return `${publicMenuBase()}/${encodeURIComponent(slug)}`;}
 export function menuHint(url:string){return url?`\nCardápio digital: ${url}`:'';}
 export function wantsHuman(text: string) {
-  const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
-  return casualHuman(text)||['4','atendente','humano','falar com a loja','falar com atendente','falar com um atendente','atendimento humano','suporte','falar com uma pessoa','falar com alguem','falar com a equipe','falar com o suporte','chama atendente','chama um humano','atendimento com pessoa','pessoa real','falar com pessoa real','quero um atendente de verdade'].includes(value)
-    || /^(?:(?:eu )?(?:quero|gostaria de|preciso|posso|pode|podem) (?:falar|conversar) com (?:um |uma |o |a )?(?:atendente|humano|pessoa(?: real)?|loja|equipe|suporte|responsavel|alguem(?: da equipe)?)|(?:me )?cham(?:a|ar|e) (?:um |uma |o |a )?(?:atendente|humano|pessoa)|quero (?:um |uma )?(?:atendente|atendimento humano))(?: por favor)?$/.test(value);
+  return /^4[!?.,]*$/.test(text.trim()) || casualHuman(text) || deliveredOrderProblem(text);
 }
 /** A standalone request for the actual menu files/link, not an order or a numeric checkout answer. */
 export function requestedMenuKind(text:string):'all'|'files'|'digital'|undefined {
@@ -78,19 +77,27 @@ export function greetingReply(data:BotData, ai=false, pilot=false){
   const intro=custom && custom!==DEFAULT_MESSAGES.greeting?custom:`Oi${name&&/\p{L}{2}/u.test(name)?`, ${name}`:''}! 👋 Que bom ter você por aqui!`;
   const state=openingStatus(data.openingHours,data.timezone||'America/Belem');
   const closed=!data.open||state.isOpen===false?'\nEstamos sem receber pedidos no momento.':'';
-  return `${intro} Sou ${ai?'a IA de atendimento':'o assistente virtual'} da ${data.name}. ${pilot?'O que você gostaria de pedir?':'Como posso ajudar?'}${closed}${menuHint(data.menuUrl)}\nSe preferir, é só pedir um atendente.`;
+  return `${intro} Sou ${ai?'a IA de atendimento':'o assistente virtual'} da ${data.name}. ${pilot&&!closed?'O que você gostaria de pedir?':'Como posso ajudar?'}${closed}${menuHint(data.menuUrl)}\nSe preferir, é só pedir um atendente.`;
 }
 export function botReply(text: string, data: BotData) {
   const value = normalize(text).replace(/[!?.,]+$/g, '').trim();
   if (['sair', 'parar', 'stop'].includes(value)) return { text: 'Tudo bem! Pausei o atendimento automático. Quando quiser voltar, é só mandar MENU.', optedOut: true };
-  if (wantsHuman(text)) return { text: shortMessage(data.handoffText,DEFAULT_MESSAGES.handoffText), human: true };
-  if (['2', 'horario', 'horarios', 'endereco', 'que horas abre', 'esta aberto', 'estao abertos', 'localizacao'].includes(value)) {
+  if (wantsHuman(text)) {
+    const handoff = shortMessage(data.handoffText,DEFAULT_MESSAGES.handoffText);
+    const problem = handoff === DEFAULT_MESSAGES.handoffText && deliveredOrderProblem(text);
+    return { text: problem ? 'Sinto muito pelo problema com o pedido. Encaminhei sua mensagem para a equipe da loja conferir por aqui.' : handoff, human: true };
+  }
+  if (declinesHuman(text)) return { text: 'Tudo bem, seguimos por aqui. Como posso ajudar?' };
+  if (casualThanks(text)) return { text: conversationalReply('THANKS', {})! };
+  if (casualWait(text)) return { text: conversationalReply('WAIT', {})! };
+  const question = operationalQuestion(text);
+  if (question === 'HOURS' || ['2', 'horario', 'horarios', 'endereco', 'que horas abre', 'esta aberto', 'estao abertos', 'localizacao'].includes(value)) {
     const days = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
     const status = openingStatus(data.openingHours, data.timezone || 'America/Belem');
     const hours = [...data.openingHours].sort((a,b) => a.dayOfWeek-b.dayOfWeek).map(day => `${days[day.dayOfWeek]}: ${day.isOpen ? day.periods.map(p => `${p.openTime}–${p.closeTime}`).join(' / ') : 'fechado'}`).join('\n');
     return { text: `${!data.open ? 'Estamos com os pedidos pausados.' : status.isOpen === null ? 'Confira nossos horários.' : status.isOpen ? 'Estamos abertos! 😊' : 'Estamos fechados no momento.'}\n${hours || 'Horários ainda não informados.'}\n📍 ${data.address || 'Endereço ainda não informado.'}${data.mapUrl ? `\n${data.mapUrl}` : ''}${menuHint(data.menuUrl)}` };
   }
-  if (['3', 'entrega', 'retirada', 'taxa', 'taxa de entrega', 'delivery', 'faz entrega'].includes(value)) return { text: `${data.deliveryEnabled ? '🛵 Fazemos entregas!' : 'Entrega não está habilitada.'} ${data.pickupEnabled ? 'Você pode retirar na loja.' : 'Retirada indisponível.'}${data.deliveryEnabled&&shortMessage(data.deliveryText)?`\n${shortMessage(data.deliveryText)}`:''}${menuHint(data.menuUrl)}` };
+  if (question === 'DELIVERY' || ['3', 'entrega', 'retirada', 'taxa', 'taxa de entrega', 'delivery', 'faz entrega'].includes(value)) return { text: `${data.deliveryEnabled ? '🛵 Fazemos entregas!' : 'Entrega não está habilitada.'} ${data.pickupEnabled ? 'Você pode retirar na loja.' : 'Retirada indisponível.'}${data.deliveryEnabled&&shortMessage(data.deliveryText)?`\n${shortMessage(data.deliveryText)}`:''}${menuHint(data.menuUrl)}` };
   if (isMenuRequest(text)) return { text: `Confira o cardápio digital e escolha o que mais gosta! 😋${menuHint(data.menuUrl)}\nSe quiser ajuda, é só pedir um atendente.` };
   if (isGreeting(text)) return {text:greetingReply(data)};
   return {text:`Posso ajudar com o cardápio, horários, entrega ou acompanhar um pedido. 😊${menuHint(data.menuUrl)}\nSe quiser falar com alguém, é só pedir um atendente.`};

@@ -254,3 +254,58 @@ test('360 two changes of the same cart serialize while the first interpretation 
   assert.deepEqual(edits,['troca suco por chá?','e tira a pizza?']);
   assert.deepEqual(cart,['chá']);
 });
+
+test('transferência natural interrompe a IA, preserva mensagens e mantém a fila humana após reinício',async()=>{
+ const f=fixture(),gate=deferred();
+ f.incoming();
+ f.ai.respond=async c=>{f.calls.push(c);await gate.promise;return{text:'Resposta antiga.',source:'AI'};};
+ const work=f.service.tick();await until(()=>f.calls.length===1);
+ const help=f.payload('Oi! Me transfere pro atendente, por favor?','ajuda');
+ await f.service.receive(help);
+ await f.service.receive(help);
+ gate.resolve();await work;
+ const row=f.conversations.rows[0];
+ assert.equal(row.human,true);
+ assert.ok(row.handoffRequestedAt);
+ const restarted=f.makeService();
+ await restarted.receive(f.payload('Minha entrega ainda não chegou','problema'));
+ await restarted.tick();
+ assert.equal(f.sent.length,1);
+ assert.match(f.sent[0].text.body,/equipe/);
+ assert.equal(f.calls.length,1);
+ assert.equal(f.messages.rows.filter(m=>m.metaId==='ajuda').length,1);
+ assert.ok(f.messages.rows.some(m=>m.metaId==='problema'&&m.status==='received'));
+ assert.equal(row.human,true);
+});
+
+test('atalho 4 não interrompe o turno que apresenta opções e ainda chama a equipe no menu inicial',async()=>{
+ const f=fixture(),gate=deferred();
+ f.incoming();
+ f.ai.expectsNumber=async()=>true;
+ f.ai.respond=async c=>{f.calls.push(c);await gate.promise;return{text:'Escolha o tamanho.',source:'AI'};};
+ const work=f.service.tick();await until(()=>f.calls.length===1);
+ await f.service.receive(f.payload('4','opcao'));
+ gate.resolve();await work;
+ assert.equal(f.conversations.rows[0].human,false);
+ assert.ok(f.sent.some(body=>body.text?.body==='Escolha o tamanho.'));
+ assert.ok(!f.messages.rows.some(m=>m.controlIntent==='handoff'));
+ const idle=fixture();
+ await idle.service.receive(idle.payload('4','menu'));
+ await idle.service.tick();
+ assert.equal(idle.conversations.rows[0].human,true);
+ assert.equal(idle.calls.length,0);
+});
+
+test('sem IA um novo oi na mesma sessão não repete a apresentação, MENU continua disponível',async()=>{
+ const f=fixture();
+ f.ai.enabled=async()=>false;
+ f.ai.respond=async()=>null;
+ for(const [i,text] of ['Oi','Boa tarde!','MENU'].entries()){
+  await f.service.receive(f.payload(text,'social-'+i));
+  await f.service.tick();
+ }
+ assert.equal(f.sent.length,3);
+ assert.match(f.sent[0].text.body,/assistente virtual/);
+ assert.doesNotMatch(f.sent[1].text.body,/assistente virtual|https/);
+ assert.match(f.sent[2].text.body,/https/);
+});

@@ -10,7 +10,7 @@ import { contextualCheckoutEnabled, fulfillmentTypo, checkoutIntentCommand, chec
 import { checkoutFacts, preservesCart, explicitOrderClauses, orderWithCheckout, type CheckoutFacts } from './whatsapp-intelligence';
 import { catalogMentions, exactCatalogPattern, exactCatalogMatches, type CatalogMention } from './whatsapp-catalog-grounding';
 import { orderAuthorization, noMoreItems, qualityCodes, qualityLessons, type QualityCode } from './whatsapp-quality';
-import { globalCartCommand, applyCartEdit, cartComplaint, exactCartEdit, explicitWait, finalizeRequest, isCartEdit, modelCartEdit, shortYes, type CartEdit } from './whatsapp-cart-edit';
+import { globalCartCommand, applyCartEdit, cartComplaint, correctionQuestion, unclearPurchase, exactCartEdit, explicitWait, finalizeRequest, isCartEdit, modelCartEdit, shortYes, type CartEdit } from './whatsapp-cart-edit';
 import { appendTurnMemory, readTurnMemory, sessionIdentity, turnSnapshot } from './whatsapp-turn-context';
 import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -27,7 +27,7 @@ import { effectiveLimits, installationLimits, parseBudget, quotaReached, summari
 import { AI_MODELS, effectiveAiMode, parseAiMode, routeModel, modelCost, type RoutingContext, type AiMode, hybridCapacityAllows } from './whatsapp-ai-routing';
 import { aiMoney, aiWords, catalogPattern, isCatalogBrowse, parseAiItems, redactAI, AiProduct, checkoutCommand, parseCheckoutAddress, aiOid, affirmative, naturalName, categoryMatch, splitCategoryCorrection, nextAddressField, addressAnswer, variantKey, shortVariantReply, productVariant, variantOptions, hasVariantChoices, variantSearchTerm, isProductQuestion, expandCatalogAliases, catalogRelevance, approximateCatalogScore, modelCatalogProduct } from './whatsapp-ai.logic';
 import { casualWait, conversationalQuestion, conversationalReply, currentConversationContext, operationalQuestion, resumeQuestion } from './whatsapp-conversation';
-import { commerceLanguage, casualThanks, casualGreeting } from './whatsapp-language';
+import { commerceLanguage, casualThanks, casualGreeting, declinesHuman } from './whatsapp-language';
 import { collectAddress, addressQuestions, locationQuestion, skipLocation, explicitAddressFragment } from './whatsapp-address';
 import { awaitingFixedLocation, fixedLocationRecovery } from './whatsapp-location';
 import { incomingMap, safeDeliveryMap } from '../common/delivery-map';
@@ -493,6 +493,16 @@ export class WhatsappAiService implements OnModuleInit {
    return result({erro:'operacao_nao_disponivel'});
   };
  }
+ private async askForCorrection(c:any,d:Draft,question:string){
+  this.quality(c,'CLARIFICATION');
+  d.quote=undefined;
+  d.stage=undefined;
+  d.checkoutChoices=undefined;
+  d.reviewingCart=true;
+  d.pendingQuestion=question;
+  await this.save(c,d);
+  return {text:question+' Mantive seus itens e ainda não enviei o pedido.',source:'RULE' as const};
+ }
  private async cartProducts(c:any,d:Draft){return this.catalog(c.restaurantId,'',d.items);}
  private explicitCartQuestion(text:string){
   return /[?？]/u.test(text)&&(isCartEdit(text)||/^(?:(?:voce|voces) )?(?:pode|podem|poderia|poderiam|consegue|conseguem) (?:me )?(?:adicionar|acrescentar|incluir|colocar|trocar|substituir|remover|tirar|retirar)\b/.test(commerceLanguage(text)));
@@ -538,7 +548,21 @@ export class WhatsappAiService implements OnModuleInit {
   if(d.stage==='fulfillment'){const modes=[bot.deliveryEnabled?'entrega':'',bot.pickupEnabled?'retirada':''].filter(Boolean);return reply(modes.length?`As opções disponíveis são ${modes.join(' ou ')}. Qual você prefere?`:'Não há modalidade disponível agora. Podemos consultar um atendente.');}
   if(d.stage==='payment'){const answer=await this.informationalReply('PAYMENT_INFO',c,d,bot,text,'RULE');if(answer)return answer;}
   if(d.stage==='change')return reply(d.needsChange===true?'Para quanto precisa de troco?':'Vai precisar de troco? Se sim, para quanto?');
-  if(d.stage==='confirm'&&d.quote)return reply('Seu resumo continua aguardando confirmação. Se quiser enviar o pedido como está, responda sim; se precisar, podemos revisar.');
+  if(d.stage==='confirm'&&d.quote){
+   const query=commerceLanguage(text).replace(/[?？!.]+$/,'').trim();
+   if(/^quanto (?:fica|ficam|da|custa|custam) (?:duas|dois|\d+) (?:dessas|desses|iguais)$/.test(query))
+    return {text:'De qual produto você quer saber o preço para essa quantidade? Seu pedido continua igual.',source:'RULE' as const};
+   if(/^(?:tem como|da para|posso|pode) (?:dividir|misturar) (?:o |os |dois |2 )?sabor(?:es)?$/.test(query)){
+    const pizzas=(await this.cartProducts(c,d)).filter(p=>isPizza(p)&&d.items.some(i=>i.productId===p.id));
+    const flavors=pizzas.length===1?pizzas[0].groups.filter(g=>/sabor/i.test(g.name)):[];
+    if(flavors?.length===1){
+     const max=Math.min(flavors[0].max,flavors[0].addons.length);
+     if(max>0)return reply(pizzas[0].name+(max===1?' permite um sabor.':' permite até '+max+' sabores.')+' Mantive seu pedido como estava.');
+    }
+    return {text:'Qual pizza você quer conferir? A quantidade de sabores depende da opção escolhida.',source:'RULE' as const};
+   }
+   return {text:'Ainda não consegui esclarecer essa dúvida. Pode me dar mais um detalhe ou pedir um atendente? Seu pedido continua em revisão.',source:'RULE' as const};
+  }
   if(plan?.intent==='SEARCH'&&plan.productIds.length){const products=(await this.catalog(c.restaurantId,text,d.items,plan.productIds)).filter(p=>plan.productIds.includes(p.id));if(products.length)return reply(compactProductChoices(products)+'\n'+resumeQuestion(d));}
   return reply(d.pendingQuestion||resumeQuestion(d));
  }
@@ -823,6 +847,15 @@ export class WhatsappAiService implements OnModuleInit {
   if(c.aiTurnDiagnostics)c.aiTurnDiagnostics.stage=d.stage||'catalog';
   const config:ReturnType<typeof effectiveConfig>=c.aiConfig||await this.config(c.restaurantId);const pref=config.p;const memory=config.memory&&historyAllowed(store.establishmentType);const consent={...c,memoryAllowedAt:current?.memoryAllowedAt,memoryForgotAt:current?.memoryForgotAt};
   if(!d.pendingKey&&d.updatedAt&&Date.now()-d.updatedAt>=SESSION_IDLE_MS){await this.save(c,null);d={items:[]};}
+  if(!message.aiSafetyReview&&wantsHuman(text)&&!choiceNumbers(text))return {...botReply(text,botData),source:'RULE'};
+  if(!d.pendingKey&&!message.aiSafetyReview&&declinesHuman(text))
+   return {text:'Tudo bem, seguimos por aqui. '+resumeQuestion(d),source:'RULE'};
+  if(!d.pendingKey&&!message.aiSafetyReview&&(d.stage||d.items.length)&&casualThanks(text))
+   return {text:conversationalReply('THANKS',d)!,source:'RULE'};
+  if(pilot&&!message.aiSafetyReview&&!d.pendingKey&&d.stage==='confirm'&&d.quote&&d.items.length&&!d.operationProposal&&!d.cartEditProposal&&!d.agentProposal&&!d.pendingLine){
+   const correction=correctionQuestion(text);
+   if(correction)return this.askForCorrection(c,d,correction);
+  }
   if(!d.pendingKey&&!message.aiSafetyReview&&casualWait(text))return {text:conversationalReply('WAIT',d)!,source:'RULE'};
   if(dialogueContextEnabled()&&pilot&&!message.aiSafetyReview){
    const normalized=contextualUtterance(text,d);
@@ -1668,11 +1701,13 @@ export class WhatsappAiService implements OnModuleInit {
   }
   if(pilot&&d.items.length&&d.stage==='confirm'&&d.quote&&!/\b(?:adiciona|acrescenta|coloca|mais um|mais uma|inclui|bota|quero (?:um|uma|dois|duas|outro|outra))\b/.test(command)){
    this.quality(c,'CONFIRMATION_REVIEW');
-   // Interpret unknown requests without losing the quote. Only an edit proposal can invalidate it here.
+   // A question about a requested change must not turn the next yes into consent to the old summary.
    const live=await this.catalog(c.restaurantId,text,d.items,[]);
    const result=this.ready()?await this.infer(c,message,live,d.items,d):null;
    if(result?.intent==='EDIT_CART')return this.proposeCartEdit(c,d,result,live);
    if(result?.intent==='REVIEW_ORDER')return {text:await this.prepare(c,d,store),source:'AI'};
+   if(result?.intent==='CLARIFY'&&unclearPurchase(text))
+    return this.askForCorrection(c,d,'O que você quer mudar ou acrescentar ao pedido?');
    if(result?.intent==='CLARIFY'&&result.question)return {text:result.question,source:'AI'};
    return {text:'O pedido está pronto para revisão. Posso enviar como está ou quer corrigir algo?',source:result?'AI':'FALLBACK'};
   }
@@ -1764,6 +1799,8 @@ export class WhatsappAiService implements OnModuleInit {
    this.logger.warn(`IA: produto não localizado no catálogo elegível loja=${c.restaurantId} candidatos=${products.length} piloto=${pilot}`);
    return {text:'Não consegui localizar esse produto no cardápio cadastrado. Você pode me dizer outro nome ou pedir um atendente para conferir.',source:result?'AI':'FALLBACK'};
   }
+  if(result?.intent==='CLARIFY'&&pilot&&d.stage==='confirm'&&d.quote&&unclearPurchase(text))
+   return this.askForCorrection(c,d,'O que você quer mudar ou acrescentar ao pedido?');
   if(result){const answer=await this.informationalReply(result.intent,c,d,botData,text,'AI',result.question,result.social);if(answer)return answer;}
   if(!result){
    if(choicesForRequest.length&&(isCatalogBrowse(text)||firstScore>0||!!requestedSize||!!locked)){const answer=this.catalogReply(choicesForRequest,inChoice&&pilot?'':botData.menuUrl,'Posso mostrar algumas opções.',!isProductQuestion(text)&&!isCatalogBrowse(text)&&!!sizeChoices.length,queryText);d.choicePurpose=isProductQuestion(text)||isCatalogBrowse(text)?'browse':'purchase';d.shownChoices=this.shownOptions(choicesForRequest,d.choicePurpose!=='browse'&&!!sizeChoices.length,queryText);d.candidateIds=choicesForRequest.slice(0,20).map(p=>p.id);d.pendingVariant=sizeChoices.length||groupVariant?requestedSize:undefined;d.pendingRequest=redactAI(queryText);d.pendingQuestion=answer.slice(0,500);d.stage='choice';d.quote=undefined;await this.save(c,d);return {text:answer,source:'FALLBACK'};}

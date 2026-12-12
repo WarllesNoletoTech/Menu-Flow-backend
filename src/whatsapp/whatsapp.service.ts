@@ -225,9 +225,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       .select('+operatorId +operatorUntil').lean();
     if (!row) throw new NotFoundException('Conversa não encontrada.');
     const { operatorId, operatorUntil, ...conversation } = row;
-    const assignedElsewhere = !!(row.human && operatorId && operatorId !== actorId && operatorUntil && operatorUntil > new Date());
+    const reserved = !!(row.human && operatorId && operatorUntil && operatorUntil > new Date());
+    const assignedElsewhere = reserved && operatorId !== actorId;
+    const needsOperator = row.human && !reserved && !row.optedOut && !row.sessionClosedAt;
     const messages = await this.messages.find({ restaurantId: row.restaurantId, conversationId: row._id }).sort({ createdAt: -1, _id: -1 }).limit(100).lean();
-    return { conversation, assignedElsewhere, canReply: !assignedElsewhere && withinWindow(row.lastIncomingAt) && !row.optedOut && !row.sessionClosedAt, messages: messages.reverse() };
+    return { conversation, assignedElsewhere, needsOperator, canReply: !assignedElsewhere && withinWindow(row.lastIncomingAt) && !row.optedOut && !row.sessionClosedAt, messages: messages.reverse() };
   }
   async mode(id: string, cid: string, human: boolean, actorId?: string) {
     const c = await this.conversation(id, cid);
@@ -316,7 +318,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
         if (!c) throw new ServiceUnavailableException();
         const command=normalize(text).replace(/[!?.,]+$/g,'').trim();
-        const controlIntent=['sair','parar','stop'].includes(command)?'stop':wantsHuman(text)?'handoff':privacyCommand(text)==='FORGET'?'forget':undefined;
+        // The legacy shortcut 4 may be a quantity, address or option. Resolve it
+        // in queue order against the actual prompt, never cancel an earlier turn.
+        const controlIntent=['sair','parar','stop'].includes(command)?'stop':command!=='4'&&wantsHuman(text)?'handoff':privacyCommand(text)==='FORGET'?'forget':undefined;
         const key = `in:${phoneNumberId}:${message.id}`;
         try { await this.messages.create({ restaurantId: connection.restaurantId, conversationId: c._id, key, direction: 'IN', text: text.slice(0,4000), metaId: message.id, sentAt: at, status: 'pending', ...(controlIntent?{controlIntent}:{}), ...(location?.incomingKind?{incomingKind:location.incomingKind}:message.type==='text'?{incomingKind:'text'}:text.startsWith('[Mensagem não textual')?{incomingKind:'non_text'}:{}), ...(audio?{mediaKind:'audio'}:{}) }); }
         catch (error: any) {
@@ -538,7 +542,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if(!oldest)return;
     // An interrupted input must finish its journal/control effects first. Otherwise send queued
     // replies before interpreting later inbound messages, even if those arrived during the AI call.
-    const control=oldest.direction==='IN'&&(oldest.controlIntent||wantsHuman(oldest.text)||['sair','parar','stop','menu','inicio'].includes(normalize(oldest.text).replace(/[!?.,]+$/g,'').trim())||privacyCommand(oldest.text)==='FORGET');
+    const control=oldest.direction==='IN'&&(oldest.controlIntent||(wantsHuman(oldest.text)&&!choiceNumbers(oldest.text))||['sair','parar','stop','menu','inicio'].includes(normalize(oldest.text).replace(/[!?.,]+$/g,'').trim())||privacyCommand(oldest.text)==='FORGET');
     const urgent=await this.messages.findOne({...scope,direction:'IN',controlIntent:{$in:['stop','handoff','forget']}}).select(select).sort({createdAt:1,_id:1}).lean();
     const urgentReply=await this.messages.findOne({...scope,direction:'OUT',controlReply:{$in:['stop','handoff']}}).select(select).sort({createdAt:1,_id:1}).lean();
     // An operator takeover may reply while an interrupted input waits for recovery.
@@ -713,7 +717,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     const stop=['sair','parar','stop'].includes(command);
     const forget=privacyCommand(message.text)==='FORGET';
     const resume=['menu','inicio'].includes(command);
-    const handoff=message.controlIntent==='handoff'||wantsHuman(message.text);
+    const handoff=message.controlIntent==='handoff'||(wantsHuman(message.text)&&(command!=='4'||!await this.ai.expectsNumber(c)));
     // Resume is an idempotent control operation, not a replay of a purchase.
     // Never override a human takeover during recovery; the customer can send MENU again.
     if(resume&&connection.enabled&&c.optedOut&&!c.human&&!c.sessionClosedAt){
@@ -867,7 +871,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     message.sourceAutomationRevision=c.automationRevision??0;
     const priorProcessed=new Date(c.lastProcessedIncomingAt).getTime();
     const incomingCommand=normalize(message.text).replace(/[!?.,]+$/g,'').trim();
-    const safetyControl=['sair','parar','stop'].includes(incomingCommand)||wantsHuman(message.text)||privacyCommand(message.text)==='FORGET';
+    const safetyControl=['sair','parar','stop'].includes(incomingCommand)||(incomingCommand!=='4'&&wantsHuman(message.text))||privacyCommand(message.text)==='FORGET';
     if(Number.isFinite(priorProcessed)&&Math.floor(sentMs/1000)<Math.floor(priorProcessed/1000)&&!safetyControl){
       // Meta can deliver late webhooks. Replaying old changes over a newer cart is unsafe.
       // Keep the original text without expiry and surface the reconciliation to the staff.
@@ -960,11 +964,14 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         try {
           // Only a standalone first greeting in this session may send the configured attachments.
           let aiInitialGreeting: boolean|undefined;
-          if(process.env.WHATSAPP_AI_FIRST!=='false'&&isGreeting(effectiveText)&&await this.ai.enabled(c.restaurantId)){
+          if(isGreeting(effectiveText)){
             const prior=await this.messages.exists({restaurantId:connection.restaurantId,conversationId:c._id,direction:'OUT',key:{$regex:'^bot:'},createdAt:{$gte:c.sessionStartedAt},status:{$nin:['cancelled','failed']}});
             aiInitialGreeting=!prior;
           }
           const aiReply=await this.ai.respond(c,{...message,aiInitialGreeting},store,botData);if(c.aiAssertActive)await c.aiAssertActive();if(aiReply)reply={...aiReply,source:aiReply.source||'RULE'};
+          if(aiInitialGreeting===false && !resume && !reply.human && !reply.optedOut){
+            if(!aiReply || reply.sendGreetingMenu)reply={text:'Oi! Continuo por aqui. Como posso ajudar?',source:'RULE'};
+          }
         }
         catch (error) {
           if((error as Error)?.name==='AiTurnSupersededError')throw error;

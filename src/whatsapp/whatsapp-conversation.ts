@@ -43,6 +43,7 @@ export function conversationalReply(intent:string,d:Context):string|undefined {
 // Other unknown messages go through the existing structured model call, not an exhaustive phrase list.
 export function operationalQuestion(text:string):'DELIVERY'|'HOURS'|'PAYMENT_INFO'|undefined {
  const s=commerceLanguage(text).replace(/^(?:(?:oi+e*|ola|opa|bom dia|boa tarde|boa noite)[, !.]+)+/,'').replace(/[?!.,]+$/g,'').trim();
+ if(/^(?:voces entregam|voce entrega|a loja entrega|entregam)$/.test(s))return 'DELIVERY';
  if(/^(?:(?:voce|voces|a loja) )?(?:(?:ta|tao|esta|estao) (?:entregando|fazendo entrega)|(?:faz|fazem|tem|possui) (?:entrega|delivery)|(?:entrega|entregam) (?:hoje|agora)|(?:qual|quanto) (?:e |fica |custa )?(?:a )?taxa (?:de )?entrega)$/.test(s))return 'DELIVERY';
  if(/^(?:(?:voce|voces|a loja) )?(?:(?:ta|tao|esta|estao) abert[oa]s?|(?:que|qual|quais) (?:horas?|horarios?|hrs?) (?:voce |voces )?(?:abre|abrem|fecha|fecham|funciona|funcionam)|(?:ate que|ate qual) (?:horas?|hrs?) (?:fica |ficam )?(?:abert[oa]s?|funciona|funcionam))$/.test(s))return 'HOURS';
  if(/^(?:(?:voce|voces|a loja) )?(?:(?:aceita|aceitam|recebe|recebem|tem) (?:pix|dinheiro|cartao(?: de (?:credito|debito))?|credito|debito)|(?:quais|qual) (?:sao )?(?:as? )?formas? de pagamento|como (?:posso|pode) pagar)$/.test(s))return 'PAYMENT_INFO';

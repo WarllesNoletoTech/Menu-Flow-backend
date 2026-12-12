@@ -33,7 +33,44 @@ export function casualGreeting(text:string):boolean {
  }
  return greeted;
 }
-export function casualThanks(text:string):boolean {return /^(?:vlw|valeu|obg|obrigado|obrigada|brigado|brigada|agradecido|agradecida)(?:[, ]+(?:pela ajuda|pela atencao|viu))?[!?., ]*$/.test(foldLanguage(text));}
-export function casualHuman(text:string):boolean {return /^(?:chama|chame|me chama|me passa|passa|quero falar com|qro falar com|preciso falar com) (?:um |uma |o |a )?(?:atendente|responsavel|gerente|pessoa|humano|alguem da loja)(?: (?:pfv|pfvr|por favor))?[!?., ]*$/.test(foldLanguage(text));}
+export function casualThanks(text:string):boolean {
+ const s=foldLanguage(text).replace(/[🙏😊🙂🙌❤️👍\uFE0F]+/gu,' ').trim();
+ return /^(?:(?:muito|mto) )?(?:vlw|valeu|obg|obrigado|obrigada|brigado|brigada|agradecido|agradecida)(?:[, ]+(?:pela ajuda|pela atencao|pelo atendimento|viu))?[!?., ]*$/.test(s);
+}
+
+// Only reported receipt of an incorrect/incomplete order is unambiguous.
+// A complaint about the current summary belongs to cart review.
+export function deliveredOrderProblem(text:string):boolean {
+ if(/[?？]/u.test(text))return false;
+ const s=foldLanguage(text).replace(/[!.,;:]+/g,' ').replace(/\s+/g,' ').trim()
+  .replace(/^(?:(?:oi+e*|ola+|opa|bom dia|boa tarde|boa noite) )+/,'');
+ return /^(?:(?:o |o meu |meu )?pedido (?:chegou|veio) (?:errado|incompleto|trocado|faltando(?: .+)?)|(?:eu )?recebi (?:um |o |meu |o meu )?pedido (?:errado|incompleto|trocado))$/.test(s)
+  && !/\b(?:nao|mas|porem|ja resolvi)\b/.test(s);
+}
+
+// Require a request directed to a person. Mentioning an employee, ordering for
+// four people or declining help must not interrupt an order.
+const person = /^(?:um |uma |o |a )?(?:atendente|humano|ser humano|pessoa|gerente|responsavel|loja|equipe|suporte|alguem|atendimento humano)(?: (?:real|de verdade|human[ao]|do atendimento|(?:ai )?da (?:loja|equipe)))?$/;
+const askToTalk = /^(?:(?:eu )?(?:quero|queria|gostaria de|preciso|prefiro|posso|consigo|pode|podem|poderia|tem como|da pra|da para) )?(?:falar|conversar) (?:com|c\/) /;
+const askToConnect = /^(?:(?:voce |voces )?(?:pode|podem|poderia|consegue|tem como) )?(?:me )?(?:cham(?:a|e|ar)|pass(?:a|e|ar)|transf(?:ere|ira|erir)|encaminh(?:a|e|ar)) (?:me )?(?:(?:para|pra|pro|com) )?/;
+export function declinesHuman(text:string):boolean {
+ const s=foldLanguage(text).replace(/[!?.,]+/g,' ').replace(/\s+/g,' ').trim();
+ return /^(?:eu )?nao (?:quero|preciso de|precisa (?:me )?(?:chamar|passar|transferir)|me (?:passe|passa|transfira|transfere)) (?:falar com |pra |para |pro )?(?:um |uma |o |a )?(?:atendente(?: humano)?|atendimento humano|humano|pessoa|alguem)(?: por favor)?$/.test(s);
+}
+export function casualHuman(text:string):boolean {
+ const raw=foldLanguage(text).replace(/[🙏👋😊🙂\uFE0F]/gu,' ').replace(/\b(?:qro|kero|keria|vc|vcs|pfv|pfvr|pff|nn)\b/g,w=>shorthand[w]);
+ // A separate explicit request can follow a problem description.
+ const clause=/[,.!?:;]\s*(?=(?:eu )?(?:quero|queria|preciso|prefiro) (?:falar|conversar) com |me (?:passa|transfere|encaminha|chama) )/.exec(raw);
+ const start=clause && !/\b(?:nao|nunca)\s*$/.test(raw.slice(0,clause.index)) ? clause.index+1 : 0;
+ let s=raw.slice(start).replace(/[!?.,;:]+/g,' ').replace(/\s+/g,' ').trim()
+  .replace(/^(?:(?:oi+e*|ola+|opa|bom dia|boa tarde|boa noite|tudo bem|por favor) )+/,'')
+  .replace(/(?: por favor| ai| agora)+$/,'');
+ if(/^(?:eu )?nao quero (?:mais )?(?:(?:falar|conversar) com )?(?:o |a |um |uma )?(?:robo|bot|ia|assistente virtual|atendimento automatico)$/.test(s))return true;
+ s=s.replace(/ (?:sobre|a respeito d[eo]|por causa d[eo]) (?:o |a |meu |minha |o meu |a minha )?(?:pedido|entrega|compra|pagamento|reembolso)\b.*$/,'');
+ if(/^(?:atendente(?: humano)?|humano|atendimento humano|suporte|atendimento com (?:uma )?pessoa|pessoa real|(?:preciso de |quero )?ajuda humana|tem (?:algum |um )?atendente(?: disponivel)?|tem alguem(?: ai)? (?:pra|para) me atender)$/.test(s))return true;
+ if(/^(?:eu )?(?:quero|queria|prefiro|preciso de|gostaria de) (?:um |uma )?(?:atendente(?: humano)?|atendimento humano|atendimento com (?:uma )?pessoa|humano|ser humano|pessoa real|pessoa de verdade)(?: de verdade)?$/.test(s))return true;
+ const request=askToTalk.exec(s)||askToConnect.exec(s);
+ return !!request && person.test(s.slice(request[0].length));
+}
 // Product aliases are spelling/usage hints, not authorization to substitute products.
 export function foodSpellings(text:string):string {return text.replace(/\b(?:mucarela|mussarela|mozarela|mozzarella)\b/g,'mussarela').replace(/\b(?:catupiri|catupiry)\b/g,'catupiry').replace(/\b(?:calabreza|calabresa)\b/g,'calabresa').replace(/\b(?:esfirra|esfiha|esfirras|esfihas)\b/g,'esfiha').replace(/\b(?:hot dog|hotdog|cachorro[- ]quente)\b/g,'cachorro quente').replace(/\b(?:milkshake|milk shake|milk-shake)\b/g,'milk shake');}

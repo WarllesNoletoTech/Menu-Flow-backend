@@ -8,6 +8,25 @@ const normalized=(s:string)=>expandCatalogAliases(s).replace(/\b(\d+)\s*(?:litro
 const clean=(s:string)=>normalized(s).replace(/^(?:o|a|os|as|um|uma|1)\s+/,'').replace(/\s+(?:por favor|pfv)$/,'');
 export const cartComplaint=(text:string)=>/^(?:(?:o |meu |o meu )?pedido (?:ta|esta|veio|ficou) errado|(?:ta|esta|ficou) errado(?: o pedido)?|nao foi isso(?: que pedi)?|nao e isso(?: que pedi)?|voces erraram(?: o pedido)?|quero (?:corrigir|ajustar|revisar) (?:o |meu )?pedido)[.! ]*$/.test(commerceLanguage(text));
 export const isCartEdit=(text:string)=>/^(?:(?:por favor |eu |quero |queria |gostaria de |pode |poderia |voce pode |preciso |agora )+)?(?:troca(?:r)?|substitu(?:ir|i|a)|tira(?:r)?|remove(?:r)?|retira(?:r)?|muda(?:r)?|altera(?:r)?|corrig(?:e|ir)|deixa(?:r)? sem|nao quero (?:mais )?|sem)\b/.test(commerceLanguage(text));
+// These utterances reject the summary without unambiguously identifying a line.
+// Do not treat them as an instruction to delete or replace a product.
+export function correctionQuestion(text:string):string|undefined {
+ const s=commerceLanguage(text).replace(/[!.,;:]+/g,' ').replace(/\s+/g,' ').trim();
+ if(/^(?:nao |nao nao )?(?:voce |voces )?(?:nao entendeu|nao entenderam|entendeu errado|entenderam errado|nao foi isso que eu pedi)$/.test(s))
+  return 'Desculpe, entendi errado. O que preciso corrigir no resumo?';
+ if(/^(?:nao )?(?:troca|muda|altera)(?:r)? (?:so |apenas )?(?:o |a |meu |minha )?(?:refri|refrigerante|bebida)$/.test(s))
+  return 'Qual bebida você quer trocar e qual vai entrar no lugar?';
+ if(/^(?:o outro|a outra|a primeira|a segunda|o primeiro|o segundo) (?:e |vai |era )?(?:sem|com) .+/.test(s))
+  return 'De qual item você está falando e como quer que ele fique?';
+ if(/^nao (?:muda|altera|substitui|troca|tira|remove|corrige|coloca|era|e pra|e para)\b/.test(s))
+  return 'Qual parte do resumo preciso corrigir e como deve ficar?';
+ return undefined;
+}
+// A clarification about a possible new purchase is not a confirmation prompt.
+export function unclearPurchase(text:string):boolean {
+ const s=commerceLanguage(text);
+ return !/[?？]/u.test(s)&&/^(?:(?:oi|ola|opa)[,.! ]+)?(?:quero|queria|manda|faz|pode mandar|pode ser|adiciona|acrescenta|inclui|coloca|bota|mais (?:um|uma))\b/.test(s);
+}
 export const finalizeRequest=(text:string)=>/^(?:(?:eu )?(?:quero|gostaria de|pode|vamos|bora) )?(?:finalizar|fechar|concluir|enviar|confirmar)(?: (?:o |meu |o meu )?pedido)?(?: por favor)?[.! ]*$/.test(commerceLanguage(text));
 export const shortYes=(text:string)=>/^s[.! ]*$/.test(commerceLanguage(text));
 export const explicitWait=(text:string)=>/\b(?:espera|espere|aguarda|aguarde|pera|perai|momento|minuto|minutinho|ja volto|vou ver|vou pensar|deixa eu ver|deixa eu pensar|mais tarde|daqui a pouco)\b/.test(commerceLanguage(text));

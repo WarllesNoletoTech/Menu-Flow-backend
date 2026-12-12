@@ -181,11 +181,18 @@ describe('manual attendance retries preserve operator intent and message identit
     const history = await f.second.history(f.rid, f.cid, loser);
     assert.equal(history.canReply, false);
     assert.equal(history.assignedElsewhere, true);
+    assert.equal(history.needsOperator, false);
+    assert.equal((await f.first.history(f.rid, f.cid, winner)).needsOperator, false);
     assert.equal(history.conversation.operatorId, undefined);
     await f.first.mode(f.rid, f.cid, false, winner);
     assert.equal((await f.read()).human, false);
     await f.second.mode(f.rid, f.cid, true, loser);
     await models.WhatsappConversation.updateOne({_id:f.cid}, {$set:{operatorUntil:new Date(0)}});
+    const expired = await f.first.history(f.rid, f.cid, winner);
+    assert.equal(expired.conversation.human, true);
+    assert.equal(expired.assignedElsewhere, false);
+    assert.equal(expired.needsOperator, true);
+    assert.equal(expired.conversation.operatorUntil, undefined);
     await f.first.mode(f.rid, f.cid, true, winner);
     assert.equal((await f.rows()).length, 1);
   });

@@ -569,3 +569,98 @@ test('360 questions, negations and partial changes are not a draft cancellation'
     assert.equal(globalCartCommand(text),undefined);
   }
 });
+
+for (const [text,expected] of [
+ ['Não, muda só o refrigerante.',/bebida/],['A outra é sem queijo.',/qual item/i],
+ ['Você não entendeu',/corrigir/],['Não foi isso que eu pedi',/corrigir/],
+ ['Faz uma de 40 e outra de 30.',/mudar/],['Oi, quero uma pizza.',/mudar/]
+]) test('correção incompleta exige outra revisão antes do envio · '+text,async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem]),realQuote:true,responses:[confused(),confused(),confused()]});
+ await use(f,async()=>{
+  await f.respond('retirada');await f.respond('pix');
+  const before=structuredClone(f.draft.items);
+  assert.ok(f.draft.quote);
+  const answer=await f.respond(text);
+  assert.match(answer.text,expected);
+  assert.equal(f.draft.quote,undefined);
+  assert.equal(f.draft.reviewingCart,true);
+  await f.respond('sim');
+  assert.deepEqual(f.draft.items,before);
+  assert.equal(f.creates,0);
+ },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('troca de bebida depois de uma correção incompleta usa o preço e a confirmação do novo resumo',async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem]),realQuote:true,responses:[confused(),confused()]});
+ await use(f,async()=>{
+  await f.respond('retirada');await f.respond('pix');
+  const old=f.draft.quote;
+  await f.respond('Não, muda só o refrigerante.');
+  await f.respond('sim');
+  assert.equal(f.creates,0);
+  const answer=await f.respond('Troca por uma Fanta 2 litros');
+  assert.match(answer.text,/Fanta/);
+  assert.equal(f.draft.stage,'confirm');
+  assert.notEqual(f.draft.quote.code,old.code);
+  assert.equal(f.draft.quote.pricing.totalCents,old.pricing.totalCents+500);
+  assert.deepEqual(f.draft.items.map(i=>i.productId),[giantId,fantaId]);
+  assert.equal(f.creates,0);
+  await f.respond('sim');
+  assert.equal(f.creates,1);
+ },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('dúvidas sobre quantidade e sabores não induzem confirmação nem alteram o carrinho',async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem]),realQuote:true,responses:[confused(),confused()]});
+ await use(f,async()=>{
+  await f.respond('retirada');await f.respond('pix');
+  const before=structuredClone(f.draft);
+  const price=await f.respond('Qnt fica duas dessas?');
+  assert.match(price.text,/qual produto/i);
+  assert.doesNotMatch(price.text,/responda sim|R\$/i);
+  const flavor=await f.respond('Tem como dividir o sabor?');
+  assert.match(flavor.text,/Gigante.*até 2 sabores/i);
+  assert.doesNotMatch(flavor.text,/responda sim/);
+  assert.deepEqual(f.draft.items,before.items);
+  assert.deepEqual(f.draft.quote,before.quote);
+  assert.equal(f.creates,0);
+ },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('pausa, agradecimento e pedido de atendente preservam o checkout sem chamar o provedor',async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem])});
+ await use(f,async()=>{
+  const before=structuredClone(f.draft);
+  assert.match((await f.respond('Muito obrigado pela ajuda 🙏')).text,/Por nada/);
+  assert.match((await f.respond('só um minuto')).text,/sem pressa/);
+  assert.equal((await f.respond('Me passa pra alguém da loja pfv')).human,true);
+  assert.deepEqual(f.draft,before);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.creates,0);
+ },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('uma recusa explícita de atendimento humano não aciona a equipe, mesmo com sugestão HUMAN',async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem]),responses:[final('HUMAN')]});
+ await use(f,async()=>{
+  const before=structuredClone(f.draft);
+  const answer=await f.respond('Não quero falar com um atendente');
+  assert.ok(!answer.human);
+  assert.match(answer.text,/seguimos por aqui/i);
+  assert.deepEqual(f.draft,before);
+  assert.equal(f.calls.length,0);
+ },{WHATSAPP_AI_FIRST:'true'});
+});
+
+test('reclamação de um pedido entregue encaminha a pessoa sem editar a nova compra',async()=>{
+ const f=fixture({docs:foodDocs,initial:fulfillmentDraft([giantItem,cocaItem])});
+ await use(f,async()=>{
+  const before=structuredClone(f.draft);
+  const reply=await f.respond('Meu pedido chegou errado');
+  assert.equal(reply.human,true);
+  assert.match(reply.text,/Sinto muito/);
+  assert.deepEqual(f.draft,before);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.creates,0);
+ },{WHATSAPP_AI_FIRST:'true'});
+});

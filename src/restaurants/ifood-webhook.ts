@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Controller, Headers, HttpCode, Injectable, Logger, OnModuleDestroy, OnModuleInit,
+  BadRequestException, Controller, Get, Header, Headers, HttpCode, Injectable, Logger, OnModuleDestroy, OnModuleInit,
   Post, Req, ServiceUnavailableException, UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
@@ -55,9 +55,12 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
     const event = body as Record<string, unknown>;
     if (event.code === 'KEEPALIVE' || event.fullCode === 'KEEPALIVE') {
       const ids = event.merchantIds ?? (event.metadata as { merchantIds?: unknown } | undefined)?.merchantIds;
+      // Global presence has no list. Only explicitly requested merchants may be disclosed.
+      if (ids == null) return;
       if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !IFOOD_UUID.test(id))) {
         throw new BadRequestException();
       }
+      if (!ids.length) return { merchantIds: [] };
       const merchantIds = await this.stores.distinct('ifoodWidgetMerchantId', {
         blocked: false, ifoodPdvSince: { $type: 'date' }, ifoodWidgetMerchantId: { $in: ids.map(id => id.toLowerCase()) },
       });
@@ -116,13 +119,21 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
 export class IfoodWebhookController {
   constructor(private readonly webhook: IfoodWebhook) {}
 
+  @Get('webhook')
+  @Header('Cache-Control', 'no-store')
+  info() {
+    return { message: 'Webhook iFood do Menu Flow. Acesse o iFood Developer e clique em Testar conexão para enviar um POST assinado.' };
+  }
+
   @Post('webhook')
   @HttpCode(202)
   @SkipThrottle()
   async receive(@Req() req: { rawBody?: Buffer; body: unknown }, @Headers('x-ifood-signature') signature?: string) {
     if (!pdvConfigured() || eventMode() !== 'webhook') throw new ServiceUnavailableException();
     if (!req.rawBody || !signature || !/^[a-f0-9]{64}$/i.test(signature)) throw new UnauthorizedException();
-    const mac = createHmac('sha256', process.env.IFOOD_CLIENT_SECRET!.trim()).update(req.rawBody).digest();
+    // If a dedicated signing key is set, never also accept the OAuth secret.
+    const signingKey = process.env.IFOOD_WEBHOOK_SECRET?.trim() || process.env.IFOOD_CLIENT_SECRET!.trim();
+    const mac = createHmac('sha256', signingKey).update(req.rawBody).digest();
     if (!timingSafeEqual(mac, Buffer.from(signature, 'hex'))) throw new UnauthorizedException();
     try {
       return await this.webhook.accept(req.body);

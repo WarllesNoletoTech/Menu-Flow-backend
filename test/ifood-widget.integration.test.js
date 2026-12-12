@@ -191,6 +191,39 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     await call(source, admin, 200, { unlink: true, enabled: false, revision: linked.revision });
     assert.deepEqual(await call(path, ownerB, 200), { enabled: false, items: [] });
   });
+  test('global KEEPALIVE works without merchants and requires the configured signing key', async t => {
+    const endpoint = url + '/integrations/ifood/webhook';
+    const oauth = randomUUID(), signing = randomUUID();
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'demo', IFOOD_CLIENT_SECRET: oauth,
+      IFOOD_EVENT_MODE: 'webhook', IFOOD_WEBHOOK_SECRET: signing };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const send = (data, key = signing) => {
+      const body = JSON.stringify(data);
+      const headers = { 'Content-Type': 'application/json' };
+      if (key) headers['X-IFood-Signature'] = createHmac('sha256', key).update(body).digest('hex');
+      return fetch(endpoint, { method: 'POST', body, headers });
+    };
+    const ping = { code: 'KEEPALIVE', fullCode: 'KEEPALIVE' };
+    assert.equal((await send(ping, null)).status, 401);
+    assert.equal((await send(ping, oauth)).status, 401);
+    for (const data of [ping, { fullCode: 'KEEPALIVE' }, { code: 'KEEPALIVE', metadata: {} }]) {
+      const response = await send(data);
+      assert.equal(response.status, 202);
+      assert.equal(await response.text(), '');
+    }
+    assert.equal((await send({ ...ping, merchantIds: 'invalid' })).status, 400);
+    assert.equal((await send({ fullCode: 'PLACED' })).status, 400);
+    assert.equal(await db.model('IfoodWebhookEvent').countDocuments(), 0);
+    const info = await fetch(endpoint);
+    assert.equal(info.status, 200);
+    const message = await info.text();
+    assert.match(message, /POST/);
+    assert.ok(!message.includes(oauth) && !message.includes(signing));
+    delete process.env.IFOOD_WEBHOOK_SECRET;
+    assert.equal((await send(ping, oauth)).status, 202);
+  });
+
   test('signed iFood webhook, retries, grouped PDV, replay and revoked bindings', async t => {
     const { IfoodWebhook } = require('../dist/restaurants/ifood-webhook');
     const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
@@ -220,6 +253,8 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     const ping = await post({ code: 'KEEPALIVE', merchantIds: [merchantId, randomUUID()] });
     assert.equal(ping.status, 202);
     assert.deepEqual(await ping.json(), { merchantIds: [merchantId] });
+    const nested = await post({ fullCode: 'KEEPALIVE', metadata: { merchantIds: [merchantId, randomUUID()] } });
+    assert.deepEqual(await nested.json(), { merchantIds: [merchantId] });
     assert.equal((await post({ ...placed, merchantId: randomUUID() })).status, 202);
     await post({ ...placed, createdAt: new Date(since.getTime() - 1000).toISOString() });
     await post({ ...placed, fullCode: 'UNSUPPORTED' });

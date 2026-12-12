@@ -517,3 +517,55 @@ test('RC10.4 plano bloqueado registra somente evento, sem repetir a chamada',asy
 test('RC10.4 atendimento real simulado substitui promessa por saudação segura',async()=>{const f=fixture({responses:[final('GREETING',[],[],'','Oi! Você ganhou um brinde.')]});const events=[];f.svc.messages.updateOne=async(q,u)=>{if(u.$addToSet?.aiQualityEvents)events.push(...u.$addToSet.aiQualityEvents.$each);return {}};await use(f,async()=>{const r=await f.respond('fala meu rei, na paz?');assert.doesNotMatch(r.text,/brinde/);assert.match(r.text,/ajudar/);assert.ok(events.includes('UNVERIFIED_LANGUAGE'));assert.equal(f.calls.length,1);assert.equal(f.creates,0);});});
 test('RC10.4 mixed address question is redacted in request and normalized hint',async()=>{const f=fixture({responses:[final('DELIVERY')]});await use(f,async()=>{await f.respond('Qual o valor para entregar na Rua Girassol Secreto, 42, bairro Teste Privado?');assert.ok(f.calls.length);const d=JSON.parse(f.calls[0].input);assert.doesNotMatch(d.request,/Girassol|Privado|42/i);assert.doesNotMatch(d.languageHint,/girassol|privado|42/i);assert.match(d.request,/endereço omitido/);assert.equal(f.creates,0);});});
 test('RC10.4 erro do provedor registra diagnóstico sem texto bruto',async()=>{const f=fixture({responses:[{statusCode:500,error:{code:'customer-secret',message:'PRIVATE DATA'}}]});const events=[];f.svc.messages.updateOne=async(q,u)=>{if(u.$addToSet?.aiQualityEvents)events.push(...u.$addToSet.aiQualityEvents.$each);return {}};await use(f,async()=>{const r=await f.respond('algo que não lembro o nome');assert.ok(events.includes('PROVIDER_FAILURE'));assert.doesNotMatch(r.text,/PRIVATE DATA|customer-secret/);assert.equal(f.creates,0);});});
+
+const ambiguous360 = [
+  "Oi, quero uma pizza.",
+  "Me vê uma grande metade calabresa metade frango.",
+  "Qnt fica duas dessas?",
+  "Tira a cebola.",
+  "A outra é sem queijo.",
+  "Quero igual ao último pedido.",
+  "Pode mandar no endereço de sempre.",
+  "Não, muda só o refrigerante.",
+  "Cancela tudo.",
+  "Quero falar com alguém.",
+  "Faz uma de 40 e outra de 30.",
+  "Quero a promo de ontem.",
+  "Tem como dividir o sabor?",
+  "Pode ser aquela mesma que pedi antes."
+];
+for (const text of ambiguous360) test('360 no implicit checkout with an open quote · ' + text, async () => {
+  const f = fixture({docs:foodDocs, initial:fulfillmentDraft([giantItem,cocaItem]),
+    realQuote:true, responses:[confused(),confused()]});
+  await use(f, async () => {
+    await f.respond('retirada');
+    await f.respond('pix');
+    assert.equal(f.draft.stage,'confirm');
+    const answer = await f.respond(text);
+    assert.equal(f.creates,0);
+    assert.doesNotMatch(answer.text,/Pedido #TEST/);
+  }, {WHATSAPP_AI_FIRST:'true',WHATSAPP_AI_CONTEXTUAL_TURNS:'false'});
+});
+
+test('360 cancela tudo discards the open quote without cancelling a submitted order or accepting a later yes', async () => {
+  const f = fixture({docs:foodDocs, initial:fulfillmentDraft([giantItem,cocaItem]),
+    realQuote:true, responses:[confused(),confused()]});
+  await use(f, async () => {
+    await f.respond('retirada');
+    await f.respond('pix');
+    assert.equal(f.draft.stage,'confirm');
+    const answer = await f.respond('Cancela tudo.');
+    assert.equal(f.draft,undefined);
+    assert.match(answer.text,/pedidos já enviados/i);
+    assert.equal(f.calls.length,0);
+    await f.respond('sim');
+    assert.equal(f.creates,0);
+  }, {WHATSAPP_AI_FIRST:'true',WHATSAPP_AI_CONTEXTUAL_TURNS:'false'});
+});
+
+test('360 questions, negations and partial changes are not a draft cancellation', () => {
+  const { globalCartCommand } = require('../dist/whatsapp/whatsapp-cart-edit');
+  for (const text of ['Cancela tudo?', 'Não cancela tudo', 'Cancela tudo menos a pizza', 'Cancela o refrigerante']) {
+    assert.equal(globalCartCommand(text),undefined);
+  }
+});

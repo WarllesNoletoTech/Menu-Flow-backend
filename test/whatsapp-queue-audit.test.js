@@ -207,3 +207,50 @@ test('encerramento aguarda a varredura em curso e não inicia novos trabalhos',a
  try{assert.equal(closed,false);}finally{gate.resolve();await Promise.all([stop,scan]);}
  assert.equal(f.sent.length,0);assert.equal(f.calls.length,0);
 });
+
+test('360 replay repairs a failed inbox preview using the durable message after a worker restart', async t => {
+  const f=fixture();
+  const at=Math.floor(Date.now()/1000);
+  f.conversations.rows[0].lastIncomingAt=new Date((at-5)*1000);
+  f.conversations.rows[0].lastText='Anterior';
+  t.mock.method(f.conversations,'updateOne',async()=>{throw new Error('temporary DB failure')},{times:1});
+  await assert.rejects(f.service.receive(f.payload('Qual o prazo?', 'same', at)),/temporary DB failure/);
+  assert.equal(f.messages.rows.length,1);
+  const next=f.makeService();
+  await next.receive(f.payload('Outro texto', 'same', at));
+  assert.equal(f.conversations.rows[0].lastText,'Qual o prazo?');
+  await next.tick();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.sent.length,1);
+  f.conversations.rows[0].lastText='Outra mensagem no mesmo segundo';
+  await next.receive(f.payload('Qual o prazo?', 'same', at));
+  assert.equal(f.conversations.rows[0].lastText,'Outra mensagem no mesmo segundo');
+});
+
+test('360 two changes of the same cart serialize while the first interpretation is pending', async () => {
+  const f=fixture(), entered=deferred(), resume=deferred();
+  const cart=['pizza','suco'];
+  const edits=[];
+  f.ai.respond=async (conversation,message)=>{
+    const before=[...cart];
+    if(!edits.length){entered.resolve();await resume.promise;}
+    await conversation.aiAssertActive();
+    edits.push(message.text);
+    if(message.text==='troca suco por chá?') before[1]='chá';
+    else if(message.text==='e tira a pizza?') before.shift();
+    cart.splice(0,cart.length,...before);
+    return {text:'Em revisão',source:'AI'};
+  };
+  await f.service.receive(f.payload('troca suco por chá?','change-1'));
+  const first=f.service.tick();
+  await entered.promise;
+  const other=f.makeService();
+  await other.receive(f.payload('e tira a pizza?','change-2'));
+  await other.tick();
+  assert.deepEqual(edits,[]);
+  resume.resolve();
+  await first;
+  await other.tick();
+  assert.deepEqual(edits,['troca suco por chá?','e tira a pizza?']);
+  assert.deepEqual(cart,['chá']);
+});

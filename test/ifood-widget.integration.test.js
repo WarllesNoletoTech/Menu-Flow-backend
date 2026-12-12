@@ -652,4 +652,94 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     await sync.tick();
     assert.equal(calls.length, count);
   });
+
+  test('360 iFood never rewinds active or cancelled orders and duplicate stages preserve the pending action', async t => {
+    const service = app.get(require('../dist/restaurants/ifood-orders').IfoodOrders);
+    const merchantId = randomUUID(), now = Date.now(), orderId = randomUUID();
+    const created = await db.model('Restaurant').create({ name: 'Fila', slug: randomUUID(), ifoodPdvSince: new Date(now - 60000), ifoodWidgetMerchantId: merchantId });
+    const store = { _id: created._id, ifoodPdvSince: created.ifoodPdvSince, ifoodWidgetMerchantId: merchantId };
+    const orders = db.model('IfoodOrder');
+    t.mock.method(global, 'fetch', async path => path.endsWith('/oauth/token')
+      ? Response.json({ accessToken: 'local', expiresIn: 3600 })
+      : Response.json({ id: path.split('/').at(-1), displayId: '1234', merchant: { id: merchantId },
+        createdAt: new Date(now).toISOString(), total: { orderAmount: 10 }, items: [{ name: 'X', quantity: 1 }] }));
+    const send = (fullCode, delta, id = orderId) => service.receive(store, { fullCode, orderId: id, merchantId,
+      id: randomUUID(), createdAt: new Date(now + delta).toISOString() });
+    const read = () => orders.findOne({orderId}).lean();
+    await send('CONFIRMED', 100);
+    const original = await read();
+    await orders.updateOne({orderId},{$set:{actionUntil:new Date(now+90000)}});
+    await send('CONFIRMED', 110);
+    assert.equal((await read()).eventId,original.eventId);
+    assert.ok((await read()).actionUntil);
+    await send('PREPARATION_STARTED',120);
+    assert.equal((await read()).actionUntil,undefined);
+    await send('READY_TO_PICKUP',130);
+    await send('PLACED',130);
+    await send('CONFIRMED',140);
+    assert.equal((await read()).status,'Pronto para retirada');
+    await send('CANCELLED',150);
+    await send('CONCLUDED',160);
+    assert.equal((await read()).status,'Cancelado');
+    const concurrent = randomUUID();
+    await Promise.all([send('CONFIRMED',170,concurrent),send('DISPATCHED',170,concurrent)]);
+    assert.equal(await orders.countDocuments({orderId:concurrent}),1);
+    assert.equal((await orders.findOne({orderId:concurrent})).status,'Saiu para entrega');
+  });
+
+  test('360 PDV keeps the combination, customizations and official totals without persisting the raw payload', async t => {
+    const service = app.get(require('../dist/restaurants/ifood-orders').IfoodOrders);
+    const merchantId = randomUUID(), orderId = randomUUID(), now = new Date();
+    const row = await db.model('Restaurant').create({ name: 'Combo', slug: randomUUID(), ifoodPdvSince: now, ifoodWidgetMerchantId: merchantId });
+    const store = { _id: row._id, ifoodPdvSince: now, ifoodWidgetMerchantId: merchantId };
+    t.mock.method(global, 'fetch', async path => path.endsWith('/oauth/token')
+      ? Response.json({ accessToken: 'local', expiresIn: 3600 })
+      : Response.json({ id: orderId, merchant: { id: merchantId }, createdAt: now, total: {
+          orderAmount: 27, subTotal: 26, deliveryFee: 3.50, benefits: 2.50,
+        }, items: [{ name: 'Combo', quantity: 1, options: [{ name: 'Suco', quantity: 2, extraField: 'do not persist',
+          customizations: [{ name: 'Sem gelo', quantity: 1 }] }] }] }));
+    assert.ok(await service.receive(store,{id:randomUUID(), orderId, merchantId, fullCode:'PLACED', createdAt:now.toISOString()}));
+    const saved = await db.model('IfoodOrder').findOne({orderId}).lean();
+    assert.deepEqual(saved.items[0].options, [{name:'Suco', quantity:2, customizations:[{name:'Sem gelo',quantity:1}]}]);
+    assert.deepEqual([saved.totalCents,saved.subtotalCents,saved.deliveryFeeCents,saved.benefitsCents], [2700,2600,350,250]);
+  });
+
+  test('360 a failing polling batch does not prevent polling the next merchants', async t => {
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'local', IFOOD_CLIENT_SECRET: randomUUID(), IFOOD_EVENT_MODE:'polling' };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const { IfoodOrders } = require('../dist/restaurants/ifood-orders');
+    const stores = Array.from({length:101},()=>({_id:randomUUID(),ifoodWidgetMerchantId:randomUUID(),ifoodPdvSince:new Date()}));
+    const service = new IfoodOrders(null,null,{
+      find:()=>({select:()=>({lean:async()=>stores})}),updateOne:async()=>({modifiedCount:1}),
+    },null);
+    const calls = [];
+    t.mock.method(service.log,'warn',()=>{});
+    t.mock.method(service,'call',async (path,init)=>{
+      calls.push(init.headers['x-polling-merchants'].split(','));
+      if (calls.length===1) throw new Error('synthetic unavailable');
+      return new Response(null,{status:204});
+    });
+    await service.poll();
+    assert.deepEqual(calls.map(batch=>batch.length),[100,1]);
+    assert.equal(calls[1][0],stores[100].ifoodWidgetMerchantId);
+  });
+
+  test('360 exhausted webhook is identifiable for reconciliation without logging its content', async t => {
+    const env = { IFOOD_PDV_ENABLED: 'true', IFOOD_CLIENT_ID: 'local', IFOOD_CLIENT_SECRET: randomUUID() };
+    Object.assign(process.env, env);
+    t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
+    const { IfoodWebhook } = require('../dist/restaurants/ifood-webhook');
+    const events = db.model('IfoodWebhookEvent');
+    const worker = new IfoodWebhook({exists:async()=>true},events,{receive:async()=>false});
+    const logs = [];
+    t.mock.method(worker.log,'warn',entry=>logs.push(entry));
+    const job = await events.create({ merchantId:randomUUID(), eventId:randomUUID(), orderId:randomUUID(), restaurantId:b._id,
+      since:new Date(), eventAt:new Date(), fullCode:'PLACED', attempts:9, nextAttemptAt:new Date(0) });
+    await worker.drain();
+    const row = await events.findById(job._id).lean();
+    assert.ok(row.failedAt && row.expiresAt > row.failedAt);
+    assert.equal(row.nextAttemptAt,undefined);
+    assert.deepEqual(logs[0],{ event:'ifood.webhook.exhausted',jobId:job.id,attempts:10 });
+  });
 });

@@ -6,6 +6,32 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 
+type Selection = { name: string; quantity?: number };
+type Component = Selection & { customizations?: Selection[] };
+type Item = { name: string; quantity: number; options?: Component[] };
+const selectionFields = { _id: false, name: String, quantity: Number };
+const componentFields = { ...selectionFields, customizations: { type: [selectionFields], default: undefined } };
+
+// Project only the fields needed to prepare a combo. A customization may
+// have no quantity. Never infer a price or a multiplier from this hierarchy.
+function selection(value: Selection): Selection {
+  if (typeof value?.name !== 'string' || !value.name.trim() ||
+    (value.quantity != null && (!Number.isFinite(value.quantity) || value.quantity <= 0))) {
+    throw new Error('Complemento inválido no pedido iFood.');
+  }
+  return { name: value.name.trim(), quantity: value.quantity ?? undefined };
+}
+function projectItem({ name, quantity, options }: Item) {
+  return { name, quantity, options: options?.map(option => ({
+    ...selection(option), customizations: option.customizations?.map(selection),
+  })) };
+}
+function cents(value?: number) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  const amount = Math.round(value * 100);
+  return Number.isSafeInteger(amount) ? amount : undefined;
+}
+
 // iFood PDV inbox. Deliberately separate from Order and its financial,
 // printer, notification, status and Rappidex dispatch workers.
 @Schema({ timestamps: true })
@@ -28,7 +54,10 @@ export class IfoodOrder {
   @Prop() rappidexStatus?: string;
   @Prop() rappidexSyncAfter?: Date;
   @Prop({ required: true }) totalCents!: number;
-  @Prop({ type: [{ _id: false, name: String, quantity: Number }] }) items!: { name: string; quantity: number }[];
+  @Prop() subtotalCents?: number;
+  @Prop() deliveryFeeCents?: number;
+  @Prop() benefitsCents?: number;
+  @Prop({ type: [{ ...selectionFields, options: { type: [componentFields], default: undefined } }] }) items!: Item[];
 }
 export const IfoodOrderSchema = SchemaFactory.createForClass(IfoodOrder);
 IfoodOrderSchema.index({ rappidexSyncAfter: 1 }, { sparse: true });
@@ -39,6 +68,13 @@ IfoodOrderSchema.index({ restaurantId: 1, merchantId: 1, status: 1, eventAt: -1 
 const api = 'https://merchant-api.ifood.com.br';
 class IfoodHttpError extends Error {
   constructor(readonly status: number) { super('Falha na API do PDV'); }
+}
+// Events can arrive on different dynos, in reverse order or with identical
+// timestamps. A new UUID for the same stage must not unlock a pending action.
+const stages = [statuses.PLACED, statuses.CONFIRMED, statuses.PREPARATION_STARTED,
+  statuses.READY_TO_PICKUP, statuses.DISPATCHED];
+function predecessors(stage: string) {
+  return [statuses.CONCLUDED, statuses.CANCELLED].includes(stage) ? stages : stages.slice(0, stages.indexOf(stage));
 }
 const groups = {
   pending: [statuses.PLACED],
@@ -61,7 +97,7 @@ export function isOrderEvent(value: unknown): value is OrderEvent {
 type Details = {
   test?: boolean; orderType?: string; delivery?: { deliveredBy?: string };
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
-  total: { orderAmount: number }; items: { name: string; quantity: number }[];
+  total: { orderAmount: number; subTotal?: number; deliveryFee?: number; benefits?: number }; items: Item[];
 };
 export function canManage(order: { test?: boolean }, store: Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodManagedMerchantId'>) {
   return order.test === true || (!!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId);
@@ -106,7 +142,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       .select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId timezone').lean();
     if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) return { enabled: false, items: [] };
     const base = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, placedAt: { $gte: store.ifoodPdvSince } };
-    const fields = 'orderId displayId status placedAt totalCents items test -_id';
+    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test -_id';
     // Preserve the original, ungrouped inbox for existing clients.
     if (query.group === undefined) {
       const items = await this.orders.find(base).select(fields).sort({ placedAt: -1 }).limit(30).lean();
@@ -153,7 +189,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       $or: scopes.map(({ base, range }) => range && (group === 'completed' || group === 'cancelled')
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
-    const fields = 'orderId displayId status placedAt totalCents items test orderType deliveredBy rappidexStatus -_id'
+    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy rappidexStatus -_id'
       + (owner ? ' eventId actionUntil acceptedInMenuFlow' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
@@ -293,24 +329,29 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
           if (claim.modifiedCount) batch.set(ifoodWidgetMerchantId, { _id, ifoodWidgetMerchantId, ifoodPdvSince });
         }
         if (!batch.size) continue;
-        const response = await this.call('/events/v1.0/events:polling', {
-          headers: { 'x-polling-merchants': [...batch.keys()].join(',') },
-        });
-        if (response.status === 204) continue;
-        const events = await response.json() as OrderEvent[];
-        const accepted = [];
-        for (const event of events) {
-          if (!isOrderEvent(event)) continue;
-          const store = batch.get(event.merchantId.toLowerCase());
-          if (!store) continue;
-          try {
-            if (await this.receive(store, event)) accepted.push({ id: event.id });
-          } catch { this.log.warn('Evento iFood pendente de nova tentativa.'); }
+        try {
+          const response = await this.call('/events/v1.0/events:polling', {
+            headers: { 'x-polling-merchants': [...batch.keys()].join(',') },
+          });
+          if (response.status === 204) continue;
+          const events = await response.json() as OrderEvent[];
+          const accepted = [];
+          for (const event of events) {
+            if (!isOrderEvent(event)) continue;
+            const store = batch.get(event.merchantId.toLowerCase());
+            if (!store) continue;
+            try {
+              if (await this.receive(store, event)) accepted.push({ id: event.id });
+            } catch { this.log.warn('Evento iFood pendente de nova tentativa.'); }
+          }
+          // This acknowledges persisted events only. It never accepts an order.
+          if (accepted.length) await this.call('/events/v1.0/events/acknowledgment', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(accepted),
+          });
+        } catch {
+          // Leave this batch unacknowledged for redelivery, continue with other stores.
+          this.log.warn({ event: 'ifood.poll.batch_failed', batch: start / 100, count: batch.size });
         }
-        // This acknowledges persisted events only. It never accepts an order.
-        if (accepted.length) await this.call('/events/v1.0/events/acknowledgment', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(accepted),
-        });
       }
     } finally { this.running = false; }
   }
@@ -323,15 +364,15 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const current = await this.orders.findOne(key).select('eventId eventAt placedAt status').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
     if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
-    const terminal = [statuses.CANCELLED, statuses.CONCLUDED];
-    if (current && terminal.includes(current.status) && !terminal.includes(statuses[event.fullCode])) return true;
+    const allowed = predecessors(statuses[event.fullCode]);
+    if (current && !allowed.includes(current.status)) return true;
     const response = await this.call('/order/v1.0/orders/' + key.orderId);
     const order = await response.json() as Details;
     const placedAt = new Date(order.createdAt);
-    const amount = order.total?.orderAmount;
+    const amount = cents(order.total?.orderAmount);
     if (order.id?.toLowerCase() !== key.orderId || order.merchant?.id?.toLowerCase() !== key.merchantId ||
         !Number.isFinite(placedAt.getTime()) || placedAt < store.ifoodPdvSince ||
-        !Number.isFinite(amount) || amount < 0 || !Array.isArray(order.items) || !order.items.length ||
+        amount == null || !Array.isArray(order.items) || !order.items.length ||
         order.items.some(item => !item.name?.trim() || !Number.isFinite(item.quantity) || item.quantity <= 0)) return false;
     if (!await this.stores.exists({ ...store, blocked: false })) return false;
     const values = {
@@ -341,15 +382,32 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       // separate pair of PDV receipts authorizes a release.
       ...(order.orderType === 'DELIVERY' && order.delivery?.deliveredBy === 'MERCHANT' &&
         event.fullCode !== 'PLACED' && { rappidexSyncAfter: new Date() }),
-      displayId: String(order.displayId || key.orderId), totalCents: Math.round(amount * 100),
-      items: order.items.map(({ name, quantity }) => ({ name, quantity })),
+      displayId: String(order.displayId || key.orderId), totalCents: amount,
+      subtotalCents: cents(order.total.subTotal), deliveryFeeCents: cents(order.total.deliveryFee),
+      benefitsCents: cents(order.total.benefits), items: order.items.map(projectItem),
     };
-    // Never overwrite a newer status, including during a retry on another dyno.
-    const saved = await this.orders.updateOne({
-      ...key, eventAt: { $lte: eventAt }, ...(!terminal.includes(values.status) ? { status: { $nin: terminal } } : {}),
-    },
-      { $set: values, $unset: { actionUntil: 1 } }, { upsert: !current, runValidators: true });
-    if (saved.modifiedCount || saved.upsertedCount) this.gateway.notifyIfoodChange(String(store._id));
-    return !!(saved.matchedCount || saved.upsertedCount);
+    // An insert can lose to a simultaneous first event. Retry the conditional
+    // update once against that winner, never against a different tenant.
+    const clear: Record<string, 1> = { actionUntil: 1 };
+    for (const field of ['subtotalCents', 'deliveryFeeCents', 'benefitsCents'] as const) {
+      if (values[field] == null) clear[field] = 1;
+    }
+    const advance = () => this.orders.updateOne({
+      ...key, eventAt: { $lte: eventAt }, status: { $in: allowed },
+    }, { $set: values, $unset: clear }, { runValidators: true });
+    if (!current) {
+      try {
+        await this.orders.create({ ...key, ...values });
+        this.gateway.notifyIfoodChange(String(store._id));
+        return true;
+      } catch (error) {
+        if ((error as { code?: number }).code !== 11000) throw error;
+      }
+    }
+    const saved = await advance();
+    if (saved.modifiedCount) this.gateway.notifyIfoodChange(String(store._id));
+    if (saved.matchedCount) return true;
+    return !!await this.orders.exists({ ...key, placedAt: { $gte: store.ifoodPdvSince },
+      $or: [{ eventAt: { $gt: eventAt } }, { status: { $nin: allowed } }] });
   }
 }

@@ -1173,6 +1173,12 @@ export class WhatsappAiService implements OnModuleInit {
     const pending=d.pendingLine?this.summary([{productId:d.pendingLine.productId,quantity:d.pendingLine.quantity,addons:d.pendingLine.addons,observation:d.pendingLine.observation}],products):undefined;
     return {text:(rows.length?'Seu carrinho atual:\n'+rows.join('\n'):'Seu carrinho está vazio.')+(pending?'\nEm montagem (ainda não adicionado): '+pending:'')+'\n'+(d.pendingLine?'Podemos continuar a escolha quando quiser.':'Quer acrescentar ou alterar algo?'),source:'RULE'};
    }
+   if(cartOperation==='CANCEL_DRAFT'){
+    const hasDraft=!!(d.items.length||d.pendingLine||d.stage||d.operationProposal);
+    if(hasDraft)await this.save(c,null);
+    const cart=hasDraft?'Esvaziei seu carrinho.':'Seu carrinho já está vazio.';
+    return {text:cart+' Para cancelar pedidos já enviados, fale com a equipe da loja.',source:'RULE'};
+   }
    if(cartOperation==='CLEAR_CART'){
     await this.save(c,null);return {text:'Pronto! Seu carrinho está vazio. Podemos começar um novo pedido. O que gostaria de pedir?',source:'RULE'};
    }

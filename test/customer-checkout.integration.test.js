@@ -150,6 +150,13 @@ test('checkout do cardápio exige conta e confirma sem encaminhamento ao WhatsAp
     assert.equal(await models.Order.countDocuments(), 0);
   });
 
+  await t.test('360 checkout com preço confirmado exige chave antes de gravar', async () => {
+    const confirmed = { ...webBody, confirmedPricing: { totalCents: 3000, developmentFeeCents: 0 } };
+    const replies = await Promise.all([1,2].map(() => request(webPath, customerA.token, confirmed)));
+    assert.deepEqual(replies.map(response => response.status), [400,400]);
+    assert.equal(await models.Order.countDocuments(),0);
+  });
+
   await t.test('tokens inválidos, expirados, revogados, contas desativadas e identidade forjada são 401', async () => {
     const revoked = await actor(Role.CUSTOMER, { authVersion: 1 }), disabled = await actor(Role.CUSTOMER, { active: false });
     const invalidTokens = ['invalid.jwt', jwt.sign({ sub: customerA.id, role: Role.CUSTOMER, authVersion: 0 }, { expiresIn: -1 }),
@@ -440,6 +447,22 @@ test('checkout do cardápio exige conta e confirma sem encaminhamento ao WhatsAp
     assert.equal(Object.hasOwn(first.orders[0], 'customerId'), false);
     assert.equal(String(first.orders[0].waiterId), employee.id);
     assert.equal(await models.Order.countDocuments({ tableSessionId: next._id }), 1);
+  });
+
+  await t.test('360 legacy checkout retries have one result across workers, scoped to a customer and an attempt', async () => {
+    const before = await models.Order.countDocuments();
+    const send = (customer) => expect(201, webPath, customer.token, webBody).then(r => r.body);
+    const [first, second] = await Promise.all([send(customerA), send(customerA)]);
+    assert.equal(first._id, second._id);
+    assert.equal((await send(customerA))._id, first._id);
+    assert.equal(await models.Order.countDocuments(), before + 1);
+    assert.notEqual((await send(customerB))._id, first._id);
+    await expect(400, webPath, customerA.token, webBody, 'legacy-web:reserved');
+    await models.Order.collection.updateOne({ _id: new Types.ObjectId(first._id) }, { $set: { createdAt: new Date(Date.now() - 121000) } });
+    const [later, retry] = await Promise.all([send(customerA), send(customerA)]);
+    assert.notEqual(later._id, first._id);
+    assert.equal(later._id, retry._id);
+    assert.equal(await models.Order.countDocuments(), before + 3);
   });
 
   await t.test('IA interna continua criando pedido sem autenticação do site e sem link de reenvio', async () => {

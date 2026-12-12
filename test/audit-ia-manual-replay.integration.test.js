@@ -164,4 +164,39 @@ describe('manual attendance retries preserve operator intent and message identit
     assert.equal((await f.rows()).length, 1);
     assert.equal((await f.read()).automationRevision, 1);
   });
+
+  test('360 two operators cannot assume, reply to or resume the same active session concurrently', async () => {
+    const f = await fixture();
+    const actors = ['a'.repeat(24), 'b'.repeat(24)];
+    const results = await Promise.allSettled(actors.map((actor, i) =>
+      (i ? f.second : f.first).mode(f.rid, f.cid, true, actor)));
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    const winner = actors[results.findIndex(r => r.status === 'fulfilled')];
+    const loser = actors.find(id => id !== winner);
+    const conflict = e => e.getStatus?.() === 409;
+    await assert.rejects(f.second.mode(f.rid, f.cid, false, loser), conflict);
+    await assert.rejects(f.second.reply(f.rid, f.cid, 'Concorrente', randomUUID(), loser), conflict);
+    assert.equal((await f.rows()).length, 0);
+    await f.first.reply(f.rid, f.cid, 'Atendimento', f.requestId, winner);
+    const history = await f.second.history(f.rid, f.cid, loser);
+    assert.equal(history.canReply, false);
+    assert.equal(history.assignedElsewhere, true);
+    assert.equal(history.conversation.operatorId, undefined);
+    await f.first.mode(f.rid, f.cid, false, winner);
+    assert.equal((await f.read()).human, false);
+    await f.second.mode(f.rid, f.cid, true, loser);
+    await models.WhatsappConversation.updateOne({_id:f.cid}, {$set:{operatorUntil:new Date(0)}});
+    await f.first.mode(f.rid, f.cid, true, winner);
+    assert.equal((await f.rows()).length, 1);
+  });
+
+  test('360 simultaneous first replies have one owner and one durable output', async () => {
+    const f = await fixture();
+    const results = await Promise.allSettled([f.first, f.second].map((svc,i) =>
+      svc.reply(f.rid, f.cid, 'Atendente ' + i, randomUUID(), String(i + 1).repeat(24))));
+    assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+    assert.equal(results.find(r=>r.status==='rejected').reason.getStatus(),409);
+    assert.equal((await f.rows()).length,1);
+    assert.equal((await f.read()).human,true);
+  });
 });

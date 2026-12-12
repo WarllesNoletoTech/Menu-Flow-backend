@@ -53,7 +53,7 @@ export class OrdersController {
   @Roles(Role.CUSTOMER)
   @Header('Cache-Control', 'no-store, private')
   create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
-    if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|table-qr|table-waiter):/i.test(key)))
+    if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|table-qr|table-waiter|legacy-web):/i.test(key)))
       throw new BadRequestException("Chave de confirmação inválida.");
     return this.orders.create(id, body, req.user.sub, key);
   }

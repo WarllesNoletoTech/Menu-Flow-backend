@@ -22,6 +22,7 @@ export class IfoodWebhookEvent {
   @Prop({ default: 0 }) attempts!: number;
   @Prop() nextAttemptAt?: Date;
   @Prop() expiresAt?: Date;
+  @Prop() failedAt?: Date;
 }
 export const IfoodWebhookEventSchema = SchemaFactory.createForClass(IfoodWebhookEvent);
 IfoodWebhookEventSchema.index({ merchantId: 1, eventId: 1 }, { unique: true });
@@ -106,10 +107,10 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
           });
         } catch { /* Temporary OAuth, order API or database failure. */ }
         const retry = !done && job.attempts < 10;
-        if (!done && !retry) this.log.warn('Evento iFood não processado após 10 tentativas. Confira as permissões do PDV.');
+        if (!done && !retry) this.log.warn({ event: 'ifood.webhook.exhausted', jobId: String(job._id), attempts: job.attempts });
         await this.events.updateOne({ _id: job._id, attempts: job.attempts }, retry
           ? { $set: { nextAttemptAt: new Date(Date.now() + Math.min(300000, 2000 * 2 ** job.attempts)) } }
-          : { $unset: { nextAttemptAt: 1 }, $set: { expiresAt: new Date(Date.now() + 7 * 86400000) } });
+          : { $unset: { nextAttemptAt: 1 }, $set: { expiresAt: new Date(Date.now() + 7 * 86400000), ...(!done && { failedAt: new Date() }) } });
       }
     } finally { this.running = false; }
   }

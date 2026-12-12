@@ -38,6 +38,8 @@ export class WhatsappConversation {
   @Prop({ default: '' }) customerName!: string;
   @Prop({ default: false }) human!: boolean;
   @Prop() handoffRequestedAt?: Date;
+  @Prop({ select: false }) operatorId?: string;
+  @Prop({ select: false }) operatorUntil?: Date;
   @Prop({ select: false }) audioPromptKey?: string;
   @Prop({ default: false }) optedOut!: boolean;
   @Prop() lastIncomingAt?: Date;

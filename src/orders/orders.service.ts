@@ -17,7 +17,7 @@ import {
 } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { ConfigService } from "@nestjs/config";
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
 import { nextOrderNumber } from "./order-number";
 import { ClientSession, HydratedDocument, Model, Types } from "mongoose";
 import {
@@ -491,6 +491,20 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   ) {
     const rid = this.objectId(restaurantId, "Estabelecimento não encontrado.", true);
     const authenticatedCustomerId = customerId ? this.objectId(customerId, "Cliente autenticado inválido.") : undefined;
+    // Older clients submitted neither a key nor a price snapshot. Coalesce
+    // identical retries for two minutes, scoped to one account and store.
+    // Anchor each new attempt to the previous order instead of a clock bucket
+    // so simultaneous first writes race on the same unique index.
+    if (source === 'WEB' && authenticatedCustomerId && !idempotencyKey && !input.confirmedPricing) {
+      const digest = checkoutFingerprint(input, source);
+      const last = await this.orders.findOne({
+        restaurantId: rid, customerId: authenticatedCustomerId, checkoutSource: source,
+        checkoutRequestFingerprint: digest, idempotencyKey: /^legacy-web:/,
+      }).select('idempotencyKey createdAt').sort({ createdAt: -1 }).lean<{ _id: Types.ObjectId; createdAt: Date; idempotencyKey: string }>();
+      idempotencyKey = last && last.createdAt.getTime() > Date.now() - 120_000
+        ? last.idempotencyKey
+        : 'legacy-web:' + createHash('sha256').update([rid, authenticatedCustomerId, digest, last?._id].join(':')).digest('hex');
+    }
     const retryFilter = idempotencyKey ? {
       restaurantId: rid,
       idempotencyKey,
@@ -529,6 +543,11 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           message: "Revise o resumo atualizado e confirme o pedido novamente.",
           quote: pricing,
         }));
+
+      // Keep the existing 409 quote review for older clients, but require a
+      // stable key before an authenticated web checkout can commit anything.
+      if (source === "WEB" && authenticatedCustomerId && !idempotencyKey?.trim())
+        throw markCheckoutPrewriteRejection(new BadRequestException("Chave de confirmação inválida."));
 
       const deliveryAddress = input.fulfillment === "DELIVERY" ? deliveryAddressSnapshot(input.address!, restaurant) : undefined;
       const customerAddress = deliveryAddress && Object.fromEntries(Object.entries(deliveryAddress).filter(([key]) => key !== "mapUrl"));

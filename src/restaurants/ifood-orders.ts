@@ -6,7 +6,7 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
-import { isHomologationOrder, standaloneIntake } from './ifood-logistics-policy';
+import { isHomologationOrder, standaloneIntake, logisticsOwner } from './ifood-logistics-policy';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
@@ -215,7 +215,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
     const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy merchantId rappidexStatus -_id'
-      + (owner ? ' logisticsError courierStage eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter' : ' restaurantId');
+      + (owner ? ' logisticsError courierStage eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter ownIntake rappidexNoLink' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
@@ -227,7 +227,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       if (!owner) return { ...order, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
       const manageable = canManage(order, owner);
-      return { ...order, homologation, manageable, waiting, actions: manageable && !waiting
+      return { ...order, homologation, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
         ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter })
           .filter(action=>action!=='dispatch'||homologation||owner.logisticsMode!=='OWN') : [] };
     });

@@ -25,3 +25,13 @@ test('pending logistics and tests require a positive isolation receipt when tran
   assert.equal(isHomologationOrder({merchantId,test:false}),true);
   assert.deepEqual(allowedActions({...ready,merchantId}),['requestCancellation']);
 });
+
+test('routing never assigns iFood carriers or pickup to local couriers',()=>{
+  const {logisticsOwner}=require('../dist/restaurants/ifood-logistics-policy');
+  assert.equal(logisticsOwner({...ready,deliveredBy:'IFOOD'},'OWN'),'IFOOD');
+  assert.equal(logisticsOwner({...ready,orderType:'TAKEOUT'},'OWN'),'NONE');
+  assert.equal(logisticsOwner({...ready,rappidexDeliveryId:'remote'},'OWN'),'RAPPIDEX');
+  assert.equal(logisticsOwner({...ready,rappidexStatus:'DESVINCULADO',rappidexDeliveryId:'remote'},'OWN'),'OWN');
+  assert.equal(logisticsOwner({...ready,rappidexNoLink:true},'MANUAL'),'MANUAL');
+  assert.equal(logisticsOwner(ready,'OWN'),'UNRESOLVED');
+});

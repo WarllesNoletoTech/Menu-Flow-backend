@@ -26,3 +26,21 @@ export function hasRappidexResponsibility(order: { rappidexStatus?: string; rapp
   return !!order.rappidexDeliveryId || !!order.rappidexStatus ||
     (hasRappidexTransport() && (!!order.rappidexSyncAfter || isHomologationOrder(order)));
 }
+
+/** Read-only routing classification. Never treat an unknown remote link as
+ * permission to create a local delivery. Historical links take precedence. */
+export function logisticsOwner(order: Parameters<typeof hasRappidexResponsibility>[0] & {
+  orderType?: string; deliveredBy?: string; courierStage?: string;
+  ownIntake?: boolean; rappidexNoLink?: boolean;
+}, mode?: string) {
+  if (order.orderType !== 'DELIVERY') return 'NONE';
+  if (order.deliveredBy === 'IFOOD') return 'IFOOD';
+  if (order.deliveredBy !== 'MERCHANT') return 'UNRESOLVED';
+  if (order.rappidexStatus !== DETACHED && (order.rappidexDeliveryId || order.rappidexStatus)) return 'RAPPIDEX';
+  if (order.courierStage) return 'OWN';
+  if (isHomologationOrder(order)) return 'TEST';
+  if (order.rappidexStatus === DETACHED || order.ownIntake || order.rappidexNoLink) {
+    return mode === 'OWN' ? 'OWN' : mode === 'MANUAL' ? 'MANUAL' : 'UNRESOLVED';
+  }
+  return 'UNRESOLVED';
+}

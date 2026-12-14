@@ -42,7 +42,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     const store = await this.store(data.restaurantId, data.merchantId);
     if (!store) return false;
     const key = { ...data, restaurantId: store._id, ...ownDelivery, placedAt: { $gte: store.ifoodPdvSince } };
-    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage').lean();
+    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage ownIntake rappidexNoLink').lean();
     let order = await read();
     // The Logistics import can race with the response to confirm.
     for (let i = 0; i < 5 && order?.status === statuses.PLACED && order.actionUntil &&
@@ -50,7 +50,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       await new Promise(resolve => setTimeout(resolve, 150));
       order = await read();
     }
-    return (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && !order?.courierStage && order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
+    return (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && !order?.courierStage && !order?.ownIntake && !order?.rappidexNoLink && order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
   }
 
   onModuleInit() {
@@ -113,7 +113,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         : { $unset: { rappidexSyncAfter:1 } }, { timestamps:false });
       return;
     }
-    const ready = !test && !order.courierStage && (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
+    const ready = !test && !order.courierStage && !order.ownIntake && !order.rappidexNoLink && (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
       order.status === statuses.READY_TO_PICKUP && (!order.actionUntil || order.actionUntil <= new Date()) &&
       (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO');
     if (ready && !await this.orders.exists({ ...key, status: statuses.READY_TO_PICKUP,

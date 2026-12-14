@@ -5,13 +5,14 @@ import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { hasRappidexTransport } from './ifood-logistics-policy';
 import { logisticsConfigured, inTrialWindow } from './ifood-logistics-trial-policy';
+import { automaticRouting,readBindings } from '../integrations/rappidex-binding';
 
 export type LogisticsSession={
   _id:Types.ObjectId; restaurantId:Types.ObjectId; merchantId:string; driverId:string;
   since:Date; active:boolean; revision:number; startedBy:string; endedAt?:Date; endedBy?:string;
 };
 const mongoId=/^[a-f0-9]{24}$/i;
-const ownStore={blocked:false,logisticsMode:'OWN',ifoodPdvSince:{$type:'date'},ifoodWidgetMerchantId:{$type:'string'}};
+const ownStore=()=>({blocked:false,...(!automaticRouting()&&{logisticsMode:'OWN'}),ifoodPdvSince:{$type:'date'},ifoodWidgetMerchantId:{$type:'string'}});
 const driverFilter={role:Role.EMPLOYEE,employeePosition:'COURIER',active:true,deletedAt:null};
 const unfinished={terminal:{$exists:false},$or:[{step:{$gt:0}},{pending:{$exists:true}}]};
 @Injectable()
@@ -34,7 +35,7 @@ export class IfoodLogisticsSessions implements OnModuleInit {
   async config(){
     const [active,shops]=await Promise.all([
       this.active(),
-      this.stores.find(ownStore).select('name tradeName ifoodWidgetMerchantId').sort({name:1}).limit(1000).lean(),
+      this.stores.find(ownStore()).select('name tradeName ifoodWidgetMerchantId').sort({name:1}).limit(1000).lean(),
     ]);
     return {configured:logisticsConfigured(),rappidexAvailable:hasRappidexTransport(),
       active:active?{id:String(active._id),restaurantId:String(active.restaurantId),merchantId:active.merchantId,
@@ -45,7 +46,7 @@ export class IfoodLogisticsSessions implements OnModuleInit {
   }
   async drivers(restaurantId:string){
     if(!mongoId.test(restaurantId))throw new BadRequestException('Estabelecimento inválido.');
-    if(!await this.stores.exists({...ownStore,_id:restaurantId}))throw new ForbiddenException('Loja não elegível.');
+    if(!await this.stores.exists({...ownStore(),_id:restaurantId}))throw new ForbiddenException('Loja não elegível.');
     const users=await this.users.find({...driverFilter,restaurantId}).select('name phone +courier +courierJobs').sort({name:1}).limit(500).lean();
     return users.filter(u=>!!u.courier&&/^\d{10,13}$/.test(String(u.courier?.whatsapp||u.phone||'').replace(/\D/g,'')))
       .map(u=>({id:String(u._id),name:u.name,available:!(u.courierJobs?.length)}));
@@ -54,14 +55,23 @@ export class IfoodLogisticsSessions implements OnModuleInit {
     if(!logisticsConfigured()||!hasRappidexTransport())throw new ServiceUnavailableException('Configure as credenciais Logistics e a conexão Rappidex existente.');
     if(input.exclusiveTest!==true||!mongoId.test(input.restaurantId)||!mongoId.test(input.driverId))
       throw new BadRequestException('Selecione loja e motoboy exclusivos de teste e confirme o isolamento.');
+    const binding=await this.stores.findOne({...ownStore(),_id:input.restaurantId})
+      .select('ifoodWidgetMerchantId').lean();
+    if(!binding?.ifoodWidgetMerchantId)throw new BadRequestException('Loja precisa de PDV vinculado.');
+    if(automaticRouting()){
+      const [remote]=await readBindings([{restaurantId:input.restaurantId,merchantId:binding.ifoodWidgetMerchantId}]);
+      if(!['NOT_LINKED','DISABLED'].includes(remote?.menuFlow??'UNKNOWN')||
+         !['NOT_LINKED','DISABLED'].includes(remote?.ifood??'UNKNOWN'))
+        throw new ConflictException('Desative a integração Rappidex da loja exclusiva de teste e confirme o vínculo antes de iniciar.');
+    }
     try{
       return await this.db.transaction(async session=>{
         if(await this.sessions.findOne({active:true},{session}))throw new ConflictException('Encerre a sessão de homologação atual antes de iniciar outra.');
         // Legacy env-based trials must not be orphaned by a new session.
         if(await this.trials.findOne(unfinished,{session}))throw new ConflictException('Existem operações Logistics sem encerramento oficial. Regularize antes de iniciar outra sessão.');
-        const store=await this.stores.findOne({...ownStore,_id:input.restaurantId})
+        const store=await this.stores.findOne({...ownStore(),_id:input.restaurantId})
           .select('ifoodWidgetMerchantId ifoodPdvSince').session(session).lean();
-        if(!store||!store.ifoodPdvSince||!IFOOD_UUID.test(store.ifoodWidgetMerchantId||''))
+        if(!store||!store.ifoodPdvSince||store.ifoodWidgetMerchantId!==binding.ifoodWidgetMerchantId||!IFOOD_UUID.test(store.ifoodWidgetMerchantId||''))
           throw new BadRequestException('Loja precisa de PDV vinculado e modalidade entregadores próprios.');
         const driver=await this.users.findOne({...driverFilter,_id:input.driverId,restaurantId:store._id})
           .select('name phone +courier +courierJobs').session(session).lean();

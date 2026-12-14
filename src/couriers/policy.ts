@@ -102,7 +102,7 @@ export function remoteLocal(o: {
     return true;
   if (o.rappidexDetachedId && o.rappidexSyncStatus === 'DETACHED') return false;
   if (['NOT_LINKED', 'INTEGRATION_DISABLED'].includes(o.rappidexSyncStatus || '')) return false;
-  if (['OWN', 'MANUAL'].includes(o.rappidexSyncStatus || '')) return false;
+  if (['OWN', 'MANUAL', 'OWN_PENDING'].includes(o.rappidexSyncStatus || '')) return false;
   return !!(
     o.rappidexLastAttemptAt ||
     o.rappidexSyncAttempts ||

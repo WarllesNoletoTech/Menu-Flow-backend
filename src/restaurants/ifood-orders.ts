@@ -1,3 +1,4 @@
+import { automaticRouting } from '../integrations/rappidex-binding';
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -44,6 +45,7 @@ export class IfoodOrder {
   @Prop() courierStage?:string;
   @Prop() ownIntake?:boolean;
   @Prop() rappidexNoLink?:boolean;
+  @Prop() rappidexLocalReserved?:boolean;
   @Prop() courierDue?:Date;
   @Prop() logisticsError?:string;
   @Prop({type:Object,select:false}) destination?:Destination;
@@ -236,7 +238,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       const logisticsTrial=order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w));
       return { ...order, homologation, logisticsTrial, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
         ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter,logisticsTrial })
-          .filter(action=>action!=='dispatch'||homologation||owner.logisticsMode!=='OWN') : [] };
+          .filter(action=>action!=='dispatch'||homologation||(!automaticRouting()&&owner.logisticsMode!=='OWN')) : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
     const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
@@ -338,7 +340,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     if(action==='dispatch'&&this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order))
       throw new ConflictException('Pedido reservado à sessão de homologação Logistics. Use o painel Logistics.');
     if(action==='dispatch' && !isHomologationOrder(order) &&
-       (pickup ? order.courierStage!=='PICKED' : !!order.courierStage || store.logisticsMode==='OWN'))
+       (pickup ? order.courierStage!=='PICKED' : !!order.courierStage || store.logisticsMode==='OWN'||automaticRouting()))
       throw new ConflictException('O despacho é registrado na retirada pelo entregador.');
     if (order.eventId !== eventId || !allowedActions(pickup ? {...order,courierStage:undefined} : order).includes(action)) {
       throw new ConflictException('Ação indisponível para o status atual. Atualize os pedidos.');
@@ -395,7 +397,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         _id: order._id, restaurantId: store._id, merchantId: order.merchantId, orderId: order.orderId,
       }, { $set: {
         ...(action === 'confirm' ? { acceptedInMenuFlow: true } : { readyInMenuFlow: true }),
-        ...(!order.ownIntake && {rappidexSyncAfter: new Date()}), courierDue:new Date(),
+        ...(!order.ownIntake && !order.rappidexLocalReserved && {rappidexSyncAfter: new Date()}), courierDue:new Date(),
       } });
     }
     return { submitted: true };
@@ -452,7 +454,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
-    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status ownIntake courierStage').lean();
+    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status ownIntake courierStage rappidexNoLink rappidexLocalReserved').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
     if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
     const allowed = predecessors(statuses[event.fullCode]);
@@ -478,7 +480,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       // Read-only tracking also covers orders accepted in Gestor. Only a
       // separate pair of PDV receipts authorizes a release.
       ...(order.orderType === 'DELIVERY' && order.delivery?.deliveredBy === 'MERCHANT' &&
-        !ownIntake && !current?.courierStage && event.fullCode !== 'PLACED' && { rappidexSyncAfter: new Date() }),
+        !ownIntake && !current?.courierStage && !current?.rappidexLocalReserved && event.fullCode !== 'PLACED' && { rappidexSyncAfter: new Date() }),
       displayId: String(order.displayId || key.orderId), totalCents: amount,
       subtotalCents: cents(order.total.subTotal), deliveryFeeCents: cents(order.total.deliveryFee),
       benefitsCents: cents(order.total.benefits), items: order.items.map(projectItem),

@@ -1,3 +1,4 @@
+import { automaticRouting } from '../integrations/rappidex-binding';
 import { checkoutFingerprint } from './checkout-fingerprint';
 import { CustomersService } from '../customers/customers.service';
 import { markCheckoutPrewriteRejection } from './checkout-prewrite';
@@ -1025,7 +1026,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     // an uncertain remote creation may already have produced a courier delivery.
     const rappidexManaged = order.fulfillment === "DELIVERY" && (
       hasRappidexDelivery || Boolean(order.rappidexSyncRequested) ||
-      ['SYNCED', 'PENDING', 'FAILED', 'RELEASE_PENDING', 'CANCEL_PENDING'].includes(order.rappidexSyncStatus || '')
+      ['SYNCED', 'PENDING', 'FAILED', 'RELEASE_PENDING', 'CANCEL_PENDING', 'OWN_PENDING'].includes(order.rappidexSyncStatus || '')
     );
     const rappidexAssigned = this.rappidex?.isDeliveryAssignedStatus(
       order.rappidexStatus,
@@ -1062,7 +1063,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           (!order.rappidexSyncStatus || order.rappidexSyncStatus === "WAITING_ACCEPTANCE")) {
         const store = await this.restaurants?.findById(rid).select('logisticsMode').lean();
         // Preserve legacy installations that discover the link at acceptance.
-        const mode=store?.logisticsMode ?? 'RAPPIDEX';
+        const mode=automaticRouting()?'RAPPIDEX':store?.logisticsMode ?? 'RAPPIDEX';
         order.rappidexSyncRequested = mode==='RAPPIDEX';
         order.rappidexSyncStatus = mode==='RAPPIDEX' ? 'PENDING' : mode;
         if(order.rappidexSyncRequested) order.rappidexSyncNextAttemptAt=now;

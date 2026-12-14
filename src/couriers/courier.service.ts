@@ -24,6 +24,7 @@ import { statuses } from '../restaurants/ifood-actions';
 import { DETACHED, hasRappidexTransport, isHomologationOrder } from '../restaurants/ifood-logistics-policy';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RappidexIntegrationService } from '../integrations/rappidex.service';
+import { automaticRouting,readBindings } from '../integrations/rappidex-binding';
 import { RappidexArrivalNoticeService } from '../integrations/rappidex-arrival-notice.service';
 import { dayKey, payout, remoteLocal, requirePrice, running, Stage, titles } from './policy';
 import { Actor, Job, Entry, Event } from './records';
@@ -118,11 +119,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       );
       enabled = plan.ownAllowed === true;
     }
-    const chosen = store.logisticsMode ?? 'RAPPIDEX';
+    const automatic=automaticRouting();
+    const chosen = automatic?(enabled?'OWN':'MANUAL'):(store.logisticsMode ?? 'RAPPIDEX');
     return {
       enabled,
       mode: chosen === 'OWN' && !enabled ? ('MANUAL' as const) : chosen,
-      legacy: !store.logisticsMode,
+      legacy: !automatic&&!store.logisticsMode,
+      automatic,
       autoRelease: !!store.autoRelease,
       requireCode: !!store.requireCode,
       delayMinutes: store.delayMinutes ?? 45,
@@ -226,10 +229,30 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     );
   }
   async configuration(actor: Actor) {
-    return this.config(await this.shop(id(actor.restaurantId)));
+    const store=await this.shop(id(actor.restaurantId));
+    const cfg=await this.config(store);
+    const [routing]=await readBindings([{restaurantId:String(store._id),merchantId:store.ifoodWidgetMerchantId}]);
+    return {...cfg,routing};
   }
   async configure(actor: Actor, data: ConfigDto) {
     const rid = id(actor.restaurantId);
+    if(automaticRouting()){
+      const store=await this.shop(rid);
+      const cfg=await this.config(store);
+      if(!cfg.enabled)throw new ForbiddenException('Entregadores próprios não habilitados para a loja.');
+      // Preferences do not modify the integration, its owner or legacy settings.
+      // Keep this write independent of queue reconciliation; a failed external
+      // sync must not turn a successful preferences update into HTTP 500.
+      const due=new Date();
+      const saved=await this.shops.updateOne({_id:rid,blocked:false},{$set:{autoRelease:data.autoRelease,
+        requireCode:data.requireCode,delayMinutes:data.delayMinutes,courierPreferencesDue:due}});
+      if(!saved.matchedCount)throw new NotFoundException('Loja indisponível.');
+      try {
+        await this.rearmPreferences(rid,due);
+      }catch(e){this.log.warn('Preferências salvas; reconciliação da fila pendente.');}
+      void this.drain(rid).catch(()=>this.log.warn('Reconciliação será retomada pelo worker.'));
+      return {ok:true};
+    }
     await this.db.transaction(async (session) => {
       const cfg = await this.config(await this.shop(rid, session), session);
       if (data.mode === 'OWN' && !cfg.enabled) throw new ForbiddenException('Recurso não habilitado para a loja.');
@@ -372,7 +395,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !local.rappidexMotoboyPhone
         ) {
           const store = await this.shop(restaurantId, session);
-          if (store.logisticsMode && store.logisticsMode !== 'RAPPIDEX') {
+          if (!automaticRouting()&&store.logisticsMode && store.logisticsMode !== 'RAPPIDEX') {
             await this.orders.updateOne(
               filter,
               { $set: { rappidexDetachAfter: now, rappidexReleaseRequested: false }, $inc: { __v: 1 } },
@@ -399,6 +422,24 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       }
       const cfg = await this.config(shop, session);
       if (local && local.status === 'OUT_FOR_DELIVERY') return;
+      if(local&&cfg.automatic&&!job){
+        if(['NOT_LINKED','INTEGRATION_DISABLED'].includes(local.rappidexSyncStatus??'')){
+          // Old generic refusals did not reserve ownership. Recheck safely with
+          // the new idempotent remote contract before making a local job.
+          await this.orders.updateOne(filter,{$set:{rappidexSyncRequested:true,rappidexSyncStatus:'PENDING',
+            rappidexSyncNextAttemptAt:now,rappidexReleaseRequested:local.status==='READY'},$inc:{__v:1}},options);
+          return;
+        }
+        if(local.rappidexSyncRequested||!['OWN','MANUAL','OWN_PENDING','DETACHED'].includes(local.rappidexSyncStatus??''))return;
+        // Preserve already accepted explicit manual orders. New orders always
+        // resolve ownership through the authenticated Rappidex request.
+        if(local.rappidexSyncStatus==='MANUAL')return;
+      }
+      if(ext&&cfg.automatic&&!job&&ext.rappidexStatus!==DETACHED&&!ext.rappidexLocalReserved&&!ext.ownIntake){
+        if(!ext.rappidexSyncAfter&&!ext.rappidexStatus&&!ext.rappidexDeliveryId)
+          await this.external.updateOne(filter,{$set:{rappidexSyncAfter:now,logisticsError:'Aguardando confirmação logística Rappidex'}},options);
+        return;
+      }
       if (local?.rappidexDetachedId && cfg.mode === 'RAPPIDEX') {
         // createDelivery is idempotent by original ID and would return the cancelled row.
         cfg.mode = 'MANUAL';
@@ -772,6 +813,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
+  private async rearmPreferences(restaurantId:Id,due:Date){
+    await this.orders.updateMany({restaurantId,fulfillment:'DELIVERY',status:{$in:['ACCEPTED','PREPARING','READY']}},
+      {$set:{courierDue:new Date()}},{timestamps:false});
+    await this.external.updateMany({restaurantId,orderType:'DELIVERY',deliveredBy:'MERCHANT',status:statuses.READY_TO_PICKUP},
+      {$set:{courierDue:new Date()}},{timestamps:false});
+    await this.shops.updateOne({_id:restaurantId,courierPreferencesDue:due},{$unset:{courierPreferencesDue:1}},{timestamps:false});
+  }
   async drain(restaurantId?: Id) {
     const due = { courierDue: { $lte: new Date() }, ...(restaurantId ? { restaurantId } : {}) };
     const batch = async (external: boolean) => {
@@ -805,6 +853,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .lean();
       for (let i = 0; i < detach.length; i += 4)
         await Promise.all(detach.slice(i, i + 4).map((o) => this.rappidex.detachUnassigned(o._id)));
+      const preferences=await this.shops.find({courierPreferencesDue:{$type:'date'}}).select('+courierPreferencesDue').limit(15).lean();
+      for(const s of preferences)if(s.courierPreferencesDue)try{await this.rearmPreferences(s._id,s.courierPreferencesDue);}
+        catch{this.log.warn('Reconciliação de preferências pendente.');}
       await this.drain();
       const late = { delayAt: { $lte: new Date() } };
       for (const row of await this.jobs.find(late).limit(30).toArray()) {

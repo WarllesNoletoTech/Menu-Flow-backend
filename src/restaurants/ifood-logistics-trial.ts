@@ -7,6 +7,7 @@ import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { IfoodLogisticsClient,LogisticsHttpError } from './ifood-logistics-client';
 import { IfoodLogisticsSessions, LogisticsSession } from './ifood-logistics-sessions';
+import { automaticRouting } from '../integrations/rappidex-binding';
 import { acceptedEvents, confirmed, LogisticsAction, nextTrialAction, Pending, TrialEvent, logisticsConfigured,
   validIsolation,validTrialDetails,verifiedCode } from './ifood-logistics-trial-policy';
 
@@ -39,7 +40,7 @@ export class IfoodLogisticsTrial implements OnModuleInit {
   private async binding(scope:Scope,restaurantId?:string,session?:ClientSession){
     if(restaurantId&&restaurantId!==String(scope.restaurantId))return null;
     return this.stores.findOne({_id:scope.restaurantId,blocked:false,
-      logisticsMode:'OWN',ifoodWidgetMerchantId:scope.merchantId,ifoodPdvSince:{$lte:scope.since}})
+      ...(!automaticRouting()&&{logisticsMode:'OWN'}),ifoodWidgetMerchantId:scope.merchantId,ifoodPdvSince:{$lte:scope.since}})
       .select('_id').session(session??null).lean();
   }
   private async access(actor:Actor){

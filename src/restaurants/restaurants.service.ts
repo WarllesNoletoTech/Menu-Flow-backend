@@ -1,3 +1,4 @@
+import { readBindings } from '../integrations/rappidex-binding';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { FilterQuery, Model, Types } from 'mongoose';
@@ -252,10 +253,12 @@ export class RestaurantsService {
   }
 
   async rappidexIntegrations(): Promise<Array<Record<string, unknown>>> {
-    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked').sort({ tradeName: 1, name: 1 }).lean();
+    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked ifoodWidgetMerchantId').sort({ tradeName: 1, name: 1 }).lean();
     const restaurantIds = restaurants.map((restaurant) => restaurant._id);
     const settings = await this.settings.find({ restaurantId: { $in: restaurantIds } }).select('restaurantId deliveryEnabled rappidexEnabled').lean();
     const settingsByRestaurant = new Map(settings.map((item) => [item.restaurantId.toString(), item]));
+    const bindings=await readBindings(restaurants.map(s=>({restaurantId:String(s._id),merchantId:s.ifoodWidgetMerchantId})));
+    const remoteByRestaurant=new Map(bindings.map(b=>[b.restaurantId,b]));
     return restaurants.map((restaurant) => {
       const storeSettings = settingsByRestaurant.get(restaurant._id.toString());
       return {
@@ -267,7 +270,10 @@ export class RestaurantsService {
         open: restaurant.open,
         blocked: restaurant.blocked,
         deliveryEnabled: storeSettings?.deliveryEnabled ?? false,
-        rappidexEnabled: storeSettings?.rappidexEnabled ?? false,
+        rappidexEnabled: remoteByRestaurant.get(String(restaurant._id))?.menuFlow==='ENABLED',
+        rappidexState: remoteByRestaurant.get(String(restaurant._id))?.menuFlow??'UNKNOWN',
+        ifoodRappidexState:remoteByRestaurant.get(String(restaurant._id))?.ifood??'UNKNOWN',
+        rappidexCheckedAt:remoteByRestaurant.get(String(restaurant._id))?.checkedAt??null,
       };
     });
   }

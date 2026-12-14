@@ -6,6 +6,7 @@ import { Role } from '../common/roles';
 import { hasRappidexTransport } from './ifood-logistics-policy';
 import { logisticsConfigured, inTrialWindow } from './ifood-logistics-trial-policy';
 import { automaticRouting,readBindings } from '../integrations/rappidex-binding';
+import { trialDriverFields,trialDriverEligibility } from './ifood-logistics-driver';
 
 export type LogisticsSession={
   _id:Types.ObjectId; restaurantId:Types.ObjectId; merchantId:string; driverId:string;
@@ -13,7 +14,7 @@ export type LogisticsSession={
 };
 const mongoId=/^[a-f0-9]{24}$/i;
 const ownStore=()=>({blocked:false,...(!automaticRouting()&&{logisticsMode:'OWN'}),ifoodPdvSince:{$type:'date'},ifoodWidgetMerchantId:{$type:'string'}});
-const driverFilter={role:Role.EMPLOYEE,employeePosition:'COURIER',active:true,deletedAt:null};
+const driverFilter={role:Role.EMPLOYEE,employeePosition:'COURIER',deletedAt:null};
 const unfinished={terminal:{$exists:false},$or:[{step:{$gt:0}},{pending:{$exists:true}}]};
 @Injectable()
 export class IfoodLogisticsSessions implements OnModuleInit {
@@ -47,9 +48,13 @@ export class IfoodLogisticsSessions implements OnModuleInit {
   async drivers(restaurantId:string){
     if(!mongoId.test(restaurantId))throw new BadRequestException('Estabelecimento inválido.');
     if(!await this.stores.exists({...ownStore(),_id:restaurantId}))throw new ForbiddenException('Loja não elegível.');
-    const users=await this.users.find({...driverFilter,restaurantId}).select('name phone +courier +courierJobs').sort({name:1}).limit(500).lean();
-    return users.filter(u=>!!u.courier&&/^\d{10,13}$/.test(String(u.courier?.whatsapp||u.phone||'').replace(/\D/g,'')))
-      .map(u=>({id:String(u._id),name:u.name,available:!(u.courierJobs?.length)}));
+    const users=await this.users.find({...driverFilter,restaurantId:new Types.ObjectId(restaurantId)})
+      .select(trialDriverFields).sort({name:1,_id:1}).limit(500).lean();
+    return users.map(u=>{
+      const eligibility=trialDriverEligibility(u);
+      // Do not expose phone, Pix, remuneration or raw profile to the selector.
+      return {id:String(u._id),name:u.name,available:eligibility.available,reason:eligibility.reason};
+    });
   }
   async start(actorId:string,input:{restaurantId:string;driverId:string;exclusiveTest:boolean}){
     if(!logisticsConfigured()||!hasRappidexTransport())throw new ServiceUnavailableException('Configure as credenciais Logistics e a conexão Rappidex existente.');
@@ -74,10 +79,10 @@ export class IfoodLogisticsSessions implements OnModuleInit {
         if(!store||!store.ifoodPdvSince||store.ifoodWidgetMerchantId!==binding.ifoodWidgetMerchantId||!IFOOD_UUID.test(store.ifoodWidgetMerchantId||''))
           throw new BadRequestException('Loja precisa de PDV vinculado e modalidade entregadores próprios.');
         const driver=await this.users.findOne({...driverFilter,_id:input.driverId,restaurantId:store._id})
-          .select('name phone +courier +courierJobs').session(session).lean();
-        if(!driver?.courier||!driver.name?.trim()||driver.courierJobs?.length||
-          !/^\d{10,13}$/.test(String(driver.courier.whatsapp||driver.phone||'').replace(/\D/g,'')))
-          throw new BadRequestException('Selecione um motoboy ativo da loja, sem entregas em andamento e com cadastro completo.');
+          .select(trialDriverFields).session(session).lean();
+        const eligibility=trialDriverEligibility(driver);
+        if(!driver||!eligibility.available)
+          throw new BadRequestException(eligibility.reason??'Selecione um motoboy elegível da loja.');
         const since=new Date();
         if(store.ifoodPdvSince>since)throw new ConflictException('Vínculo PDV ainda não ativo.');
         const record:LogisticsSession={_id:new Types.ObjectId(),restaurantId:store._id,merchantId:store.ifoodWidgetMerchantId!,

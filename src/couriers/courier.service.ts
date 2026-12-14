@@ -1223,18 +1223,18 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .lean(),
       this.settings.distinct('restaurantId', { rappidexEnabled: true }),
     ]);
-    return {
-      automatic:automaticRouting(),
-      shops: shops.map((s) => {
+    const defaultPlan=plans.find(p=>p.isDefault);
+    const shopRows=shops.map((s) => {
         const plan = effectiveRevenuePlan(
           { billingPlanMode: s.billingPlanMode, billingPlanId: plans.find((p) => p._id.equals(s.billingPlanId!)) },
-          plans.find((p) => p.isDefault) ?? { tiers: [], name: 'Padrão', ownAllowed: false },
+          defaultPlan ?? { tiers: [], name: 'Padrão', ownAllowed: false },
         );
         const enabled = s.ownAllowed ?? !!plan.ownAllowed;
         return {
           id: s._id,
           name: s.tradeName || s.name,
           plan: plan.name,
+          planId: '_id' in plan ? String(plan._id) : null,
           enabled,
           override: s.ownAllowed,
           mode:
@@ -1258,8 +1258,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
               .map((o) => 'iFood #' + o.displayId + ' • ' + o.logisticsError),
           ],
         };
-      }),
-      plans: plans.map((p) => ({ id: p._id, name: p.name, enabled: !!p.ownAllowed })),
+      });
+    const countsByPlan=new Map<string,number>();
+    for(const shop of shopRows)if(shop.planId)countsByPlan.set(shop.planId,(countsByPlan.get(shop.planId)??0)+1);
+    return {
+      automatic:automaticRouting(),shops:shopRows,
+      plans:plans.map(p=>({id:p._id,name:p.name,enabled:!!p.ownAllowed,isDefault:p.isDefault===true,
+        shopCount:countsByPlan.get(String(p._id))??0,tierCount:p.tiers?.length??0})),
     };
   }
 }

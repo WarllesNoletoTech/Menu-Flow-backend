@@ -8,6 +8,7 @@ import { Role } from '../common/roles';
 import { IfoodLogisticsClient,LogisticsHttpError } from './ifood-logistics-client';
 import { IfoodLogisticsSessions, LogisticsSession } from './ifood-logistics-sessions';
 import { automaticRouting } from '../integrations/rappidex-binding';
+import { trialDriverFields,trialDriverEligibility } from './ifood-logistics-driver';
 import { acceptedEvents, confirmed, LogisticsAction, nextTrialAction, Pending, TrialEvent, logisticsConfigured,
   validIsolation,validTrialDetails,verifiedCode } from './ifood-logistics-trial-policy';
 
@@ -174,9 +175,10 @@ export class IfoodLogisticsTrial implements OnModuleInit {
        _id:{$in:await this.db.db!.collection('ifoodorders').distinct('_id',{restaurantId:a.restaurantId,merchantId:t.merchantId,orderId:t.orderId})},
        stage:{$nin:['CANCELLED','TRANSFERRED','DONE']}}))throw new ConflictException('Entrega existente: confira a responsabilidade.');
     const driver=await this.users.findOne({_id:a.scope.driverId,restaurantId:a.restaurantId,role:Role.EMPLOYEE,
-      employeePosition:'COURIER',active:true,deletedAt:null}).select('name phone +courier +courierJobs').lean();
-    const phone=String(driver?.courier?.whatsapp||driver?.phone||'').replace(/\D/g,'');
-    if(!driver||driver.courierJobs?.length||!driver.name?.trim()||!/^\d{10,13}$/.test(phone))throw new ConflictException('Cadastre nome e telefone válidos no motoboy de teste.');
+      employeePosition:'COURIER',active:true,deletedAt:null}).select(trialDriverFields).lean();
+    const eligibility=trialDriverEligibility(driver);
+    if(!driver||!eligibility.available||!eligibility.phone)throw new ConflictException(eligibility.reason??'Motoboy de teste indisponível.');
+    const phone=eligibility.phone;
     if(!await this.binding(a.scope,actor.restaurantId))throw new ForbiddenException();
     const nonce=randomUUID(),pending={nonce,action:input.action,at:new Date()};
     const cas={...filter,revision:t.revision,step:t.step,pending:{$exists:false},terminal:{$exists:false}};

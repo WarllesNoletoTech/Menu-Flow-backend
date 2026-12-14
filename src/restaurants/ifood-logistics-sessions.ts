@@ -1,6 +1,7 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, Types } from 'mongoose';
+import { OptionalIndexReadiness } from '../common/optional-index-readiness';
 import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { hasRappidexTransport } from './ifood-logistics-policy';
@@ -23,12 +24,13 @@ export class IfoodLogisticsSessions implements OnModuleInit {
     @InjectModel(User.name) private users:Model<User>){}
   private get sessions(){return this.db.db!.collection<LogisticsSession>('ifood_logistics_sessions');}
   private get trials(){return this.db.db!.collection('ifood_logistics_trials');}
-  async onModuleInit(){
-    if(!logisticsConfigured())return;
+  private readonly log = new Logger(IfoodLogisticsSessions.name);
+  private readonly indexes = new OptionalIndexReadiness(async () => {
     // One active certification session for the central test application, across dynos.
     await this.sessions.createIndex({active:1},{unique:true,partialFilterExpression:{active:true}});
     await this.sessions.createIndex({restaurantId:1,merchantId:1,since:1});
-  }
+  }, () => this.log.error('Índices de sessões Logistics indisponíveis; novas sessões bloqueadas.'));
+  onModuleInit(){ if(logisticsConfigured()) this.indexes.start(); }
   async active(){return this.sessions.findOne({active:true});}
   async scope(){
     return logisticsConfigured()?await this.active()??undefined:undefined;
@@ -58,6 +60,7 @@ export class IfoodLogisticsSessions implements OnModuleInit {
   }
   async start(actorId:string,input:{restaurantId:string;driverId:string;exclusiveTest:boolean}){
     if(!logisticsConfigured()||!hasRappidexTransport())throw new ServiceUnavailableException('Configure as credenciais Logistics e a conexão Rappidex existente.');
+    if(!await this.indexes.wait())throw new ServiceUnavailableException('Sessões Logistics temporariamente indisponíveis.');
     if(input.exclusiveTest!==true||!mongoId.test(input.restaurantId)||!mongoId.test(input.driverId))
       throw new BadRequestException('Selecione loja e motoboy exclusivos de teste e confirme o isolamento.');
     const binding=await this.stores.findOne({...ownStore(),_id:input.restaurantId})

@@ -1,6 +1,7 @@
-import {BadRequestException,ConflictException,Injectable,NotFoundException,OnModuleInit,ServiceUnavailableException} from '@nestjs/common';
+import {BadRequestException,ConflictException,Injectable,Logger,NotFoundException,OnModuleInit,ServiceUnavailableException} from '@nestjs/common';
 import {InjectConnection,InjectModel} from '@nestjs/mongoose';
 import {ClientSession,Connection,Model,Types} from 'mongoose';
+import {OptionalIndexReadiness} from '../common/optional-index-readiness';
 import {IFOOD_UUID,Restaurant} from '../common/schemas';
 import {IfoodOrder,pdvConfigured} from './ifood-orders';
 import {IfoodLogisticsClient,LogisticsHttpError} from './ifood-logistics-client';
@@ -17,10 +18,15 @@ export class IfoodLogisticsOperational implements OnModuleInit{
     @InjectModel(IfoodOrder.name) private orders:Model<IfoodOrder>,
     private client:IfoodLogisticsClient,private legacy:IfoodLogisticsSessions){}
   private get journal(){return this.db.db!.collection<Evidence>('ifood_logistics_operational_events');}
-  async onModuleInit(){
-    if(!logisticsConfigured())return;
+  private readonly log = new Logger(IfoodLogisticsOperational.name);
+  private readonly indexes = new OptionalIndexReadiness(async () => {
     await this.journal.createIndex({merchantId:1,id:1},{unique:true});
     await this.journal.createIndex({restaurantId:1,merchantId:1,orderId:1,at:1});
+  }, () => this.log.error('Índices Logistics indisponíveis; operações oficiais bloqueadas até nova tentativa.'));
+  onModuleInit(){ if(logisticsConfigured()) this.indexes.start(); }
+  readyForRecovery(){ this.indexes.start(); return this.indexes.ready; }
+  private async requireIndexes(){
+    if(!await this.indexes.wait())throw new ServiceUnavailableException('iFood Logistics temporariamente indisponível. Tente novamente.');
   }
   async config(){
     const rows=await this.stores.find({blocked:false,ifoodWidgetMerchantId:{$type:'string'},ifoodPdvSince:{$type:'date'}})
@@ -34,6 +40,7 @@ export class IfoodLogisticsOperational implements OnModuleInit{
     if(mode!=='OFF'&&(!logisticsConfigured()||!pdvConfigured()||!hasRappidexTransport()))
       throw new ServiceUnavailableException('Configure as credenciais PDV, Logistics e a conexão Rappidex.');
     if(mode==='LIVE'&&!productionApproved)throw new BadRequestException('Confirme que o aplicativo Logistics de produção está homologado e autorizado.');
+    if(mode!=='OFF')await this.requireIndexes();
     const legacy=await this.legacy.active();
     if(legacy)throw new ConflictException('Encerre a sessão antiga antes de ativar o fluxo operacional.');
     return this.db.transaction(async session=>{
@@ -86,6 +93,7 @@ export class IfoodLogisticsOperational implements OnModuleInit{
     if(![b.id,b.orderId,b.merchantId].every(v=>typeof v==='string'&&IFOOD_UUID.test(v)))throw new BadRequestException();
     const at=new Date(b.createdAt);
     if(!Number.isFinite(at.getTime()))throw new BadRequestException();
+    await this.requireIndexes();
     const merchantId=b.merchantId.toLowerCase(),orderId=b.orderId.toLowerCase();
     await this.db.transaction(async session=>{
       const store=await this.stores.findOne({blocked:false,ifoodWidgetMerchantId:merchantId,ifoodLogisticsMerchantId:merchantId,
@@ -103,6 +111,7 @@ export class IfoodLogisticsOperational implements OnModuleInit{
     });
   }
   async events(order:Pick<IfoodOrder,'restaurantId'|'merchantId'|'orderId'|'placedAt'>,session?:ClientSession){
+    await this.requireIndexes();
     return this.journal.find({restaurantId:order.restaurantId,merchantId:order.merchantId,orderId:order.orderId,at:{$gte:order.placedAt}},
       {session}).sort({at:1}).limit(200).toArray();
   }

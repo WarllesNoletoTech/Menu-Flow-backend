@@ -1,3 +1,4 @@
+import { HealthController } from './common/health.controller';
 import { CourierModule } from "./couriers/courier.module";
 import { assertSafeMongoUri } from './common/mongo-uri-security';
 import { MerchantToolsModule } from './merchant-tools/merchant-tools.module';
@@ -44,6 +45,7 @@ function validateEnvironment(environment: Record<string, unknown>) {
 
 @Module({
   imports: [CourierModule, WhatsappModule, ConfigModule.forRoot({ isGlobal: true, cache: true, validate: validateEnvironment }), ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]), MongooseModule.forRootAsync({ inject: [ConfigService], useFactory: (config: ConfigService) => ({ uri: assertSafeMongoUri(config.getOrThrow<string>('MONGODB_URI')), serverSelectionTimeoutMS: 10000, retryAttempts: 5, retryDelay: 1000 }) }), AuthModule, EstablishmentTypesModule, HomeBannersModule, RestaurantsModule, CatalogModule, NotificationsModule, OrdersModule, PrinterModule, CashRegisterModule, TablesModule, UsersModule, CustomersModule, LocationsModule, BillingModule, DevelopmentFeeModule, AdminAnalyticsModule, SupportModule, MerchantToolsModule],
+  controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

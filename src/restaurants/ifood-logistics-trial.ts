@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException,
   OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession,Connection,Model,Types } from 'mongoose';
 import { randomUUID } from 'node:crypto';
+import { OptionalIndexReadiness } from '../common/optional-index-readiness';
 import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { IfoodLogisticsClient,LogisticsHttpError } from './ifood-logistics-client';
@@ -25,8 +26,8 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     @InjectModel(User.name) private users:Model<User>,private api:IfoodLogisticsClient,
     private sessions:IfoodLogisticsSessions){}
   private get trials(){return this.db.db!.collection<Trial>('ifood_logistics_trials');}
-  async onModuleInit(){
-    if(!logisticsConfigured())return;
+  private readonly log = new Logger(IfoodLogisticsTrial.name);
+  private readonly indexes = new OptionalIndexReadiness(async () => {
     await this.trials.createIndex({merchantId:1,orderId:1},{unique:true});
     await this.trials.createIndex({restaurantId:1,since:1});
     // Do not expire a pending/active trial while awaiting official confirmation.
@@ -37,6 +38,10 @@ export class IfoodLogisticsTrial implements OnModuleInit {
       catch(e){if((e as {code?:number}).code!==27)throw e;}
     }
     await this.trials.createIndex({expiresAt:1},{expireAfterSeconds:0,partialFilterExpression:{terminal:{$exists:true}}});
+  }, () => this.log.error('Índices de homologação Logistics indisponíveis; operações legadas bloqueadas.'));
+  onModuleInit(){ if(logisticsConfigured()) this.indexes.start(); }
+  private async requireIndexes(){
+    if(!await this.indexes.wait())throw new ServiceUnavailableException('Homologação Logistics temporariamente indisponível.');
   }
   private async binding(scope:Scope,restaurantId?:string,session?:ClientSession){
     if(restaurantId&&restaurantId!==String(scope.restaurantId))return null;
@@ -51,6 +56,7 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     if(!admin&&(actor.role!==Role.EMPLOYEE||actor.employeePosition!=='COURIER'||actor.sub!==scope.driverId))return;
     const store=await this.binding(scope,actor.restaurantId);
     if(!store)return;
+    await this.requireIndexes();
     return {scope,admin,restaurantId:store._id};
   }
   async accept(body:unknown){
@@ -68,6 +74,7 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     const at=new Date(b.createdAt);
     if(!Number.isFinite(at.getTime()))throw new BadRequestException();
     if(b.merchantId.toLowerCase()!==scope.merchantId||at<scope.since)return;
+    await this.requireIndexes();
     await this.db.transaction(async session=>{
       await this.sessions.lock(scope,session);
       const store=await this.binding(scope,undefined,session);

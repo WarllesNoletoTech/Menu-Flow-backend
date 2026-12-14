@@ -13,6 +13,7 @@ import { ClientSession, Connection, Model, Types } from 'mongoose';
 import { randomInt,randomUUID } from 'node:crypto';
 import { BillingPlan, Order, Restaurant, RestaurantSettings, User } from '../common/schemas';
 import { Role } from '../common/roles';
+import { OptionalIndexReadiness } from '../common/optional-index-readiness';
 import { safeDeliveryMap } from '../common/delivery-map';
 import { zonedDateRange } from '../common/date-range';
 import { renderCourierPdf } from '../billing/billing-pdf';
@@ -52,6 +53,11 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(CourierService.name);
   private timer?: NodeJS.Timeout;
   private busy = false;
+  private logisticsTimer?: NodeJS.Timeout;
+  private logisticsBusy = false;
+  private readonly logisticsIndex = new OptionalIndexReadiness(async () => {
+    await this.jobs.createIndex({'logistics.pending.at':1},{sparse:true});
+  }, () => this.log.error('Índice de recuperação Logistics indisponível; recuperação adiada.'));
   constructor(
     @InjectConnection() private db: Connection,
     @InjectModel(Order.name) private orders: Model<Order>,
@@ -84,7 +90,6 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       this.jobs.createIndex({ restaurantId: 1, stage: 1, closed: -1 }),
       this.jobs.createIndex({ restaurantId: 1, driver: 1, stage: 1 }),
       this.jobs.createIndex({ delayAt: 1 }, { sparse: true }),
-      this.jobs.createIndex({'logistics.pending.at':1},{sparse:true}),
       this.entries.createIndex({ key: 1 }, { unique: true }),
       this.entries.createIndex({ restaurantId: 1, at: -1 }),
       this.entries.createIndex({ restaurantId: 1, driver: 1, at: -1 }),
@@ -97,9 +102,29 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       3000,
     );
     this.timer.unref();
+    // Recovery must not block normal orders, notifications or the core worker.
+    if(logisticsConfigured()) {
+      this.logisticsIndex.start();
+      this.logisticsTimer = setInterval(() => void this.recoverLogistics(), 15000);
+      this.logisticsTimer.unref();
+    }
   }
   onModuleDestroy() {
     clearInterval(this.timer);
+    clearInterval(this.logisticsTimer);
+  }
+  private async recoverLogistics(){
+    if(this.logisticsBusy||!logisticsConfigured())return;
+    this.logisticsBusy=true;
+    try{
+      this.logisticsIndex.start();
+      if(!this.logisticsIndex.ready||!this.logistics.readyForRecovery())return;
+      await this.drainLogisticsCommands();
+    }catch{
+      this.log.warn('Recuperação Logistics adiada; fila normal preservada.');
+    }finally{
+      this.logisticsBusy=false;
+    }
   }
   private async shop(restaurantId: Id, session?: ClientSession) {
     const value = await this.shops
@@ -1056,7 +1081,6 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       for(const s of preferences)if(s.courierPreferencesDue)try{await this.rearmPreferences(s._id,s.courierPreferencesDue);}
         catch{this.log.warn('Reconciliação de preferências pendente.');}
       await this.drain();
-      await this.drainLogisticsCommands();
       const late = { delayAt: { $lte: new Date() } };
       for (const row of await this.jobs.find(late).limit(30).toArray()) {
         await this.db.transaction(async (session) => {

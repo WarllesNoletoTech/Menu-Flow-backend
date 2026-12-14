@@ -1,7 +1,8 @@
-import {BadRequestException,ConflictException,ForbiddenException,Injectable,NotFoundException,OnModuleInit} from '@nestjs/common';
+import {BadRequestException,ConflictException,ForbiddenException,Injectable,Logger,NotFoundException,OnModuleInit,ServiceUnavailableException} from '@nestjs/common';
 import {InjectConnection,InjectModel} from '@nestjs/mongoose';
 import {ClientSession,Connection,Model,Types} from 'mongoose';
 import {Restaurant} from '../common/schemas';
+import {OptionalIndexReadiness} from '../common/optional-index-readiness';
 import {Role} from '../common/roles';
 import {zonedDateRange} from '../common/date-range';
 import {renderCourierPdf} from '../billing/billing-pdf';
@@ -33,16 +34,22 @@ export class CourierFinanceService implements OnModuleInit{
   private get jobs(){return this.db.db!.collection<Job&{test?:boolean}>('courier_jobs');}
   private get batches(){return this.db.db!.collection<Batch>('courier_payment_batches');}
   private get events(){return this.db.db!.collection<Event>('courier_events');}
-  async onModuleInit(){
+  private readonly log = new Logger(CourierFinanceService.name);
+  private readonly indexes = new OptionalIndexReadiness(async () => {
     await Promise.all([
       this.batches.createIndex({restaurantId:1,fingerprint:1},{unique:true}),
       this.batches.createIndex({restaurantId:1,driver:1,paidAt:-1}),
       this.entries.createIndex({restaurantId:1,driver:1,paidAt:1,at:1}),
       this.entries.createIndex({restaurantId:1,paymentBatchId:1},{sparse:true}),
     ]);
+  }, () => this.log.error('Índices de repasses indisponíveis; novos repasses agrupados bloqueados.'));
+  onModuleInit(){ this.indexes.start(); }
+  private async requireIndexes(){
+    if(!await this.indexes.wait())throw new ServiceUnavailableException('Financeiro de entregadores temporariamente indisponível. Tente novamente.');
   }
   private async scope(actor:Actor,q:Period,session?:ClientSession){
     if(actor.role!==Role.RESTAURANT_ADMIN)throw new ForbiddenException();
+    await this.requireIndexes();
     const restaurantId=objectId(actor.restaurantId);
     const shop=await this.shops.findOne({_id:restaurantId,blocked:false})
       .select('name tradeName timezone').session(session??null).lean();
@@ -116,6 +123,7 @@ export class CourierFinanceService implements OnModuleInit{
   }
   async settle(actor:Actor,input:Confirmation){
     if(actor.role!==Role.RESTAURANT_ADMIN)throw new ForbiddenException();
+    await this.requireIndexes();
     const restaurantId=objectId(actor.restaurantId),driver=objectId(input.driver);
     // The fingerprint identifies the exact previously confirmed set. A retry
     // after a lost response returns its receipt instead of paying twice.
@@ -161,6 +169,7 @@ export class CourierFinanceService implements OnModuleInit{
   }
   async receipt(actor:Actor,key:string){
     if(actor.role!==Role.RESTAURANT_ADMIN)throw new ForbiddenException();
+    await this.requireIndexes();
     const restaurantId=objectId(actor.restaurantId);
     const batch=await this.batches.findOne({_id:objectId(key),restaurantId});
     if(!batch)throw new NotFoundException('Repasse não encontrado.');

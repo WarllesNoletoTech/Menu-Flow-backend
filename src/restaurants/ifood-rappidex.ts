@@ -7,6 +7,7 @@ import { RappidexIntegrationGuard } from '../integrations/rappidex.guard';
 import { OrdersGateway } from '../orders/orders.gateway';
 import { statuses } from './ifood-actions';
 import { canManage, IfoodOrder, pdvConfigured } from './ifood-orders';
+import { DETACHED, homologationMerchants, isHomologationOrder } from './ifood-logistics-policy';
 
 class OriginDto {
   @IsMongoId() restaurantId!: string;
@@ -16,8 +17,8 @@ class OriginDto {
 
 const ownDelivery = { orderType: 'DELIVERY', deliveredBy: 'MERCHANT' };
 const deliveryStages = new Set(['AGUARDANDO_LIBERACAO', 'PENDENTE', 'ACAMINHO', 'CHEGOU_ESTABELECIMENTO',
-  'COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO', 'CANCELADO']);
-const finished = (stage?: string) => stage === 'FINALIZADO' || stage === 'CANCELADO';
+  'COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO', 'CANCELADO', DETACHED]);
+const finished = (stage?: string) => stage === 'FINALIZADO' || stage === 'CANCELADO' || stage === DETACHED;
 
 @Injectable()
 export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
@@ -41,7 +42,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     const store = await this.store(data.restaurantId, data.merchantId);
     if (!store) return false;
     const key = { ...data, restaurantId: store._id, ...ownDelivery, placedAt: { $gte: store.ifoodPdvSince } };
-    const read = () => this.orders.findOne(key).select('test acceptedInMenuFlow actionUntil status').lean();
+    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus').lean();
     let order = await read();
     // The Logistics import can race with the response to confirm.
     for (let i = 0; i < 5 && order?.status === statuses.PLACED && order.actionUntil &&
@@ -49,7 +50,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       await new Promise(resolve => setTimeout(resolve, 150));
       order = await read();
     }
-    return order?.acceptedInMenuFlow === true && canManage(order, store);
+    return order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
   }
 
   onModuleInit() {
@@ -67,7 +68,16 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     try {
       // Reserve work before network I/O. A new event invalidates the lease,
       // and a crashed worker leaves the order eligible for another attempt.
-      const due = await this.orders.find({ ...ownDelivery, rappidexSyncAfter: { $lte: new Date() } })
+      // Old releases removed the retry date on a generic "not linked" reply
+      // but left a logistics status on the order. Recover these records too.
+      const due = await this.orders.find({ ...ownDelivery, $or: [
+        {rappidexSyncAfter: { $lte: new Date() }},
+        {rappidexSyncAfter:null,rappidexStatus:{$in:[...deliveryStages].filter(s=>!finished(s))}},
+        {rappidexSyncAfter:null,rappidexStatus:null,rappidexDeliveryId:{$type:'string'}},
+        {rappidexSyncAfter:null,rappidexStatus:null,
+          status:{$in:[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP,statuses.DISPATCHED]},
+          $or:[{test:true},{merchantId:{$in:homologationMerchants()}}]},
+      ] })
         .select('_id eventId rappidexSyncAfter').sort({ rappidexSyncAfter: 1 }).limit(30).lean();
       for (let start = 0; start < due.length; start += 6) {
         await Promise.all(due.slice(start, start + 6).map(candidate => this.syncOne(candidate, base, secret)));
@@ -79,7 +89,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     base: string, secret: string) {
     const lease = new Date(Date.now() + 30000);
     const order = await this.orders.findOneAndUpdate({
-      _id: candidate._id, eventId: candidate.eventId, rappidexSyncAfter: candidate.rappidexSyncAfter, ...ownDelivery,
+      _id: candidate._id, eventId: candidate.eventId, rappidexSyncAfter: candidate.rappidexSyncAfter ?? null, ...ownDelivery,
     }, { $set: { rappidexSyncAfter: lease } }, { new: true, timestamps: false }).lean();
     if (!order) return;
     const key = { _id: order._id, eventId: order.eventId, rappidexSyncAfter: lease };
@@ -89,11 +99,21 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     const restaurantId = String(order.restaurantId);
     const { merchantId, orderId, rappidexDeliveryId: deliveryId } = order;
     const store = await this.store(restaurantId, merchantId);
-    if (expired || finished(order.rappidexStatus) || !store?.ifoodPdvSince || order.placedAt < store.ifoodPdvSince) {
+    const test = isHomologationOrder(order);
+    const knownDelivery = !!deliveryId || !!order.rappidexStatus;
+    if ((expired && !knownDelivery && !test) || finished(order.rappidexStatus)) {
       await this.orders.updateOne(key, { $unset: { rappidexSyncAfter: 1 } }, { timestamps: false });
       return;
     }
-    const ready = order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
+    if (!store?.ifoodPdvSince || order.placedAt < store.ifoodPdvSince) {
+      // Park an inaccessible historical link instead of selecting it again
+      // every three seconds and starving currently active stores.
+      await this.orders.updateOne(key, knownDelivery || test
+        ? { $set: { rappidexSyncAfter: new Date(Date.now()+60*60_000) } }
+        : { $unset: { rappidexSyncAfter:1 } }, { timestamps:false });
+      return;
+    }
+    const ready = !test && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
       order.status === statuses.READY_TO_PICKUP && (!order.actionUntil || order.actionUntil <= new Date()) &&
       (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO');
     if (ready && !await this.orders.exists({ ...key, status: statuses.READY_TO_PICKUP,
@@ -102,16 +122,30 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       const response = await fetch(base + '/api/integrations/menuflow/ifood/sync', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
-        body: JSON.stringify({ restaurantId, merchantId, orderId, deliveryId, action: ready ? 'READY' : 'STATUS' }),
+        body: JSON.stringify({ restaurantId, merchantId, orderId, deliveryId, action: test ? 'ISOLATE_TEST' : ready ? 'READY' : 'STATUS' }),
       });
       if (!response.ok) throw new Error();
       const result = await response.json();
       if (result?.found === false) {
-        // The Logistics event may arrive after the PDV event.
-        if (result.linked === true) await this.orders.updateOne(key, { $set: {
+        // Only a positive receipt for the exact test order may authorize
+        // direct dispatch when no Logistics record has ever been observed.
+        if (test && !knownDelivery && result.isolated === true &&
+            result.orderId === orderId && result.merchantId === merchantId) {
+          const saved = await this.orders.updateOne(key, {
+            $set: {rappidexStatus:DETACHED}, $unset:{rappidexSyncAfter:1},
+          }, {timestamps:false});
+          if (saved.modifiedCount) this.gateway.notifyIfoodChange(restaurantId);
+          return;
+        }
+        // A generic no-link response cannot clear an existing delivery.
+        // It might be assigned, orphaned, or awaiting the new backend.
+        if (result.linked === true || knownDelivery || test) await this.orders.updateOne(key, { $set: {
           rappidexSyncAfter: new Date(Date.now() + (age < 120_000 ? 5000 : 60_000)),
         } }, { timestamps: false });
-        else await this.orders.updateOne(key, { $unset: { rappidexSyncAfter: 1 } }, { timestamps: false });
+        else {
+          const saved = await this.orders.updateOne(key, { $unset: { rappidexSyncAfter: 1 } }, { timestamps: false });
+          if (saved.modifiedCount) this.gateway.notifyIfoodChange(restaurantId);
+        }
         return;
       }
       if (result?.found !== true || result.orderId !== orderId || result.merchantId !== merchantId ||

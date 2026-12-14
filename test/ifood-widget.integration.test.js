@@ -554,12 +554,12 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     t.after(() => { for (const k of Object.keys(env)) delete process.env[k]; });
     const merchantId = randomUUID(), orderId = randomUUID(), deliveryId = randomUUID();
     const since = new Date(Date.now() - 60000);
-    await db.model('Restaurant').updateOne({ _id: b._id }, { $set: { ifoodWidgetMerchantId: merchantId, ifoodPdvSince: since } });
+    await db.model('Restaurant').updateOne({ _id: b._id }, { $set: { ifoodWidgetMerchantId: merchantId, ifoodManagedMerchantId:merchantId, ifoodPdvSince: since } });
     const store = { _id: b._id, ifoodWidgetMerchantId: merchantId, ifoodPdvSince: since };
     const orders = db.model('IfoodOrder');
     const key = { merchantId, orderId, restaurantId: b.id };
     const now = Date.now(), original = global.fetch, calls = [];
-    let sequence = 0, stage, otherId, carrier = 'MERCHANT';
+    let sequence = 0, stage, otherId, noLink = false, carrier = 'MERCHANT', officialTest = false;
     const receive = (fullCode, id = orderId) => pdv.receive(store, { fullCode, id: randomUUID(), orderId: id, merchantId,
       createdAt: new Date(now + ++sequence * 100).toISOString() });
     t.mock.method(global, 'fetch', async (path, opts) => {
@@ -568,12 +568,14 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
       if (path.startsWith('https://merchant-api.ifood.com.br/')) {
         if (opts.method === 'POST') return new Response(null, { status: 202 });
         return Response.json({ id: path.split('/').at(-1), displayId: '9999', merchant: { id: merchantId },
-          createdAt: new Date(now).toISOString(), test: true, orderType: 'DELIVERY', delivery: { deliveredBy: carrier },
+          createdAt: new Date(now).toISOString(), test: officialTest, orderType: 'DELIVERY', delivery: { deliveredBy: carrier },
           total: { orderAmount: 27 }, items: [{ name: 'Produto', quantity: 1 }] });
       }
       const info = JSON.parse(opts.body);
       if (info.merchantId !== merchantId) return Response.json({ found: false, linked: false });
       calls.push({ ...info, path, authorization: opts.headers.Authorization });
+      if (noLink) return Response.json({found:false,linked:false});
+      if (info.action === 'ISOLATE_TEST') return Response.json({found:false,linked:false,isolated:true,orderId:info.orderId,merchantId});
       if (!stage) return Response.json({ found: false, linked: true });
       return Response.json({ found: true, merchantId, orderId: info.orderId, deliveryId: otherId || deliveryId, status: stage });
     });
@@ -641,6 +643,40 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.equal(calls.at(-1).orderId, gestor);
     assert.equal(calls.at(-1).action, 'STATUS');
     assert.equal(calls.filter(x => x.action === 'READY').length, 1);
+    const gestorRow = async () => (await call('/me/ifood-orders?group=in_progress',ownerB,200)).items.find(x=>x.orderId===gestor);
+    assert.equal((await gestorRow()).actions.includes('dispatch'),false);
+    // Recover old records whose retry date was removed by a no-link response.
+    await orders.updateOne({orderId:gestor},{$unset:{rappidexSyncAfter:1}});
+    noLink=true;
+    await sync.tick();
+    assert.equal((await gestorRow()).rappidexStatus,'AGUARDANDO_LIBERACAO');
+    assert.equal((await gestorRow()).actions.includes('dispatch'),false);
+    assert.ok((await orders.findOne({orderId:gestor})).rappidexSyncAfter);
+    noLink=false;
+    stage='DESVINCULADO';
+    await orders.updateOne({orderId:gestor},{$set:{rappidexSyncAfter:new Date(0)}});
+    await sync.tick();
+    const detached = await gestorRow();
+    assert.equal(detached.rappidexStatus,'DESVINCULADO');
+    assert.deepEqual(detached.actions,['dispatch','requestCancellation']);
+    assert.equal((await orders.findOne({orderId:gestor})).rappidexSyncAfter,undefined);
+    await pdv.submit({sub:String(b._id),restaurantId:b.id},gestor,{eventId:detached.eventId,action:'dispatch'});
+    await receive('DISPATCHED',gestor);
+    await sync.tick();
+    assert.equal((await orders.findOne({orderId:gestor})).rappidexStatus,'DESVINCULADO');
+    assert.equal((await orders.findOne({orderId:gestor})).status,'Saiu para entrega');
+    const isolatedId=randomUUID();
+    officialTest=true;
+    await receive('READY_TO_PICKUP',isolatedId);
+    const beforeIsolation=(await call('/me/ifood-orders?group=in_progress',ownerB,200)).items.find(x=>x.orderId===isolatedId);
+    assert.equal(beforeIsolation.actions.includes('dispatch'),false);
+    await sync.tick();
+    const isolated=(await call('/me/ifood-orders?group=in_progress',ownerB,200)).items.find(x=>x.orderId===isolatedId);
+    assert.equal(isolated.rappidexStatus,'DESVINCULADO');
+    assert.equal(isolated.actions.includes('dispatch'),true);
+    assert.equal(calls.at(-1).action,'ISOLATE_TEST');
+    assert.equal(calls.filter(x=>x.action==='READY').length,1);
+    officialTest=false;
     carrier = 'IFOOD';
     const count = calls.length;
     await receive('CONFIRMED', randomUUID());

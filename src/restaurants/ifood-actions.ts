@@ -1,5 +1,6 @@
 import { IsIn, IsOptional, IsString, Matches } from 'class-validator';
 import { IFOOD_UUID } from '../common/schemas';
+import { hasRappidexResponsibility } from './ifood-logistics-policy';
 
 const commands = ['confirm', 'startPreparation', 'readyToPickup', 'dispatch', 'requestCancellation'] as const;
 type Command = typeof commands[number];
@@ -15,11 +16,12 @@ export const statuses: Record<string, string> = {
   CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
 };
 
-type State = { status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string };
+type State = { status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string;
+  rappidexDeliveryId?: string; rappidexSyncAfter?: Date; merchantId?: string; test?: boolean };
 // The caller must first authorize the order against the active merchant binding.
 export function allowedActions(order: State): Command[] {
-  const logistics = order.acceptedInMenuFlow && order.rappidexStatus;
-  if (logistics && ['COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO', 'CANCELADO'].includes(logistics)) return [];
+  const logistics = hasRappidexResponsibility(order);
+  if (logistics && order.rappidexStatus && ['COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO', 'CANCELADO'].includes(order.rappidexStatus)) return [];
   if (order.status === statuses.PLACED) return ['confirm', 'requestCancellation'];
   if (order.status === statuses.CONFIRMED) return ['startPreparation', 'requestCancellation'];
   if (order.status === statuses.PREPARATION_STARTED) {

@@ -6,6 +6,7 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
+import { isHomologationOrder } from './ifood-logistics-policy';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
@@ -190,19 +191,21 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       $or: scopes.map(({ base, range }) => range && (group === 'completed' || group === 'cancelled')
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
-    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy rappidexStatus -_id'
-      + (owner ? ' eventId actionUntil acceptedInMenuFlow' : ' restaurantId');
+    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy merchantId rappidexStatus -_id'
+      + (owner ? ' eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
       this.orders.countDocuments(filter('pending')), this.orders.countDocuments(filter('in_progress')),
       this.orders.countDocuments(filter('completed')), this.orders.countDocuments(filter('cancelled')),
     ]);
-    const items = rows.map(({ actionUntil, restaurantId, acceptedInMenuFlow, ...order }) => {
-      if (!owner) return { ...order, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
+    const items = rows.map(({ actionUntil, restaurantId, acceptedInMenuFlow, merchantId, rappidexDeliveryId, rappidexSyncAfter, ...order }) => {
+      const homologation = isHomologationOrder({ ...order, merchantId });
+      if (!owner) return { ...order, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
       const manageable = canManage(order, owner);
-      return { ...order, manageable, waiting, actions: manageable && !waiting ? allowedActions({ ...order, acceptedInMenuFlow }) : [] };
+      return { ...order, homologation, manageable, waiting, actions: manageable && !waiting
+        ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter }) : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
     const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
@@ -314,9 +317,16 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     // cannot submit another command while the provider processes this one.
     const key = { _id: order._id, restaurantId: store._id, merchantId: order.merchantId, eventId,
       ...(order.test === true ? { test: true } : {}) };
+    // A detach receipt or absence of responsibility must remain the same
+    // when the command is claimed. A stale browser cannot override logistics.
+    const logisticsSnapshot = action === 'dispatch' ? {
+      rappidexStatus: order.rappidexStatus ?? null,
+      rappidexDeliveryId: order.rappidexDeliveryId ?? null,
+      rappidexSyncAfter: order.rappidexSyncAfter ?? null,
+    } : {};
     const actionUntil = new Date(Date.now() + 90000);
     const claimed = await this.orders.updateOne({
-      ...key, $or: [{ actionUntil: null }, { actionUntil: { $lte: new Date() } }],
+      ...key, ...logisticsSnapshot, $or: [{ actionUntil: null }, { actionUntil: { $lte: new Date() } }],
     }, { $set: { actionUntil } });
     if (!claimed.modifiedCount) throw new ConflictException('Aguarde a atualização do iFood antes de continuar.');
     const release = () => this.orders.updateOne({ ...key, actionUntil }, { $unset: { actionUntil: 1 } });
@@ -325,7 +335,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         action: order.test === true ? 'IFOOD_TEST_ACTION_REQUESTED' : 'IFOOD_ACTION_REQUESTED',
         metadata: { restaurantId: actor.restaurantId, action, eventId } });
       // The projection includes the exact merchant grant. Recheck it after remote reason lookup and claim.
-      if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, actionUntil })) {
+      if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, ...logisticsSnapshot, actionUntil })) {
         throw new ConflictException('O vínculo ou o pedido mudou. Atualize os pedidos.');
       }
     } catch (error) { await release(); throw error; }
@@ -435,9 +445,12 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     for (const field of ['subtotalCents', 'deliveryFeeCents', 'benefitsCents'] as const) {
       if (values[field] == null) clear[field] = 1;
     }
+    // Once the official API marked an order as test, a later response that
+    // omits that flag cannot turn it into a real delivery.
+    const {test, ...eventValues} = values;
     const advance = () => this.orders.updateOne({
       ...key, eventAt: { $lte: eventAt }, status: { $in: allowed },
-    }, { $set: values, $unset: clear }, { runValidators: true });
+    }, { $set: { ...eventValues, ...(test && {test:true}) }, $unset: clear }, { runValidators: true });
     if (!current) {
       try {
         await this.orders.create({ ...key, ...values });

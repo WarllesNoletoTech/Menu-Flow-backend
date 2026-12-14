@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
-import { AuditLog, AuditLogSchema, IfoodWidgetConfig, IfoodWidgetConfigSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableSession, TableSessionSchema } from '../common/schemas';
+import { AuditLog, AuditLogSchema, IfoodWidgetConfig, IfoodWidgetConfigSchema, DeliveryZone, DeliveryZoneSchema, EstablishmentTypeDefinition, EstablishmentTypeDefinitionSchema, Order, OrderSchema, Payment, PaymentSchema, Product, ProductSchema, Restaurant, RestaurantSchema, RestaurantSettings, RestaurantSettingsSchema, RestaurantTable, RestaurantTableSchema, TableSession, TableSessionSchema, User, UserSchema } from '../common/schemas';
 import { DevelopmentFeeModule } from '../development-fee/development-fee.module';
 import { LocationsModule } from '../locations/locations.module';
 import { MerchantOverviewController, MerchantOverviewService } from './merchant-overview';
@@ -14,6 +14,9 @@ import { IfoodOrder, IfoodOrderSchema, IfoodOrders } from './ifood-orders';
 import { IfoodConnectivity } from './ifood-connectivity';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
+import { IfoodLogisticsClient } from './ifood-logistics-client';
+import { IfoodLogisticsTrial } from './ifood-logistics-trial';
+import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController } from './ifood-logistics-trial.controller';
 
 @Module({
   imports: [OrdersRealtimeModule, AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
@@ -21,6 +24,7 @@ import { RestaurantsService } from './restaurants.service';
     { name: IfoodOrder.name, schema: IfoodOrderSchema },
     { name: IfoodWidgetConfig.name, schema: IfoodWidgetConfigSchema },
     { name: Restaurant.name, schema: RestaurantSchema },
+    { name: User.name, schema: UserSchema },
     { name: EstablishmentTypeDefinition.name, schema: EstablishmentTypeDefinitionSchema },
     { name: RestaurantSettings.name, schema: RestaurantSettingsSchema },
     { name: AuditLog.name, schema: AuditLogSchema },
@@ -31,8 +35,8 @@ import { RestaurantsService } from './restaurants.service';
     { name: RestaurantTable.name, schema: RestaurantTableSchema },
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
+  controllers: [IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService,IfoodOrders],
 })
 export class RestaurantsModule {}

@@ -105,14 +105,14 @@ export function isOrderEvent(value: unknown): value is OrderEvent {
     && typeof event.createdAt === 'string' && Number.isFinite(Date.parse(event.createdAt));
 }
 type Details = {
-  test?: boolean; orderType?: string; delivery?: { deliveredBy?: string; deliveryAddress?:{formattedAddress?:string;streetName?:string;streetNumber?:string;neighborhood?:string;complement?:string;reference?:string;city?:string;state?:string}; observations?:string; deliveryCode?:unknown; deliveryCodeRequired?:boolean };
+  test?: boolean; isTest?:boolean; orderType?: string; delivery?: { deliveredBy?: string; deliveryAddress?:{formattedAddress?:string;streetName?:string;streetNumber?:string;neighborhood?:string;complement?:string;reference?:string;city?:string;state?:string}; observations?:string; deliveryCode?:unknown; deliveryCodeRequired?:boolean };
   customer?:{phone?:{number?:string}};
   payments?:{pending?:number;methods?:Array<{method?:string;prepaid?:boolean;cash?:{changeFor?:number}}>};
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number; subTotal?: number; deliveryFee?: number; benefits?: number }; items: Item[];
 };
 function destination(order:Details):Destination|undefined {
-  if(order.delivery?.deliveredBy!=='MERCHANT'||order.orderType!=='DELIVERY'||order.test===true) return;
+  if(order.delivery?.deliveredBy!=='MERCHANT'||order.orderType!=='DELIVERY'||(order.test===true||order.isTest===true)) return;
   const a=order.delivery.deliveryAddress;
   if(!a) return;
   const methods=order.payments?.methods??[];
@@ -459,10 +459,10 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     // Decide once, on first intake. Losing the transport configuration
     // later must never clear a prior lease or authorize a transfer.
     const ownIntake=current?current.ownIntake===true:
-      event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test }) &&
+      event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test===true||order.isTest===true }) &&
       !!await this.stores.exists({ ...store, logisticsMode: 'OWN' });
     const values = {
-      ownIntake,eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true,
+      ownIntake,eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true||order.isTest===true,
       orderType: order.orderType, deliveredBy: order.delivery?.deliveredBy,
       destination:destination(order),courierDue:new Date(),
       // Read-only tracking also covers orders accepted in Gestor. Only a

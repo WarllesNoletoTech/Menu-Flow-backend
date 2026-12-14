@@ -654,6 +654,25 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
     ...((report.details.cancellations ?? []).length ? [] : [{ kind: "tableRow", first: "Sem cancelamentos no período", second: "-", third: "-" } as SalesPdfLine]),
   ];
 
+  return renderRows(lines, report, String(businessName), "RELATÓRIO DE FATURAMENTO", logo);
+}
+
+export function renderCourierPdf(name:string, timezone:string, periodStart:Date, periodEnd:Date,
+  entries: {number:string;name:string;type:string;amount:number;paidAt?:Date;at:Date}[], fees?:number){
+  const total=entries.reduce((n,e)=>n+e.amount,0);
+  const paid=entries.reduce((n,e)=>n+(e.paidAt?e.amount:0),0);
+  const lines: SalesPdfLine[]=[{kind:'section',title:'RESUMO DO PERÍODO'}];
+  if(fees!=null)lines.push({kind:'metric',label:'Taxas de entrega',value:money(fees)},
+    {kind:'metric',label:'Saldo após repasses',value:money(fees-total)});
+  lines.push({kind:'metric',label:'Repasses',value:money(total),strong:true},
+    {kind:'metric',label:'Pagos',value:money(paid)},{kind:'metric',label:'Pendentes',value:money(total-paid)},
+    {kind:'section',title:'EXTRATO'},{kind:'tableHeader',first:'DATA / ENTREGA / ENTREGADOR',second:'PAGAMENTO',third:'REPASSE'});
+  for(const e of entries)lines.push({kind:'tableRow',first:[date(e.at,timezone),e.type==='DAILY'?'Diária':'#'+e.number,e.name].join(' · '),
+    second:e.paidAt?date(e.paidAt,timezone):'Pendente',third:money(e.amount)});
+  return renderRows(lines,{timezone,periodStart,periodEnd},name,'ENTREGAS E REPASSES');
+}
+
+function renderRows(lines:SalesPdfLine[],report:Pick<MerchantSalesReportPdf,'periodStart'|'periodEnd'|'timezone'>,businessName:string,title:string,logo?:Buffer){
   const height = (line: SalesPdfLine) => line.kind === "section" ? 28 : line.kind === "space" ? (line.height ?? 8) : line.kind === "tableHeader" ? 23 : 19;
   const BODY_TOP = 690;
   const BODY_BOTTOM = 82;
@@ -732,7 +751,7 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
     } else {
       t(MARGIN_LEFT, 775, "Menu Flow", 16, true);
     }
-    tRight(CONTENT_RIGHT, 778, "RELATÓRIO DE FATURAMENTO", 13, true);
+    tRight(CONTENT_RIGHT, 778, title, 13, true);
     raw(`${MUTED} rg`);
     tRight(CONTENT_RIGHT, 760, clipPdfText(businessName, 38), 8, true);
     line(710, true);

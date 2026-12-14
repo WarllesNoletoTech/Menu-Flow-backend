@@ -56,6 +56,12 @@ export const IfoodWidgetConfigSchema = SchemaFactory.createForClass(IfoodWidgetC
 
 @Schema({ timestamps: true })
 export class Restaurant {
+  @Prop({type:String,enum:['MANUAL','OWN','RAPPIDEX']}) logisticsMode?:import('../couriers/policy').Mode;
+  @Prop() ownAllowed?:boolean;
+  @Prop() autoRelease?:boolean;
+  @Prop() requireCode?:boolean;
+  @Prop() delayMinutes?:number;
+  @Prop({select:false}) logisticsRevision?:number;
   @Prop({ required: true, trim: true }) name!: string;
   @Prop({ required: true, unique: true, lowercase: true, trim: true })
   slug!: string;
@@ -144,8 +150,11 @@ export class User {
   @Prop() phone?: string;
   @Prop({ match: /^55\d{10,11}$/ }) reportWhatsapp?: string;
   @Prop({ enum: Role, required: true }) role!: Role;
-  @Prop({ enum: ["WAITER", "KITCHEN", "BAR", "CASHIER", "MANAGER", "OTHER"] })
-  employeePosition?: "WAITER" | "KITCHEN" | "BAR" | "CASHIER" | "MANAGER" | "OTHER";
+  @Prop({ enum: ["WAITER", "KITCHEN", "BAR", "CASHIER", "MANAGER", "COURIER", "OTHER"] })
+  employeePosition?: "WAITER" | "KITCHEN" | "BAR" | "CASHIER" | "MANAGER" | "COURIER" | "OTHER";
+  @Prop({type:Object,select:false}) courier?:import('../couriers/policy').CourierProfile;
+  @Prop() courierAvailable?:boolean;
+  @Prop({type:[Types.ObjectId],default:undefined,select:false}) courierJobs?:Types.ObjectId[];
   @Prop({ type: [String], default: [] }) permissions!: string[];
   @Prop({ type: Types.ObjectId, ref: "Restaurant" })
   restaurantId?: Types.ObjectId;
@@ -313,6 +322,11 @@ export const OrderProductionStateSchema = SchemaFactory.createForClass(OrderProd
 
 @Schema({ timestamps: true })
 export class Order {
+  @Prop() courierStage?:string;
+  @Prop() courierDue?:Date;
+  @Prop() rappidexDetachAfter?:Date;
+  @Prop() rappidexDetachedId?:string;
+  @Prop({select:false}) deliveryCode?:string;
   @Prop({
     type: Types.ObjectId,
     ref: "Restaurant",
@@ -351,7 +365,7 @@ export class Order {
   @Prop() developmentFeeReceivedAt?: Date;
   @Prop() developmentFeeAccountedAt?: Date;
   @Prop() developmentFeeRefundedAt?: Date;
-  @Prop({ enum: ["WEB", "AI"] }) checkoutSource?: string;
+  @Prop({ enum: ["WEB", "AI", "POS"] }) checkoutSource?: string;
   @Prop() aiSuggestedProductId?: string;
   @Prop({ default: 0 }) discount!: number;
   @Prop({ default: 0, min: 0 }) discountCents!: number;
@@ -424,6 +438,8 @@ export class Order {
 }
 export const OrderSchema = SchemaFactory.createForClass(Order);
 OrderSchema.set("optimisticConcurrency", true);
+OrderSchema.index({rappidexDetachAfter:1},{sparse:true});
+OrderSchema.index({ courierDue: 1 }, {sparse:true});
 OrderSchema.index({ restaurantId: 1, createdAt: -1 });
 OrderSchema.index({ checkoutNoticeNextAttemptAt: 1, createdAt: 1 }, { partialFilterExpression: { checkoutNoticePending: true } });
 OrderSchema.index({ restaurantId: 1, status: 1, createdAt: -1 });
@@ -461,6 +477,7 @@ export class BillingTier {
 }
 @Schema({ timestamps: true })
 export class BillingPlan {
+  @Prop() ownAllowed?:boolean;
   @Prop({ required: true, trim: true }) name!: string;
   @Prop({ default: true }) active!: boolean;
   @Prop({ default: false }) isDefault!: boolean;

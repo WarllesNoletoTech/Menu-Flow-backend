@@ -34,7 +34,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
 
   private store(restaurantId: string, merchantId: string) {
     return this.stores.findOne({ _id: restaurantId, blocked: false, ifoodWidgetMerchantId: merchantId,
-      ifoodPdvSince: { $type: 'date' } }).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId').lean();
+      ifoodPdvSince: { $type: 'date' } }).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId logisticsMode').lean();
   }
 
   async origin(data: OriginDto) {
@@ -42,7 +42,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     const store = await this.store(data.restaurantId, data.merchantId);
     if (!store) return false;
     const key = { ...data, restaurantId: store._id, ...ownDelivery, placedAt: { $gte: store.ifoodPdvSince } };
-    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus').lean();
+    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage').lean();
     let order = await read();
     // The Logistics import can race with the response to confirm.
     for (let i = 0; i < 5 && order?.status === statuses.PLACED && order.actionUntil &&
@@ -50,7 +50,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       await new Promise(resolve => setTimeout(resolve, 150));
       order = await read();
     }
-    return order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
+    return (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && !order?.courierStage && order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
   }
 
   onModuleInit() {
@@ -113,7 +113,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         : { $unset: { rappidexSyncAfter:1 } }, { timestamps:false });
       return;
     }
-    const ready = !test && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
+    const ready = !test && !order.courierStage && (!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
       order.status === statuses.READY_TO_PICKUP && (!order.actionUntil || order.actionUntil <= new Date()) &&
       (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO');
     if (ready && !await this.orders.exists({ ...key, status: statuses.READY_TO_PICKUP,
@@ -139,11 +139,11 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         }
         // A generic no-link response cannot clear an existing delivery.
         // It might be assigned, orphaned, or awaiting the new backend.
-        if (result.linked === true || knownDelivery || test) await this.orders.updateOne(key, { $set: {
+        if (result.linked !== false || knownDelivery || test) await this.orders.updateOne(key, { $set: {
           rappidexSyncAfter: new Date(Date.now() + (age < 120_000 ? 5000 : 60_000)),
         } }, { timestamps: false });
         else {
-          const saved = await this.orders.updateOne(key, { $unset: { rappidexSyncAfter: 1 } }, { timestamps: false });
+          const saved = await this.orders.updateOne(key, { $set:{courierDue:new Date(),rappidexNoLink:true}, $unset: { rappidexSyncAfter: 1, logisticsError:1 } }, { timestamps: false });
           if (saved.modifiedCount) this.gateway.notifyIfoodChange(restaurantId);
         }
         return;
@@ -152,12 +152,13 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
           typeof result.deliveryId !== 'string' || !IFOOD_UUID.test(result.deliveryId) || (deliveryId && result.deliveryId !== deliveryId) ||
           !deliveryStages.has(result.status)) throw new Error();
       const saved = await this.orders.updateOne(key, {
-        $set: { rappidexDeliveryId: result.deliveryId, rappidexStatus: result.status,
+        $set: { ...(result.status===DETACHED && {courierDue:new Date()}),rappidexNoLink:false,logisticsError:'',rappidexDeliveryId: result.deliveryId, rappidexStatus: result.status,
           ...(!finished(result.status) && { rappidexSyncAfter: new Date(Date.now() + 10000) }) },
         ...(finished(result.status) && { $unset: { rappidexSyncAfter: 1 } }),
       }, { timestamps: false });
       if (saved.modifiedCount && order.rappidexStatus !== result.status) this.gateway.notifyIfoodChange(restaurantId);
     } catch {
+      await this.orders.updateOne(key,{$set:{logisticsError:'Sem confirmação da Rappidex'}},{timestamps:false});
       this.log.warn('Falha na sincronização de entrega iFood. Nova tentativa após a reserva expirar.');
     }
   }

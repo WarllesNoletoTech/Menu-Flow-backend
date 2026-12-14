@@ -16,7 +16,7 @@ export const statuses: Record<string, string> = {
   CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
 };
 
-type State = { status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string;
+type State = { courierStage?:string; status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string;
   rappidexDeliveryId?: string; rappidexSyncAfter?: Date; merchantId?: string; test?: boolean };
 // The caller must first authorize the order against the active merchant binding.
 export function allowedActions(order: State): Command[] {
@@ -32,7 +32,7 @@ export function allowedActions(order: State): Command[] {
   }
   // Marking food ready never implies that a courier has picked it up.
   if (order.status === statuses.READY_TO_PICKUP) {
-    if (!logistics && order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
+    if (!logistics && !order.courierStage && order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
     return ['requestCancellation'];
   }
   return [];

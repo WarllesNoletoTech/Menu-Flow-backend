@@ -29,7 +29,8 @@ function harness(overrides = {}, rappidex) {
   };
   const gateway = { publishOrderUpdated(...args) { published.push(args); } };
   const notifications = { notifyOrderStatus: async () => {}, notifyOrderCancelled: async () => {} };
-  const service = new OrdersService(orders, {}, {}, {}, {}, {}, {}, {}, {}, gateway, undefined, notifications, rappidex);
+  const stores = { findById:id=>({select:()=>({lean:async()=>{assert.ok(restaurantId.equals(id));return {}}})}) };
+  const service = new OrdersService(orders, {}, {}, {}, {}, stores, {}, {}, {}, gateway, undefined, notifications, rappidex);
   return { service, order, restaurantId, orderId, actorId, published, filters };
 }
 

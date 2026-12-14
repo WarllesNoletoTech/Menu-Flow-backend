@@ -21,6 +21,6 @@ import { WhatsappConnection, WhatsappConnectionSchema, WhatsappConversation, Wha
   ],
   controllers: [RappidexIntegrationController],
   providers: [RappidexIntegrationService, RappidexIntegrationGuard, RappidexArrivalNoticeService],
-  exports: [RappidexIntegrationService],
+  exports: [RappidexIntegrationService,RappidexArrivalNoticeService],
 })
 export class IntegrationsModule {}

@@ -1,0 +1,537 @@
+const { describe, test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { Test } = require('@nestjs/testing');
+const { ConfigModule } = require('@nestjs/config');
+const { ValidationPipe } = require('@nestjs/common');
+const { getConnectionToken, MongooseModule } = require('@nestjs/mongoose');
+const { JwtService } = require('@nestjs/jwt');
+const { CourierModule } = require('../dist/couriers/courier.module');
+const { CourierService } = require('../dist/couriers/courier.service');
+const { OrdersService } = require('../dist/orders/orders.service');
+const { payout, remoteLocal } = require('../dist/couriers/policy');
+const { statuses } = require('../dist/restaurants/ifood-actions');
+const profile = {
+  pay: 'MIXED',
+  limit: 1,
+  bps: 2500,
+  daily: 5000,
+  fixed: 400,
+  districts: [{ name: 'Sé', cents: 710 }],
+};
+test('rates and positive external responsibility', () => {
+  for (const [pay, amount] of Object.entries({
+    MIXED: 400,
+    FIXED: 400,
+    DAILY: 0,
+    DISTRICT: 710,
+    PERCENT: 251,
+    MANUAL: 99,
+  }))
+    assert.equal(payout({ ...profile, pay }, 1002, ' SE ', 99), amount);
+  assert.equal(payout({ ...profile, pay: 'DISTRICT' }, 20, 'Unknown'), undefined);
+  assert.equal(remoteLocal({ rappidexSyncStatus: 'FAILED' }), true);
+  assert.equal(remoteLocal({ rappidexLastAttemptAt: new Date() }), true);
+  assert.equal(remoteLocal({ rappidexDeliveryId: 'd', rappidexSyncStatus: 'NOT_LINKED' }), true);
+});
+test('iFood standalone intake requires an explicit merchant grant independently of missing credentials', () => {
+  const { standaloneIntake } = require('../dist/restaurants/ifood-logistics-policy');
+  const keys = ['RAPPIDEX_API_URL', 'RAPPIDEX_INTEGRATION_SECRET', 'IFOOD_STANDALONE_MERCHANT_IDS', 'IFOOD_HOMOLOGATION_MERCHANT_IDS'];
+  const original = keys.map((key) => process.env[key]);
+  const merchantId = randomUUID();
+  try {
+    for (const key of keys) delete process.env[key];
+    assert.equal(standaloneIntake({ merchantId }), false);
+    process.env.IFOOD_STANDALONE_MERCHANT_IDS = merchantId;
+    assert.equal(standaloneIntake({ merchantId: randomUUID() }), false);
+    assert.equal(standaloneIntake({ merchantId }), true);
+    assert.equal(standaloneIntake({ merchantId, test: true }), false);
+    process.env.IFOOD_HOMOLOGATION_MERCHANT_IDS = merchantId;
+    assert.equal(standaloneIntake({ merchantId }), false);
+    delete process.env.IFOOD_HOMOLOGATION_MERCHANT_IDS;
+    process.env.RAPPIDEX_API_URL = 'https://example.test';
+    assert.equal(standaloneIntake({ merchantId }), false);
+  } finally {
+    keys.forEach((key, index) => {
+      if (original[index] === undefined) delete process.env[key];
+      else process.env[key] = original[index];
+    });
+  }
+});
+const uri = process.env.MERCHANT_OPERATIONS_TEST_MONGODB_URI;
+describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
+  let app, db, url, controller, api, a, b, admin, owner, other, staff, A, B, product, customer;
+  const call = async (
+    path,
+    token,
+    body,
+    method = body ? 'POST' : 'GET',
+    expected = body && method === 'POST' ? 201 : 200,
+    headers = {},
+  ) => {
+    const res = await fetch(url + path, {
+      method,
+      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token, ...headers },
+    });
+    const data = await res.json();
+    if (expected) assert.equal(res.status, expected, path + ': ' + JSON.stringify(data).slice(0, 500));
+    return expected ? data : { status: res.status, data };
+  };
+  const setup = (mode = 'OWN', autoRelease = true) =>
+    call('/couriers/config', owner, { mode, autoRelease, delayMinutes: 10, requireCode: true }, 'PATCH');
+  const list = (token) => call('/couriers', token);
+  const command = (t, j, action, more = {}, expected = 201) =>
+    call('/couriers/jobs/' + j.id, t, { version: j.version, action, ...more }, 'POST', expected);
+  async function sign(role, restaurantId) {
+    const user = await db
+      .model('User')
+      .create({ name: role, email: randomUUID() + '@example.test', passwordHash: 'test', role, restaurantId });
+    return { id: user.id, token: app.get(JwtService).sign({ sub: user.id, role, restaurantId }) };
+  }
+  const make = async (name) => {
+    const login = { email: randomUUID() + '@example.test', password: randomUUID() };
+    const employee = await call('/restaurants/me/users', owner, {
+      name,
+      employeePosition: 'COURIER',
+      permissions: ['TABLES_VIEW'],
+      courier: profile,
+      ...login,
+    });
+    const auth = await call('/auth/login', null, login);
+    assert.equal(auth.user.employeePosition, 'COURIER');
+    assert.deepEqual(auth.user.permissions, []);
+    await call('/couriers/availability', auth.accessToken, { available: true }, 'PATCH');
+    return { token: auth.accessToken, id: employee.id };
+  };
+  before(async () => {
+    process.env.JWT_SECRET = randomUUID();
+    for (const key of [
+      'RAPPIDEX_API_URL',
+      'RAPPIDEX_INTEGRATION_SECRET',
+      'IFOOD_PDV_ENABLED',
+      'ONESIGNAL_REST_API_KEY',
+    ])
+      delete process.env[key];
+    const mod = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+        MongooseModule.forRoot(uri, { dbName: 'courier_test_' + randomUUID().replaceAll('-', '') }),
+        CourierModule,
+        require('../dist/catalog/catalog.module').CatalogModule,
+      ],
+    }).compile();
+    app = mod.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }));
+    await app.listen(0, '127.0.0.1');
+    url = await app.getUrl();
+    db = app.get(getConnectionToken());
+    await Promise.all(Object.values(db.models).map((m) => m.init()));
+    api = app.get(CourierService);
+    api.onModuleDestroy();
+    controller = app.get(OrdersService);
+    [a, b] = await db.model('Restaurant').create([
+      { name: 'A', slug: 'a', city: 'Belém', state: 'PA', address: 'Praça 1', open: true },
+      { name: 'B', slug: 'b' },
+    ]);
+    owner = (await sign('RESTAURANT_ADMIN', a.id)).token;
+    other = (await sign('RESTAURANT_ADMIN', b.id)).token;
+    staff = (await sign('EMPLOYEE', a.id)).token;
+    admin = (await sign('SUPER_ADMIN')).token;
+    customer = await sign('CUSTOMER');
+    const restaurantId = a._id;
+    const category = await db.model('Category').create({ restaurantId, name: 'Food' });
+    product = await db
+      .model('Product')
+      .create({ restaurantId, categoryId: category._id, name: 'Food', price: 30 });
+    const openingHours = Array.from({ length: 7 }, (_, dayOfWeek) => ({
+      dayOfWeek,
+      isOpen: true,
+      periods: [
+        { openTime: '00:00', closeTime: '12:00' },
+        { openTime: '12:00', closeTime: '00:00' },
+      ],
+    }));
+    await db.model('RestaurantSettings').create({ restaurantId, openingHours, deliveryEnabled: true });
+    await db.model('Payment').create({ restaurantId, name: 'Pix', method: 'PIX' });
+    await db
+      .model('DeliveryZone')
+      .create({ restaurantId, coverageType: 'ALL', name: 'Cidade', fee: 10, feeCents: 1000 });
+    await call('/couriers/admin/' + a.id, admin, { kind: 'store', enabled: true }, 'PATCH');
+    await setup();
+    A = await make('Alpha');
+    B = await make('Beta');
+  });
+  after(async () => {
+    try {
+      if (db) await db.dropDatabase();
+    } finally {
+      await app?.close();
+    }
+  });
+  async function ready(source, fulfillment = 'DELIVERY') {
+    const payload = {
+      customerName: 'Customer',
+      phone: '91988881111',
+      address: {
+        zipCode: '66000000',
+        street: 'Rua secreta',
+        number: '42',
+        neighborhood: 'Centro',
+        city: 'Belém',
+        state: 'PA',
+      },
+      fulfillment,
+      paymentMethod: 'PIX',
+      items: [{ productId: product.id, quantity: 1 }],
+    };
+    const path = '/restaurants/' + a.id + '/orders';
+    const order =
+      source === 'AI'
+        ? await controller.create(a.id, payload, undefined, 'wa-ai:' + randomUUID(), 'AI')
+        : await call(
+            path + (source === 'POS' ? '/manual' : ''),
+            source === 'POS' ? owner : customer.token,
+            payload,
+            'POST',
+            201,
+            { 'idempotency-key': randomUUID() },
+          );
+    const oid = String(order._id);
+    for (const status of ['ACCEPTED', 'PREPARING', 'READY'])
+      await call(path + '/' + oid + '/status', owner, { status }, 'PATCH');
+    await api.tick();
+    return oid;
+  }
+  test('employee restrictions, tenant, no PII before acceptance, WEB and AI, races, snapshots and payment', async () => {
+    for (const path of [
+      '/employee/orders',
+      '/restaurants/me/users',
+      '/restaurants/' + a.id + '/orders',
+      '/couriers/admin',
+      '/restaurants/me/catalog/products',
+    ])
+      await call(path, A.token, undefined, 'GET', 403);
+    await call('/couriers', staff, undefined, 'GET', 403);
+    const first = await ready('WEB'),
+      second = await ready('AI');
+    const free = await list(A.token);
+    assert.equal(free.jobs.length, 2);
+    assert.doesNotMatch(JSON.stringify(free), /Rua secreta|91988881111|Beta/);
+    assert.equal((await list(other)).jobs.length, 0);
+    const job = free.jobs.find((j) => j.id === first);
+    await command(other, job, 'ASSIGN', { driver: A.id }, 409);
+    const race = await Promise.all([A, B].map((u) => command(u.token, job, 'ACCEPT', {}, 0)));
+    assert.deepEqual(race.map((x) => x.status).sort(), [201, 409]);
+    const winner = race[0].status === 201 ? A : B;
+    const mine = async () => (await list(winner.token)).jobs.find((j) => j.id === first);
+    assert.match((await mine()).destination.address, /Rua secreta/);
+    await command(
+      winner.token,
+      free.jobs.find((j) => j.id === second),
+      'ACCEPT',
+      {},
+      409,
+    );
+    await command(winner.token, await mine(), 'DONE', {}, 409);
+    await setup('MANUAL');
+    assert.equal((await list(owner)).jobs.length, 1);
+    await call('/restaurants/me/users/' + winner.id, owner, { courier: { ...profile, fixed: 10000 } }, 'PATCH');
+    for (const step of ['PICKED', 'OUT', 'ARRIVED']) await command(winner.token, await mine(), step);
+    await command(winner.token, await mine(), 'DONE', { code: 'invalid' }, 409);
+    const code = (await call('/customer/orders', customer.token)).find((j) => j._id === first).deliveryCode;
+    const finish = await mine();
+    await command(winner.token, finish, 'DONE', { code });
+    await command(winner.token, finish, 'DONE', { code }, 409);
+    const summary = await list(owner);
+    assert.equal(summary.gains.amount, 5400);
+    assert.equal(summary.stats.fees, 1000);
+    const pay = '/couriers/payments/' + summary.entries[0]._id;
+    await call(pay, other, {}, 'POST', 409);
+    await call(pay, owner, {});
+    await call(pay, owner, {}, 'POST', 409);
+    assert.ok((await list(winner.token)).alerts.length);
+    await setup('OWN', false);
+    assert.equal((await list(owner)).jobs.find((j) => j.id === second).stage, 'WAITING');
+  });
+  test('manual sale, release, assignment, reassignment, cancellation and pickup exclusion', async () => {
+    await setup('OWN', false);
+    const key = await ready('POS');
+    await ready('WEB', 'PICKUP');
+    const current = async () => (await list(owner)).jobs.find((j) => j.id === key);
+    assert.equal((await current()).source, 'POS');
+    await command(owner, await current(), 'RELEASE');
+    await command(owner, await current(), 'ASSIGN', { driver: A.id });
+    await command(owner, await current(), 'ASSIGN', { driver: B.id });
+    await call('/restaurants/' + a.id + '/orders/' + key + '/status', owner, { status: 'CANCELLED' }, 'PATCH');
+    await api.tick();
+    assert.equal((await current()).stage, 'CANCELLED');
+    assert.equal((await list(owner)).entries.length, 2);
+    assert.equal(await db.collection('courier_jobs').countDocuments(), 3);
+  });
+  test('simultaneous shops, courier capacity, incidents, delay and duplicate daily rate', async () => {
+    await setup();
+    await call('/couriers/admin/' + b.id, admin, { kind: 'store', enabled: true }, 'PATCH');
+    await call(
+      '/couriers/config',
+      other,
+      { mode: 'OWN', autoRelease: true, delayMinutes: 10, requireCode: false },
+      'PATCH',
+    );
+    const outsider = await db
+      .model('User')
+      .create({
+        name: 'Other',
+        email: randomUUID() + '@example.test',
+        passwordHash: 'test',
+        role: 'EMPLOYEE',
+        restaurantId: b._id,
+        employeePosition: 'COURIER',
+        courier: profile,
+        courierAvailable: true,
+      });
+    const otherToken = app.get(JwtService).sign({ sub: outsider.id, role: 'EMPLOYEE', restaurantId: b.id });
+    const newOrder = (r, n) => ({
+      restaurantId: r,
+      orderNumber: n,
+      status: 'READY',
+      customerName: 'Teste',
+      phone: '91999999999',
+      fulfillment: 'DELIVERY',
+      subtotal: 10,
+      subtotalCents: 1000,
+      total: 10,
+      totalCents: 1000,
+      paymentMethod: 'PIX',
+      items: [],
+      address: { neighborhood: 'Test' },
+      rappidexSyncStatus: 'OWN',
+      courierDue: new Date(),
+    });
+    const docs = await db
+      .model('Order')
+      .create([newOrder(a._id, 'mine1'), newOrder(a._id, 'mine2'), newOrder(b._id, 'theirs')]);
+    await api.tick();
+    const mine = (await list(A.token)).jobs.filter((j) => j.number.startsWith('mine'));
+    const theirs = await list(otherToken);
+    assert.equal(theirs.jobs.length, 1);
+    assert.equal(theirs.jobs[0].number, 'theirs');
+    assert.equal(theirs.alerts.length, 1);
+    assert(!JSON.stringify(theirs).includes('mine1'));
+    await command(A.token, theirs.jobs[0], 'ACCEPT', {}, 409);
+    const race = await Promise.all(mine.map((j) => command(A.token, j, 'ACCEPT', {}, 0)));
+    assert.deepEqual(race.map((r) => r.status).sort(), [201, 409]);
+    const won = docs.find((d) => d.id === mine[race.findIndex((r) => r.status === 201)].id);
+    const task = async () => (await list(A.token)).jobs.find((j) => j.id === won.id);
+    await command(A.token, await task(), 'ISSUE', { message: 'Portão fechado' });
+    await db.collection('courier_jobs').updateOne({ _id: won._id }, { $set: { delayAt: new Date(0) } });
+    await api.tick();
+    await api.tick();
+    assert.equal((await task()).late, true);
+    const audit = await call('/couriers/jobs/' + won.id + '/history', owner);
+    assert.equal(audit.filter((e) => e.action === 'LATE').length, 1);
+    assert.equal(audit.filter((e) => e.action === 'ISSUE').length, 1);
+    await call(
+      '/restaurants/' + a.id + '/orders/' + won.id + '/status',
+      owner,
+      { status: 'COMPLETED' },
+      'PATCH',
+      409,
+    );
+    await command(A.token, await task(), 'PICKED');
+    await command(owner, await task(), 'ASSIGN', { driver: B.id }, 409);
+    await call(
+      '/restaurants/' + a.id + '/orders/' + won.id + '/status',
+      owner,
+      { status: 'CANCELLED' },
+      'PATCH',
+      409,
+    );
+    for (const step of ['OUT', 'ARRIVED']) await command(A.token, await task(), step);
+    const code = (await db.model('Order').findById(won.id).select('+deliveryCode')).deliveryCode;
+    await command(A.token, await task(), 'DONE', { code });
+    assert.equal(
+      await db
+        .collection('courier_earnings')
+        .countDocuments({ driver: new (require('mongoose').Types.ObjectId)(A.id), type: 'DAILY' }),
+      1,
+    );
+    assert.equal((await list(otherToken)).alerts.length, 1);
+  });
+  test('Rappidex handoff waits for the matching receipt even when the cancellation webhook arrives first', async () => {
+    const service = app.get(require('../dist/integrations/rappidex.service').RappidexIntegrationService);
+    const restaurantId = a._id;
+    const base = {
+      restaurantId,
+      status: 'READY',
+      customerName: 'Teste',
+      phone: '91999999999',
+      fulfillment: 'DELIVERY',
+      subtotal: 10,
+      subtotalCents: 1000,
+      total: 10,
+      totalCents: 1000,
+      paymentMethod: 'PIX',
+      items: [],
+      rappidexStatus: 'PENDENTE',
+      rappidexSyncStatus: 'SYNCED',
+      courierDue: new Date(),
+    };
+    const deliveryId = randomUUID();
+    const [local, assigned, uncertain] = await db.model('Order').create([
+      { ...base, rappidexDeliveryId: deliveryId },
+      { ...base, rappidexStatus: 'ACAMINHO', rappidexDeliveryId: randomUUID() },
+      { ...base, rappidexStatus: undefined, rappidexSyncStatus: 'FAILED', rappidexLastAttemptAt: new Date() },
+    ]);
+    const read = () => db.model('Order').findById(local._id);
+    await api.drain();
+    assert.ok((await read()).rappidexDetachAfter);
+    await service.applyStatusUpdate({ orderId: local.id, deliveryId, status: 'CANCELADO' });
+    assert.equal((await read()).status, 'READY');
+    const original = service.requestDeliveryAction;
+    try {
+      for (const response of [
+        null,
+        { found: false },
+        { found: true, cancelled: true, deliveryId: randomUUID() },
+        { found: true, cancelled: true, deliveryId },
+      ]) {
+        service.requestDeliveryAction = async () => {
+          if (!response) throw new Error('offline');
+          return response;
+        };
+        await db.model('Order').updateOne({ _id: local._id }, { $set: { rappidexDetachAfter: new Date(0) } });
+        await api.tick();
+        const transferred = response?.deliveryId === deliveryId;
+        assert.equal((await read()).rappidexSyncStatus, transferred ? 'OWN' : 'SYNCED');
+        assert.equal(
+          await db
+            .collection('courier_jobs')
+            .countDocuments({ _id: { $in: [local._id, assigned._id, uncertain._id] } }),
+          transferred ? 1 : 0,
+        );
+      }
+    } finally {
+      service.requestDeliveryAction = original;
+    }
+    assert.ok((await service.applyStatusUpdate({ orderId: local.id, deliveryId, status: 'CANCELADO' })).stale);
+    assert.equal((await read()).status, 'READY');
+  });
+  test('iFood excludes tests, external logistics and uncertain links', async () => {
+    Object.assign(process.env, {
+      IFOOD_PDV_ENABLED: 'true',
+      IFOOD_CLIENT_ID: 'test',
+      IFOOD_CLIENT_SECRET: 'test',
+      IFOOD_EVENT_MODE: 'webhook',
+    });
+    const merchantId = randomUUID();
+    await db
+      .model('Restaurant')
+      .updateOne(
+        { _id: a._id },
+        {
+          $set: {
+            ifoodWidgetMerchantId: merchantId,
+            ifoodManagedMerchantId: merchantId,
+            ifoodPdvSince: new Date(0),
+          },
+        },
+      );
+    for (const extra of [
+      { rappidexNoLink: true },
+      {},
+      { test: true, rappidexNoLink: true },
+      { deliveredBy: 'IFOOD', rappidexNoLink: true },
+      { rappidexNoLink: true, destination: { address: 'Rua', requiresExternalCode: true } },
+      { rappidexNoLink: true, destination: {} },
+      { rappidexDeliveryId: randomUUID() },
+      { rappidexSyncAfter: new Date() },
+      { rappidexStatus: 'DESVINCULADO', rappidexDeliveryId: randomUUID() },
+    ]) {
+      await db
+        .model('IfoodOrder')
+        .create({
+          restaurantId: a._id,
+          merchantId,
+          orderId: randomUUID(),
+          eventId: randomUUID(),
+          displayId: '123',
+          placedAt: new Date(),
+          eventAt: new Date(),
+          status: statuses.READY_TO_PICKUP,
+          orderType: 'DELIVERY',
+          deliveredBy: 'MERCHANT',
+          totalCents: 2000,
+          items: [],
+          destination: { address: 'Rua' },
+          acceptedInMenuFlow: true,
+          readyInMenuFlow: true,
+          courierDue: new Date(),
+          ...extra,
+        });
+    }
+    await api.tick();
+    const initialCount = (await list(owner)).entries.length;
+    const group = (await list(owner)).jobs.filter((j) => j.source === 'IFOOD');
+    assert.equal(group.length, 2);
+    assert.equal(await db.model('IfoodOrder').countDocuments({
+      restaurantId: a._id,
+      logisticsError: { $in: ['Validar código no Gestor iFood', 'Endereço indisponível no iFood'] },
+    }), 2);
+    assert.equal((await list(owner)).entries.length, initialCount);
+    const selected = group[0];
+    await command(owner, selected, 'ASSIGN', { driver: A.id });
+    const mine = async () => (await list(A.token)).jobs.find((j) => j.id === selected.id);
+    // No API imitation. Start from a persisted pickup and exercise the state
+    // barrier before and after persisted official event states.
+    const oid = new (require('mongoose').Types.ObjectId)(selected.id);
+    await db.collection('courier_jobs').updateOne({ _id: oid }, { $set: { stage: 'PICKED' } });
+    const order = db.model('IfoodOrder');
+    await order.updateOne({ _id: oid }, { $set: { courierStage: 'PICKED' } });
+    await command(A.token, await mine(), 'OUT', {}, 409);
+    await order.updateOne({ _id: oid }, { $set: { status: statuses.DISPATCHED, courierDue: new Date() } });
+    await api.tick();
+    for (const stage of ['OUT', 'ARRIVED', 'DONE']) await command(A.token, await mine(), stage);
+    assert.equal((await mine()).stage, 'VERIFYING');
+    assert.equal((await list(owner)).entries.length, initialCount);
+    for (let n = 0; n < 2; n++) {
+      await order.updateOne({ _id: oid }, { $set: { status: statuses.CONCLUDED, courierDue: new Date() } });
+      await api.tick();
+      assert.equal((await mine()).stage, 'DONE');
+      assert.equal(await db.collection('courier_earnings').countDocuments({ job: oid, type: 'RIDE' }), 1);
+      assert.equal((await list(owner)).entries.length, initialCount + 1);
+    }
+  });
+  test('plan and store controls, reports and isolated notifications', async () => {
+    const plan = await db
+      .model('BillingPlan')
+      .create({
+        name: 'Teste',
+        active: true,
+        isDefault: true,
+        tiers: [{ minRevenueCents: 0, maxRevenueCents: null, amountCents: 3000 }],
+      });
+    const access = (kind, key, enabled) => call('/couriers/admin/' + key, admin, { kind, enabled }, 'PATCH');
+    await access('plan', plan.id, true);
+    await access('store', a.id, null);
+    assert.equal((await list(owner)).config.enabled, true);
+    await access('plan', plan.id, false);
+    assert.equal((await list(owner)).config.enabled, false);
+    assert.equal((await list(other)).alerts.length, 0);
+    await access('store', a.id, true);
+    const { start, end } = await list(A.token);
+    const pdf = await fetch(url + '/couriers/report?start=' + start + '&end=' + end + '&driver=' + B.id, {
+      headers: { Authorization: 'Bearer ' + A.token },
+    });
+    assert.equal(pdf.status, 200);
+    assert.equal(pdf.headers.get('content-type'), 'application/pdf');
+    assert.equal(
+      Buffer.from(await pdf.arrayBuffer())
+        .subarray(0, 4)
+        .toString(),
+      '%PDF',
+    );
+    await call('/couriers/admin/' + a.id, A.token, { kind: 'store', enabled: false }, 'PATCH', 403);
+    assert.ok((await call('/couriers/admin', admin)).shops.length >= 2);
+  });
+});

@@ -8,6 +8,15 @@ export function homologationMerchants() {
 export function isHomologationOrder(order: { test?: boolean; merchantId?: string }) {
   return order.test === true || (!!order.merchantId && homologationMerchants().includes(order.merchantId.toLowerCase()));
 }
+// Only for stores independently verified as never using the Rappidex transport.
+// Missing transport credentials alone never prove that delivery is unclaimed.
+export function standaloneIntake(order: { merchantId: string; test?: boolean }) {
+  if (isHomologationOrder(order) || process.env.RAPPIDEX_API_URL?.trim() ||
+      process.env.RAPPIDEX_INTEGRATION_SECRET?.trim()) return false;
+  return String(process.env.IFOOD_STANDALONE_MERCHANT_IDS || '').split(',')
+    .some(id => id.trim().toLowerCase() === order.merchantId.toLowerCase() &&
+      /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(order.merchantId));
+}
 export function hasRappidexTransport() {
   return !!process.env.RAPPIDEX_API_URL?.trim() && !!process.env.RAPPIDEX_INTEGRATION_SECRET?.trim();
 }

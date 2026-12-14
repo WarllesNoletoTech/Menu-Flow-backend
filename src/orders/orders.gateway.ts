@@ -32,11 +32,19 @@ export class OrdersGateway implements OnGatewayConnection {
       await client.join(`user:${user.id}`);
       if (user.role === Role.RESTAURANT_ADMIN && user.restaurantId) await client.join(`merchant:${user.restaurantId}`);
       if (user.role === Role.SUPER_ADMIN) await client.join('role:SUPER_ADMIN');
-      if ((user.role === Role.RESTAURANT_ADMIN || user.role === Role.EMPLOYEE) && user.restaurantId) await client.join(`restaurant:${user.restaurantId}`);
+      if ((user.role === Role.RESTAURANT_ADMIN || (user.role === Role.EMPLOYEE && user.employeePosition!=='COURIER')) && user.restaurantId) await client.join(`restaurant:${user.restaurantId}`);
     } catch { client.disconnect(true); }
   }
 
   // Only the linked merchant and platform administrators need to reload. Never broadcast order details.
+  courierTrackingChanged(customerId:string){
+    this.server?.to('user:'+customerId).emit('order.updated',{});
+  }
+  courierChanged(restaurantId:string,users:string[]) {
+    this.server?.to('merchant:'+restaurantId).emit('courier.updated',{});
+    for(const id of users) this.server?.to('user:'+id).emit('courier.updated',{});
+  }
+
   notifyIfoodChange(restaurantId: string) {
     this.server?.to(`merchant:${restaurantId}`).emit('order.updated', {});
     this.server?.to('role:SUPER_ADMIN').emit('order.updated', {});

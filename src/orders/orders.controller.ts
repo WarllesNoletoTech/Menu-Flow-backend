@@ -53,9 +53,15 @@ export class OrdersController {
   @Roles(Role.CUSTOMER)
   @Header('Cache-Control', 'no-store, private')
   create(@Param('restaurantId') id: string, @Body() body: CreateOrderDto, @Req() req: { user: { sub: string; role: Role } }, @Headers('idempotency-key') key?: string) {
-    if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|table-qr|table-waiter|legacy-web):/i.test(key)))
+    if (key !== undefined && (!key.trim() || key.length > 128 || /^(?:wa-ai|pos|table-qr|table-waiter|legacy-web):/i.test(key)))
       throw new BadRequestException("Chave de confirmação inválida.");
     return this.orders.create(id, body, req.user.sub, key);
+  }
+
+  @Post('manual') @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN)
+  manual(@Param('restaurantId') id:string,@Body() body:CreateOrderDto,@Headers('idempotency-key') key?:string){
+    if (!key || !/^[a-z0-9-]{12,64}$/i.test(key) || body.fulfillment!=='DELIVERY') throw new BadRequestException('Confira o pedido e sua chave.');
+    return this.orders.create(id,body,undefined,'pos:'+id+':'+key,'POS');
   }
 
   @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}

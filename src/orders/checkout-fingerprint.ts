@@ -12,7 +12,7 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-export function checkoutFingerprint(input: CheckoutInput, source: 'WEB' | 'AI'): string {
+export function checkoutFingerprint(input: CheckoutInput, source: 'WEB' | 'AI' | 'POS'): string {
   const payload = {
     version: 1, source,
     customerName: input.customerName?.trim(), phone: input.phone?.trim(),

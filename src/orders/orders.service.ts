@@ -59,7 +59,7 @@ type CheckoutPricingInput = {
   couponCode?: string;
   items: CheckoutItem[];
 };
-type CheckoutSource = 'WEB' | 'AI';
+type CheckoutSource = 'WEB' | 'AI' | 'POS';
 export type CheckoutInput = CheckoutPricingInput & {
   customerName: string;
   phone: string;
@@ -927,7 +927,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   forCustomer(customerId: string) {
     const uid = this.objectId(customerId, "Cliente inválido.");
     return this.orders
-      .find({ customerId: uid })
+      .find({ customerId: uid }).select("+deliveryCode")
       .populate("restaurantId", "name tradeName slug address mapUrl")
       .sort({ createdAt: -1 })
       .limit(100)
@@ -935,7 +935,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   }
   async publicOrder(orderNumber: string, token: string) {
     const order = await this.orders
-      .findOne({ orderNumber, publicToken: token })
+      .findOne({ orderNumber, publicToken: token }).select("+deliveryCode")
       .populate("restaurantId", "name tradeName slug address mapUrl")
       .lean();
     if (!order) throw new NotFoundException("Pedido não encontrado.");
@@ -985,6 +985,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     reason?: string,
     expectedStatus?: string,
     mongoSession?: ClientSession,
+    courierTransition = false,
   ): Promise<HydratedDocument<Order>> {
     const rid = this.objectId(restaurantId, "Pedido não encontrado.", true);
     const oid = this.objectId(id, "Pedido não encontrado.", true);
@@ -1013,6 +1014,11 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException("Entregue o pedido na mesa antes de concluí-lo.");
     if (order.fulfillment !== "TABLE" && status === "DELIVERED_TO_TABLE")
       throw new ConflictException("Este status é exclusivo de pedidos de mesa.");
+    if (!(courierTransition && mongoSession) && order.fulfillment==='DELIVERY' && order.rappidexSyncStatus==='OWN' &&
+        (['OUT_FOR_DELIVERY','COMPLETED'].includes(status) ||
+         (status==='CANCELLED' && ['PICKED','OUT','ARRIVED'].includes(order.courierStage||''))))
+      throw new ConflictException('Entrega própria em controle do entregador.');
+    if(order.rappidexDetachAfter || order.rappidexSyncStatus==='DETACHED')throw new ConflictException('Aguarde a reconciliação da entrega.');
     const hasRappidexDelivery =
       order.fulfillment === "DELIVERY" && Boolean(order.rappidexDeliveryId);
     // Match the existing UI rule even when a client invokes the endpoint directly:
@@ -1045,6 +1051,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       );
     }
     const now = new Date();
+    if(order.fulfillment==='DELIVERY' && !courierTransition) order.courierDue=now;
     order.status = status;
     if (!Array.isArray(order.statusHistory)) order.statusHistory = [];
     order.statusHistory.push({ status, changedAt: now, changedBy: actor });
@@ -1053,9 +1060,12 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       order.acceptedBy = actor;
       if (order.fulfillment === "DELIVERY" && !order.rappidexDeliveryId &&
           (!order.rappidexSyncStatus || order.rappidexSyncStatus === "WAITING_ACCEPTANCE")) {
-        order.rappidexSyncRequested = true;
-        order.rappidexSyncStatus = "PENDING";
-        order.rappidexSyncNextAttemptAt = now;
+        const store = await this.restaurants?.findById(rid).select('logisticsMode').lean();
+        // Preserve legacy installations that discover the link at acceptance.
+        const mode=store?.logisticsMode ?? 'RAPPIDEX';
+        order.rappidexSyncRequested = mode==='RAPPIDEX';
+        order.rappidexSyncStatus = mode==='RAPPIDEX' ? 'PENDING' : mode;
+        if(order.rappidexSyncRequested) order.rappidexSyncNextAttemptAt=now;
       }
       if (order.fulfillment !== "TABLE" && this.printer) order.printerAutoPending = true;
     }
@@ -1132,7 +1142,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       try { await this.printer.flushDigitalOrder(rid.toHexString(), order._id.toString()); }
       catch (error) { new Logger(OrdersService.name).warn(`Falha ao enfileirar impressão automática do pedido ${order._id.toString()}: ${error instanceof Error ? error.name : "erro"}`); }
     }
-    this.rappidex?.handleOrderStatusChange(order._id.toString(), status);
+    if(!['OWN','MANUAL'].includes(order.rappidexSyncStatus||'')) this.rappidex?.handleOrderStatusChange(order._id.toString(), status);
   }
   async cancelByCustomer(customerId: string, id: string, reason?: string) {
     const orderId = this.objectId(id, "Pedido não encontrado.", true);

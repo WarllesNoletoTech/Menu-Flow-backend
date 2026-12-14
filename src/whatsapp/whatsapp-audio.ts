@@ -4,7 +4,7 @@ export const MAX_AUDIO_SECONDS = 120;
 export const AUDIO_MODEL = 'gpt-transcribe';
 const safeCode=(v:unknown):string|undefined=>typeof v==='string'&&/^[a-zA-Z0-9_.-]{1,80}$/.test(v)&&!/^sk[-_]/i.test(v)?v:undefined;
 export class VoiceError extends Error { constructor(public readonly code:string,public readonly providerCode?:string,public readonly param?:string,public readonly requestId?:string,public readonly reason?:string){super(code);} }
-export function safeVoiceError(e:unknown):{code:string;providerCode?:string;param?:string;requestId?:string;reason?:string}{return e instanceof VoiceError?{code:e.code,providerCode:e.providerCode,param:e.param,requestId:e.requestId,reason:e.reason}:{code:e instanceof Error&&['TimeoutError','AbortError'].includes(e.name)?'audio_timeout':'transcription_unavailable'};}
+export function safeVoiceError(e:unknown):{code:string;providerCode?:string;param?:string;requestId?:string;reason?:string}{return e instanceof VoiceError?{code:e.code,providerCode:e.providerCode,param:e.param,requestId:e.requestId,...(e.reason?{reason:e.reason}:{})}:{code:e instanceof Error&&['TimeoutError','AbortError'].includes(e.name)?'audio_timeout':'transcription_unavailable'};}
 const invalidOgg=(reason:string):never=>{throw new VoiceError('invalid_ogg',undefined,undefined,undefined,reason);};
 // Keep provider failures distinguishable without logging credentials or raw provider text.
 async function audioStage<T>(stage:string,work:()=>Promise<T>):Promise<T>{
@@ -73,7 +73,7 @@ export async function downloadVoice(mediaId:string,phoneNumberId:string,version:
  catch(e){const failure=safeVoiceError(e);const code=failure.code;
   // A Meta media copy may be incomplete momentarily. Re-fetch once before any paid transcription.
   // Never retry unsupported formats, structurally invalid pages, or a paid OpenAI request.
-  const incomplete=code==='invalid_ogg'&&['media_size_mismatch','truncated_page_header','truncated_segment_table','truncated_page_body','missing_eos'].includes(failure.reason||'');
+  const incomplete=code==='invalid_ogg'&&['media_size_mismatch','truncated_segment_table','truncated_page_body','missing_eos'].includes(failure.reason||'');
   const retryable=incomplete||/^meta_(?:media|download)_(?:429|5\d\d)$/.test(code)||code==='meta_download_404'||code==='audio_timeout'||/^meta_(?:media|download)_(?:network|timeout)$/.test(code)||e instanceof TypeError;
   if(!retryable||deadline.aborted)throw e;
   return downloadVoiceOnce(mediaId,phoneNumberId,version,token,fetcher,deadline);

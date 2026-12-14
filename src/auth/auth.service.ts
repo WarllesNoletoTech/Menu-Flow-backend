@@ -31,7 +31,7 @@ export class AuthService implements OnModuleInit {
     this.logger.log('Initial SUPER_ADMIN created from development environment configuration.');
   }
   async bootstrap(name: string, email: string, password: string) { if (this.config.get<string>('NODE_ENV') === 'production') throw new ForbiddenException('Bootstrap is disabled in production. Use the administrative creation script.'); if (await this.users.exists({})) throw new ConflictException('Bootstrap is only available before the first user'); return this.create(name, email, password, Role.SUPER_ADMIN); }
-  async create(name: string, email: string, password: string, role: Role, restaurantId?: string, phone?: string, reportWhatsapp?: string, employeePosition?: string, permissions?: string[]) {
+  async create(name: string, email: string, password: string, role: Role, restaurantId?: string, phone?: string, reportWhatsapp?: string, employeePosition?: string, permissions?: string[], courier?: import('../couriers/policy').CourierProfile, active=true) {
     email = email.trim().toLowerCase();
     const requiresRestaurant = role === Role.RESTAURANT_ADMIN || role === Role.EMPLOYEE;
     const normalizedReportWhatsapp = role === Role.RESTAURANT_ADMIN ? normalizeReportWhatsapp(reportWhatsapp) : undefined;
@@ -45,7 +45,7 @@ export class AuthService implements OnModuleInit {
       throw new ConflictException('Este estabelecimento já possui um lojista responsável.');
     }
     if (await this.users.exists({ email })) throw new ConflictException('Email already exists');
-    const user = await this.users.create({ name, email, phone, reportWhatsapp: normalizedReportWhatsapp, passwordHash: await bcrypt.hash(password, 12), role, restaurantId: normalizedRestaurantId, active: true, ...(role === Role.EMPLOYEE ? { employeePosition: employeePosition || 'OTHER', permissions: permissions ?? [] } : {}) });
+    const user = await this.users.create({ name, email, phone, reportWhatsapp: normalizedReportWhatsapp, passwordHash: await bcrypt.hash(password, 12), role, restaurantId: normalizedRestaurantId, active, ...(role === Role.EMPLOYEE ? { employeePosition: employeePosition || 'OTHER', ...(employeePosition==='COURIER'?{courier,permissions:[],courierAvailable:false}:{permissions: permissions ?? []}) } : {}) });
     return { id: user.id, name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, restaurantId: user.restaurantId?.toString(), employeePosition: user.employeePosition, permissions: user.permissions ?? [] };
   }
   async registerCustomer(name: string, email: string, password: string, phone: string) { await this.create(name, email, password, Role.CUSTOMER, undefined, phone); return this.login(email, password); }

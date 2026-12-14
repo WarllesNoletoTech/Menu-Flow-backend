@@ -2,7 +2,7 @@ import { Body, Controller, Get, Patch, Post, Req, UseGuards } from '@nestjs/comm
 import { Throttle } from '@nestjs/throttler';
 import { IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
 import { AuthService } from './auth.service';
-import { JwtGuard } from './jwt.guard';
+import { CourierAccess, JwtGuard } from './jwt.guard';
 
 class CredentialsDto {
   @IsEmail() email!: string;
@@ -38,6 +38,7 @@ export class AuthController {
     return this.auth.registerCustomer(body.name, body.email, body.password, body.phone);
   }
 
+  @CourierAccess()
   @Get('me')
   @UseGuards(JwtGuard)
   me(@Req() request: { user: { sub: string } }) {

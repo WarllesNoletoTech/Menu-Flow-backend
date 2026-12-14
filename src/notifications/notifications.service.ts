@@ -301,6 +301,13 @@ export class NotificationsService implements OnModuleInit {
     }), true, false);
   }
 
+  async notifyCourierEvent(restaurantId:string, recipients:string[], merchant:boolean, text:string, key:string, offer=false){
+    const users=await this.users.find({restaurantId:this.objectId(restaurantId),active:true,deletedAt:null,
+      ...(merchant?{role:Role.RESTAURANT_ADMIN}:{role:Role.EMPLOYEE,employeePosition:'COURIER',_id:{$in:recipients},...(offer?{courierAvailable:true,$expr:{$lt:[{$size:{$ifNull:['$courierJobs',[]]}},'$courier.limit']}}:{})})}).lean();
+    return this.sendToUsers(users,'orderStatus',()=>({title:'Menu Flow • Entregas',body:text,tag:key,
+      url:merchant?'/empresa/entregadores':'/entregador'}),true,false,key);
+  }
+
   async notifyMerchantOperationalAlert(restaurantId: string, stock: number, due: number, day: string, campaigns = 0) {
     const rid = this.objectId(restaurantId);
     const users = await this.users.find({ restaurantId: rid, role: Role.RESTAURANT_ADMIN, active: true, deletedAt: null }).lean();

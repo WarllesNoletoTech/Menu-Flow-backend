@@ -197,6 +197,9 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (order.fulfillment !== 'DELIVERY') {
       throw new ConflictException('Pedido de retirada não possui entrega Rappidex.');
     }
+    if(order.rappidexDetachedId && order.rappidexDetachedId===event.deliveryId)
+      return {ok:true,stale:true,orderId:event.orderId};
+    if (['OWN','MANUAL','DETACHED'].includes(order.rappidexSyncStatus||'')) throw new ConflictException('Este pedido não pertence à Rappidex.');
     if (!event.deliveryId?.trim() || !Object.hasOwn(RAPPIDEX_STATUS_LABELS, event.status)) {
       throw new ConflictException('Evento de entrega inválido.');
     }
@@ -209,6 +212,10 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       throw new ConflictException('A entrega Rappidex informada não corresponde a este pedido.');
     }
 
+    // The cancellation webhook can beat the response to a logistics-only
+    // cancellation. The exact receipt, not the webhook, authorizes transfer.
+    if(order.rappidexDetachAfter && event.status==='CANCELADO' && order.rappidexDeliveryId===event.deliveryId)
+      return {ok:true,stale:true,orderId:event.orderId};
     if (event.eventId && order.rappidexLastEventId === event.eventId) {
       // Resume enqueue if the webhook was committed before a transient queue failure.
       if (order.rappidexArrivalAt) await this.arrivalNotices?.enqueue(order);
@@ -281,6 +288,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       };
     }
 
+    if(RAPPIDEX_ASSIGNED_STATUSES.has(event.status)||event.status==='FINALIZADO')order.rappidexDetachAfter=undefined;
     order.rappidexDeliveryId = event.deliveryId;
     order.rappidexStatus = event.status;
     if (event.status === 'CHEGOU_DESTINO' && !order.rappidexArrivalAt) order.rappidexArrivalAt = effectiveDate;
@@ -464,7 +472,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       });
 
       if (response?.accepted === false) {
-        const reason = String(response.reason || 'NOT_LINKED').trim() || 'NOT_LINKED';
+        const reason = String(response.reason || 'REFUSED').trim() || 'REFUSED';
         await this.orders.updateOne(
           { _id: order._id, rappidexSyncStatus: { $ne: 'CANCELLED' }, rappidexCancelRequested: { $ne: true }, rappidexDeliveryId: { $in: [null, ''] } },
           {
@@ -472,7 +480,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
               rappidexSyncRequested: false,
               rappidexReleaseRequested: false,
               rappidexCancelRequested: false,
-              rappidexSyncStatus: reason,
+              rappidexSyncStatus: ['OWN','MANUAL','DETACHED','WAITING_ACCEPTANCE','PENDING'].includes(reason)?'REFUSED':reason,
+              courierDue:new Date(),
               rappidexSyncError: response.message || '',
               rappidexLastUpdateAt: new Date(),
             },
@@ -499,7 +508,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
               response?.delivery?.status ||
               'Aguardando liberação',
             rappidexSyncedAt: new Date(),
-            rappidexSyncStatus: 'SYNCED',
+            rappidexSyncStatus: 'SYNCED',courierDue:new Date(),
             rappidexSyncError: '',
           },
         },
@@ -533,12 +542,12 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY') return;
-    if (order.rappidexCancelRequested || ['COMPLETED', 'REJECTED', 'CANCELLED'].includes(order.status)) return;
+    if (order.rappidexDetachAfter || order.rappidexCancelRequested || ['COMPLETED', 'REJECTED', 'CANCELLED'].includes(order.status)) return;
 
     if (!order.rappidexDeliveryId) {
       if (order.rappidexSyncRequested || ['PENDING', 'FAILED'].includes(order.rappidexSyncStatus || '')) {
         await this.orders.updateOne(
-          { _id: order._id },
+          { _id: order._id, rappidexSyncStatus:{$in:['PENDING','FAILED']} },
           { $set: { rappidexReleaseRequested: true } },
         );
         if (order.rappidexSyncRequested) await this.syncOrder(orderId);
@@ -557,7 +566,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     const now = new Date();
     const nextAttemptAt = new Date(now.getTime() + rappidexRetryDelayMs(order.rappidexReleaseAttempts ?? 0));
     const claimed = await this.orders.updateOne(
-      { _id: order._id, rappidexDeliveryId: order.rappidexDeliveryId,
+      { _id: order._id, rappidexDeliveryId: order.rappidexDeliveryId, rappidexDetachAfter:null,
         status: { $in: ['READY', 'OUT_FOR_DELIVERY'] },
         rappidexCancelRequested: { $ne: true },
         rappidexStatus: { $in: [null, 'AGUARDANDO_LIBERACAO'] },
@@ -852,6 +861,33 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       : new Error('A Rappidex não respondeu à operação solicitada.');
   }
 
+  // A local order and a delivery are different records. The partner's
+  // cancel endpoint compares status and empty courier fields atomically.
+  async detachUnassigned(orderId:Types.ObjectId){
+    const lease=new Date(Date.now()+60000);
+    const order=await this.orders.findOneAndUpdate({
+      _id:orderId,rappidexDetachAfter:{$lte:new Date()},rappidexCancelRequested:{$ne:true},
+      status:{$in:['ACCEPTED','PREPARING','READY']},rappidexStatus:{$in:['AGUARDANDO_LIBERACAO','PENDENTE']},
+      rappidexDeliveryId:{$type:'string',$ne:''},
+    },{$set:{rappidexDetachAfter:lease},$inc:{__v:1}},{new:true}).lean();
+    if(!order)return;
+    const key={_id:orderId,restaurantId:order.restaurantId,rappidexDetachAfter:lease,rappidexDeliveryId:order.rappidexDeliveryId,
+      rappidexStatus:{$in:['AGUARDANDO_LIBERACAO','PENDENTE']}};
+    try{
+      const receipt=await this.requestDeliveryAction<RappidexCancelResponse>(order,'cancel');
+      if(receipt.found===true && receipt.locked && this.isDeliveryAssignedStatus(receipt.status)){
+        await this.orders.updateOne(key,{$unset:{rappidexDetachAfter:1},$inc:{__v:1},$set:{rappidexSyncError:'Entrega assumida na Rappidex. Aguardando evento.'}});
+        return;
+      }
+      if(receipt.found!==true||receipt.cancelled!==true||receipt.deliveryId!==order.rappidexDeliveryId||receipt.locked||receipt.finished)throw new Error();
+      await this.orders.updateOne(key,{$set:{rappidexDetachedId:receipt.deliveryId,rappidexSyncStatus:'DETACHED',courierDue:new Date(),
+        rappidexSyncRequested:false,rappidexReleaseRequested:false,rappidexSyncError:''},$inc:{__v:1},
+        $unset:{rappidexDetachAfter:1,rappidexDeliveryId:1,rappidexStatus:1,rappidexStatusLabel:1,rappidexMotoboyName:1,rappidexMotoboyPhone:1}});
+    }catch{
+      await this.orders.updateOne(key,{$set:{rappidexSyncError:'Desvinculação sem confirmação. A entrega permanece na Rappidex.'}});
+    }
+  }
+
   private async retryPending() {
     if (this.retryRunning) return;
     this.retryRunning = true;
@@ -879,7 +915,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         }).select('_id').sort({ rappidexCancelNextAttemptAt: 1, createdAt: 1, _id: 1 }).limit(20).lean(),
         this.orders.find({
           fulfillment: 'DELIVERY', status: { $in: ['READY', 'OUT_FOR_DELIVERY'] },
-          rappidexDeliveryId: { $exists: true, $nin: [null, ''] },
+          rappidexDetachAfter:null, rappidexDeliveryId: { $exists: true, $nin: [null, ''] },
           rappidexCancelRequested: { $ne: true },
           $and: [
             { $or: [{ rappidexReleaseRequested: true }, { status: 'READY', rappidexStatus: 'AGUARDANDO_LIBERACAO' }] },
@@ -930,7 +966,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     try {
       const response = await fetch(`${base}${path}`, {
         ...init,
-        signal: controller.signal,
+        redirect:'error',signal: controller.signal,
         headers: {
           'content-type': 'application/json',
           Authorization: `Bearer ${secret}`,

@@ -25,9 +25,10 @@ export class RappidexArrivalNoticeService {
   ) {}
 
   async enqueue(order: Order & { _id: unknown }, now = Date.now()): Promise<void> {
-    const at = order.rappidexArrivalAt?.getTime();
+    const own=order.courierStage==='ARRIVED' && order.rappidexSyncStatus==='OWN';
+    const at = own ? now : order.rappidexArrivalAt?.getTime();
     if (order.fulfillment !== 'DELIVERY' || order.status !== 'OUT_FOR_DELIVERY' ||
-        !['CHEGOU_DESTINO', 'AGUARDANDO_CODIGO'].includes(order.rappidexStatus || '') ||
+        (!own && !['CHEGOU_DESTINO', 'AGUARDANDO_CODIGO'].includes(order.rappidexStatus || '')) ||
         at === undefined || !Number.isFinite(at) || at > now + 300_000 || now - at >= ARRIVAL_NOTICE_MAX_AGE_MS) return;
     const phone = arrivalRecipient(order.phone);
     if (!phone) return;
@@ -44,7 +45,7 @@ export class RappidexArrivalNoticeService {
       ...(order.checkoutSource === 'AI' ? { _id: aiConversation } : {}),
     }).lean();
     if (!conversation || !withinWindow(conversation.lastIncomingAt, now)) return;
-    const key = `rappidex-arrival:${String(order._id)}`;
+    const key = `${own?'own':'rappidex'}-arrival:${String(order._id)}`;
     const number = order.orderNumber ? ` #${order.orderNumber.replace(/^#/, '')}` : '';
     const text = `🛵 Seu entregador chegou!\n\nO motoboy responsável pelo pedido${number} já está no endereço informado. Por favor, prepare-se para receber seu pedido. 😊`;
     try {

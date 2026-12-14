@@ -33,6 +33,6 @@ import { RestaurantsService } from './restaurants.service';
   ])],
   controllers: [IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
   providers: [RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
-  exports: [RestaurantsService],
+  exports: [RestaurantsService,IfoodOrders],
 })
 export class RestaurantsModule {}

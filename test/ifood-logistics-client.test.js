@@ -46,3 +46,32 @@ test('429 honors Retry-After instead of issuing another command',async t=>{
   await assert.rejects(client.action(id,'dispatch'),e=>e instanceof LogisticsHttpError&&e.status===429);
   assert.equal(calls,2);
 });
+
+test('Logistics event polling filters the configured merchants and excludes store heartbeat',async t=>{
+  const prior=global.fetch,env={...process.env};
+  process.env.IFOOD_LOGISTICS_CLIENT_ID='id';process.env.IFOOD_LOGISTICS_CLIENT_SECRET='secret';
+  t.after(()=>{global.fetch=prior;for(const k of ['IFOOD_LOGISTICS_CLIENT_ID','IFOOD_LOGISTICS_CLIENT_SECRET']){
+    if(env[k]===undefined)delete process.env[k];else process.env[k]=env[k];}});
+  const merchant='9c964c28-c833-44bb-9457-9b9accca3a6c';
+  const event={id,merchantId:merchant,fullCode:'CONFIRMED'};
+  const calls=[];
+  global.fetch=async (url,init)=>{
+    calls.push({url,init});
+    if(url.endsWith('/oauth/token'))return response({accessToken:'token',expiresIn:3600});
+    if(url.includes('events:polling')){
+      assert.equal(new URL(url).searchParams.get('excludeHeartbeat'),'true');
+      assert.equal(init.headers['x-polling-merchants'],merchant);
+      assert.equal(init.headers.Authorization,'Bearer token');
+      return response([event]);
+    }
+    assert.ok(url.endsWith('/events/acknowledgment'));
+    assert.deepEqual(JSON.parse(init.body),[{id}]);
+    return response(null,202);
+  };
+  const client=new IfoodLogisticsClient();
+  assert.deepEqual(await client.poll([]),[]);
+  assert.equal(calls.length,0);
+  assert.deepEqual(await client.poll([merchant]),[event]);
+  await client.acknowledge([id]);
+  assert.equal(calls.length,3);
+});

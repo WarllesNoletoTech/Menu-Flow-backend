@@ -658,9 +658,13 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     await sync.tick();
     const detached = await gestorRow();
     assert.equal(detached.rappidexStatus,'DESVINCULADO');
-    assert.deepEqual(detached.actions,['dispatch','requestCancellation']);
+    // With automatic routing enabled, a remote detach is not permission for
+    // the PDV to bypass the courier pickup. Only official external movement
+    // or the authorized courier can advance the order.
+    assert.deepEqual(detached.actions,['requestCancellation']);
     assert.equal((await orders.findOne({orderId:gestor})).rappidexSyncAfter,undefined);
-    await pdv.submit({sub:String(b._id),restaurantId:b.id},gestor,{eventId:detached.eventId,action:'dispatch'});
+    await assert.rejects(()=>pdv.submit({sub:String(b._id),restaurantId:b.id},gestor,{eventId:detached.eventId,action:'dispatch'}),
+      error=>error?.getStatus?.()===409);
     await receive('DISPATCHED',gestor);
     await sync.tick();
     assert.equal((await orders.findOne({orderId:gestor})).rappidexStatus,'DESVINCULADO');

@@ -10,7 +10,7 @@ import {IfoodLogisticsSessions} from './ifood-logistics-sessions';
 import {LogisticsMode,OperationalMode} from './ifood-logistics-operational-policy';
 import {hasRappidexTransport,homologationMerchants} from './ifood-logistics-policy';
 
-type Evidence=TrialEvent&{restaurantId:Types.ObjectId;merchantId:string;orderId:string;intakeDue?:Date;attempts?:number};
+type Evidence=TrialEvent&{restaurantId:Types.ObjectId;merchantId:string;orderId:string;intakeDue?:Date;attempts?:number;intakeDoneAt?:Date;intakeError?:string};
 @Injectable()
 export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
   constructor(@InjectConnection() private db:Connection,
@@ -110,13 +110,19 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     let oauth=false;let status:number|undefined;
     try{await this.client.accessToken();oauth=true;}catch(e){if(e instanceof LogisticsHttpError)status=e.status;}
     const last=await this.journal.find({restaurantId:store._id,merchantId:store.ifoodWidgetMerchantId}).sort({at:-1}).limit(1).next();
-    const order=await this.orders.findOne({restaurantId:store._id,merchantId:store.ifoodWidgetMerchantId,logisticsChannel:store.ifoodLogisticsMode}).sort({placedAt:-1}).lean();
+    const scope={restaurantId:store._id,merchantId:store.ifoodWidgetMerchantId};
+    const [order,pendingIntake,lastIntake]=await Promise.all([
+      this.orders.findOne({...scope,logisticsChannel:store.ifoodLogisticsMode}).sort({placedAt:-1}).lean(),
+      this.journal.countDocuments({...scope,intakeDue:{$exists:true}}),
+      this.journal.find({...scope,$or:[{intakeDoneAt:{$exists:true}},{intakeError:{$exists:true}}]}).sort({at:-1}).limit(1).next(),
+    ]);
     let details:'NOT_CHECKED'|'VERIFIED'|'DENIED'|'ERROR'='NOT_CHECKED';
     if(oauth&&order)try{
       const d=await this.client.details(order.orderId);
       details=d?.id===order.orderId&&d?.merchant?.id===order.merchantId?'VERIFIED':'ERROR';
     }catch(e){status=e instanceof LogisticsHttpError?e.status:undefined;details=status===403?'DENIED':'ERROR';}
-    return {oauth,details,httpStatus:status,lastEvent:last?.code,lastEventAt:last?.at,mode:store.ifoodLogisticsMode};
+    return {oauth,details,httpStatus:status,lastEvent:last?.code,lastEventAt:last?.at,mode:store.ifoodLogisticsMode,
+      pendingIntake,lastIntakeAt:lastIntake?.intakeDoneAt,lastIntakeError:lastIntake?.intakeError};
   }
   async accept(body:unknown){
     if(!body||typeof body!=='object'||Array.isArray(body))throw new BadRequestException();
@@ -167,16 +173,25 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
             const details=await this.client.details(claimed.orderId);
             if(details?.id?.toLowerCase()!==claimed.orderId||details?.merchant?.id?.toLowerCase()!==claimed.merchantId)
               throw new Error('Logistics order identity mismatch');
+            const placedAt=new Date(details.createdAt);
+            // Orders that predate the explicit activation are not adopted.
+            if(Number.isFinite(placedAt.getTime())&&placedAt<store.ifoodLogisticsSince){
+              await this.journal.updateOne(match,{$set:{intakeDoneAt:new Date(),intakeError:'Pedido anterior à ativação do vínculo.'},$unset:{intakeDue:1}});
+              return;
+            }
             if(!await this.pdv.receive({_id:store._id,ifoodWidgetMerchantId:claimed.merchantId,ifoodPdvSince:store.ifoodLogisticsSince},
               {id:claimed.id,merchantId:claimed.merchantId,orderId:claimed.orderId,fullCode:claimed.code,createdAt:claimed.at.toISOString()},
               {details,mode:store.ifoodLogisticsMode as OperationalMode}))
               throw new Error('Logistics projection not accepted');
           }
-          await this.journal.updateOne(match,{$unset:{intakeDue:1}});
+          await this.journal.updateOne(match,{$set:{intakeDoneAt:new Date()},$unset:{intakeDue:1,intakeError:1}});
         }catch(error){
           const delay=error instanceof LogisticsHttpError&&error.status===429?error.retryMs:
             Math.min(300000,10000*Math.max(1,claimed.attempts??1));
-          await this.journal.updateOne(match,{$set:{intakeDue:new Date(Date.now()+delay)}});
+          const intakeError=error instanceof LogisticsHttpError
+            ? (error.status===403?'Merchant sem autorização no aplicativo Logistics (HTTP 403).':'Consulta Logistics: HTTP '+error.status+'.')
+            : 'Detalhes do pedido ainda indisponíveis ou incompatíveis.';
+          await this.journal.updateOne(match,{$set:{intakeDue:new Date(Date.now()+delay),intakeError}});
           this.log.warn('Pedido Logistics aguardando nova consulta de detalhes.');
         }
       }));

@@ -77,11 +77,13 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
     const stores = await models.Restaurant.create([
       { name: 'Loja HTTP A', slug: randomUUID() }, { name: 'Loja HTTP B', slug: randomUUID() },
     ]);
-    const [admin, customer, employeeA, employeeB] = await models.User.create([
+    const [admin, customer, employeeA, employeeB, owner, courier] = await models.User.create([
       { name: 'Admin HTTP', email: `${randomUUID()}@example.test`, role: 'SUPER_ADMIN', passwordHash },
       { name: 'Cliente HTTP', email: `${randomUUID()}@example.test`, role: 'CUSTOMER', passwordHash },
       { name: 'Funcionário A', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', restaurantId: stores[0]._id, passwordHash },
       { name: 'Funcionário B', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', restaurantId: stores[1]._id, passwordHash },
+      { name: 'Lojista HTTP', email: `${randomUUID()}@example.test`, role: 'RESTAURANT_ADMIN', restaurantId: stores[0]._id, passwordHash },
+      { name: 'Motoboy HTTP', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', employeePosition: 'COURIER', restaurantId: stores[0]._id, passwordHash },
     ]);
     const row = (restaurantId, status, createdAt) => ({ restaurantId, status, createdAt,
       orderNumber: randomUUID(), customerName: 'Pedido de teste', phone: '5594999999999',
@@ -132,9 +134,10 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
       if (Date.now() > deadline) throw new Error(`API did not become ready:\n${apiLog}`);
       await pause(100);
     }
-    fixtures = { stores, admin, customer, employeeA, employeeB, active, foreign,
+    fixtures = { stores, admin, customer, employeeA, employeeB, owner, courier, active, foreign,
       adminLogin: await login(admin.email), customerLogin: await login(customer.email),
-      employeeALogin: await login(employeeA.email), employeeBLogin: await login(employeeB.email) };
+      employeeALogin: await login(employeeA.email), employeeBLogin: await login(employeeB.email),
+      ownerLogin: await login(owner.email), courierLogin: await login(courier.email) };
   }, { timeout: 60000 });
 
   after(async () => {
@@ -167,6 +170,23 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
     assert.equal(profile.data.role, 'SUPER_ADMIN');
     assert.equal(Object.hasOwn(profile.data, 'passwordHash'), false);
     assert.equal(Object.hasOwn(profile.data, 'authVersion'), false);
+  });
+
+  test('all five profiles authenticate through the actual production HTTP entrypoint and the isolated MongoDB', async () => {
+    const health=await request('/health');
+    assert.equal(health.response.status,200,JSON.stringify(health.data));
+    for (const [key,role,position] of [
+      ['admin','SUPER_ADMIN'],['owner','RESTAURANT_ADMIN'],['employeeA','EMPLOYEE'],
+      ['courier','EMPLOYEE','COURIER'],['customer','CUSTOMER'],
+    ]) {
+      const login=fixtures[key+'Login'];
+      const result=await request('/auth/me',{token:login.accessToken});
+      assert.equal(result.response.status,200,JSON.stringify(result.data));
+      assert.equal(result.data.role,role);
+      assert.equal(result.data.id,String(fixtures[key]._id));
+      if(position)assert.equal(result.data.employeePosition,position);
+    }
+    assert.equal((await request('/employee/orders',{token:fixtures.courierLogin.accessToken})).response.status,403);
   });
 
   test('a password reset through HTTP invalidates the old JWT and accepts a new login', async () => {

@@ -11,6 +11,7 @@ import { IfoodWebhook, IfoodWebhookController, IfoodWebhookEvent, IfoodWebhookEv
 import { RappidexIntegrationGuard } from '../integrations/rappidex.guard';
 import { IfoodRappidexController, IfoodRappidexSync } from './ifood-rappidex';
 import { IfoodOrder, IfoodOrderSchema, IfoodOrders } from './ifood-orders';
+import { IfoodConnectivity } from './ifood-connectivity';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 
@@ -31,7 +32,7 @@ import { RestaurantsService } from './restaurants.service';
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
   controllers: [IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, RestaurantsService, MerchantOverviewService],
+  providers: [RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService],
 })
 export class RestaurantsModule {}

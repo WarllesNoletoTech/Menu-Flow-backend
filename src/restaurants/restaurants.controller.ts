@@ -9,6 +9,7 @@ import { TenantGuard } from '../common/tenant.guard';
 import { DevelopmentFeeMode } from './restaurant-development-settings.schema';
 import { IfoodActionDto } from './ifood-actions';
 import { IfoodOrders } from './ifood-orders';
+import { IfoodConnectivity } from './ifood-connectivity';
 import { RestaurantsService } from './restaurants.service';
 
 const normalizeRestaurantSlug = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/-{2,}/g, '-');
@@ -94,7 +95,8 @@ class UpdateWithOwnerDto { @ValidateNested() @Type(() => UpdateRestaurantDto) es
 
 @Controller('restaurants')
 export class RestaurantsController {
-  constructor(private readonly restaurants: RestaurantsService, private readonly ifoodOrders: IfoodOrders) {}
+  constructor(private readonly restaurants: RestaurantsService, private readonly ifoodOrders: IfoodOrders,
+    private readonly ifoodConnectivity: IfoodConnectivity) {}
   @Get() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) list() { return this.restaurants.list(); }
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
   @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
@@ -121,6 +123,18 @@ export class RestaurantsController {
   adminIfoodOrders(@Query('group') group = 'pending', @Query('page') page?: string, @Query('limit') limit?: string,
     @Query('start') start?: string, @Query('end') end?: string, @Query('city') city?: string, @Query('state') state?: string) {
     return this.ifoodOrders.listAdmin({ group, page, limit, start, end, city, state });
+  }
+
+  @Get('me/ifood-connectivity') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  myIfoodConnectivity(@Req() req: { user: { restaurantId: string } }) {
+    return this.ifoodConnectivity.check(req.user.restaurantId);
+  }
+
+  @Get(':restaurantId/integrations/ifood-connectivity') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  @Header('Cache-Control', 'no-store, private')
+  adminIfoodConnectivity(@Param('restaurantId') restaurantId: string) {
+    return this.ifoodConnectivity.check(restaurantId);
   }
 
   @Get('me/ifood-orders') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)

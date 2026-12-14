@@ -5,6 +5,7 @@ import { zonedDateRange, type ZonedRange } from '../common/date-range';
 import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
+import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
@@ -208,25 +209,67 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     return { enabled: true, items, counts, hasMore: page * limit < total };
   }
 
-  private async call(path: string, init: RequestInit = {}) {
+  private async accessToken() {
     if (!this.token || Date.now() >= this.token.expires) {
       const response = await fetch(api + '/authentication/v1.0/oauth/token', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         body: new URLSearchParams({ grantType: 'client_credentials',
           clientId: process.env.IFOOD_CLIENT_ID!.trim(), clientSecret: process.env.IFOOD_CLIENT_SECRET!.trim() }),
       });
-      if (!response.ok) throw new Error('OAuth iFood');
+      if (!response.ok) throw new IfoodHttpError(response.status);
       const auth = await response.json() as { accessToken: string; expiresIn: number };
       if (!auth.accessToken || !Number.isFinite(auth.expiresIn)) throw new Error('Resposta OAuth inválida');
       this.token = { value: auth.accessToken, expires: Date.now() + (auth.expiresIn - 60) * 1000 };
     }
+    return this.token.value;
+  }
+
+  private async call(path: string, init: RequestInit = {}) {
+    const token = await this.accessToken().catch(() => { throw new Error('OAuth iFood'); });
     const result = await fetch(api + path, {
-      ...init, headers: { ...init.headers, Authorization: 'Bearer ' + this.token.value },
+      ...init, headers: { ...init.headers, Authorization: 'Bearer ' + token },
       redirect: 'error', signal: AbortSignal.timeout(8000),
     });
     if (result.status === 401) this.token = undefined;
     if (!result.ok) throw new IfoodHttpError(result.status);
     return result;
+  }
+
+  // Read-only diagnostic. The caller must resolve the merchant from the current
+  // authenticated restaurant binding; never accept a merchant ID from the browser.
+  async inspectMerchant(merchantId: string): Promise<MerchantStatus> {
+    if (!pdvConfigured() || !IFOOD_UUID.test(merchantId)) {
+      return { oauth: 'not_checked', access: 'not_checked', operations: [], error: 'not_configured' };
+    }
+    let token: string;
+    try {
+      token = await this.accessToken();
+    } catch (error) {
+      return { oauth: 'failed', access: 'not_checked', operations: [], error: 'oauth_failed',
+        ...(error instanceof IfoodHttpError && { httpStatus: error.status }) };
+    }
+    try {
+      // This is a read, not an event poll, heartbeat, order action or store mutation.
+      const response = await fetch(api + '/merchant/v1.0/merchants/' + encodeURIComponent(merchantId) + '/status', {
+        headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(8000),
+      });
+      if (response.status === 401) {
+        // Do not clear a newer token obtained concurrently by an order worker.
+        if (this.token?.value === token) this.token = undefined;
+        return { oauth: 'failed', access: 'denied', operations: [], error: 'unauthorized', httpStatus: 401 };
+      }
+      if (response.status === 403) {
+        return { oauth: 'obtained', access: 'denied', operations: [], error: 'forbidden', httpStatus: 403 };
+      }
+      if (!response.ok) {
+        return { oauth: 'obtained', access: 'failed', operations: [], error: 'status_failed', httpStatus: response.status };
+      }
+      const operations = decodeMerchantStatus(await response.json().catch(() => null));
+      return { oauth: 'obtained', access: 'verified', operations: operations ?? [], httpStatus: response.status,
+        ...(!operations && { error: 'invalid_status' as const }) };
+    } catch {
+      return { oauth: 'obtained', access: 'failed', operations: [], error: 'status_failed' };
+    }
   }
 
   private async managedOrder(restaurantId: string, orderId: string) {

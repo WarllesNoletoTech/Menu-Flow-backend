@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   StreamableFile,
   Get,
   Header,
@@ -32,6 +33,7 @@ import { Actor } from './records';
 import { Mode, modes } from './policy';
 import { CourierService } from './courier.service';
 export class ConfigDto {
+  @IsInt() @Min(0) revision!: number;
   @IsIn(modes) mode!: Mode;
   @IsBoolean() autoRelease!: boolean;
   @IsBoolean() requireCode!: boolean;
@@ -95,8 +97,10 @@ export class CourierController {
   @Post('jobs/:id/dispatch') retry(@Req() r: Request, @Param('id') key: string) {
     return this.service.retry(r.user, key);
   }
-  @Patch('config') config(@Req() r: Request, @Body() body: ConfigDto) {
-    return this.service.configure(r.user, body);
+  // Keep the old route explicit so old browser bundles cannot mutate settings.
+  @Patch('config')
+  config() {
+    throw new ForbiddenException('As configurações logísticas são gerenciadas pela administração do Menu Flow.');
   }
   @Post('payments/:id') pay(@Req() r: Request, @Param('id') key: string) {
     return this.service.pay(r.user, key);
@@ -111,7 +115,15 @@ export class CourierController {
       disposition: 'attachment; filename="entregas.pdf"',
     });
   }
-  @Get('admin') @Roles(Role.SUPER_ADMIN) admin() {
+  @Get('admin/:id/config') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','private, no-store')
+  adminConfiguration(@Req() r: Request, @Param('id') key: string) {
+    return this.service.adminConfiguration(r.user,key);
+  }
+  @Patch('admin/:id/config') @Roles(Role.SUPER_ADMIN)
+  adminConfigure(@Req() r: Request, @Param('id') key: string, @Body() data: ConfigDto) {
+    return this.service.configure(r.user,key,data);
+  }
+  @Get('admin') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','private, no-store') admin() {
     return this.service.overview();
   }
   @Patch('admin/:id') @Roles(Role.SUPER_ADMIN) enable(

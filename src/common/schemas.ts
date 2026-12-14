@@ -63,6 +63,9 @@ export class Restaurant {
   @Prop() delayMinutes?:number;
   @Prop({select:false}) logisticsRevision?:number;
   @Prop({select:false}) courierPreferencesDue?:Date;
+  @Prop({select:false}) courierConfigRevision?:number;
+  @Prop({select:false}) courierConfigUpdatedBy?:string;
+  @Prop({select:false}) courierConfigUpdatedAt?:Date;
   @Prop({ required: true, trim: true }) name!: string;
   @Prop({ required: true, unique: true, lowercase: true, trim: true })
   slug!: string;

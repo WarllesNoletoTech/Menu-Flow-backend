@@ -78,8 +78,12 @@ describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
     if (expected) assert.equal(res.status, expected, path + ': ' + JSON.stringify(data).slice(0, 500));
     return expected ? data : { status: res.status, data };
   };
-  const setup = (mode = 'OWN', autoRelease = true) =>
-    call('/couriers/config', owner, { mode, autoRelease, delayMinutes: 10, requireCode: true }, 'PATCH');
+  const configure = async (shop, mode='OWN', autoRelease=true, requireCode=true) => {
+    const path='/couriers/admin/'+shop.id+'/config';
+    const current=await call(path,admin);
+    return call(path,admin,{mode,autoRelease,delayMinutes:10,requireCode,revision:current.revision},'PATCH');
+  };
+  const setup = (mode='OWN',autoRelease=true) => configure(a,mode,autoRelease);
   const list = (token) => call('/couriers', token);
   const command = (t, j, action, more = {}, expected = 201) =>
     call('/couriers/jobs/' + j.id, t, { version: j.version, action, ...more }, 'POST', expected);
@@ -203,6 +207,23 @@ describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
     await api.tick();
     return oid;
   }
+  test('logistics settings are read-only to merchants and revision-protected for the platform admin',async()=>{
+    const path='/couriers/admin/'+a.id+'/config';
+    const original=await call(path,admin);
+    const changes={mode:'OWN',autoRelease:true,delayMinutes:10,requireCode:true,revision:original.revision};
+    for(const token of [owner,other,staff,A.token,customer.token]){
+      await call(path,token,undefined,'GET',403);
+      await call(path,token,changes,'PATCH',403);
+    }
+    await call('/couriers/config',owner,changes,'PATCH',403);
+    await call('/couriers/config',other,changes,'PATCH',403);
+    assert.equal((await call('/couriers/config',owner)).revision,original.revision);
+    const previousOther=await call('/couriers/admin/'+b.id+'/config',admin);
+    await call(path,admin,changes,'PATCH');
+    await call(path,admin,changes,'PATCH',409);
+    assert.equal((await call('/couriers/admin/'+b.id+'/config',admin)).revision,previousOther.revision);
+    assert.equal((await call(path,admin)).revision,original.revision+1);
+  });
   test('employee restrictions, tenant, no PII before acceptance, WEB and AI, races, snapshots and payment', async () => {
     for (const path of [
       '/employee/orders',
@@ -272,12 +293,7 @@ describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
   test('simultaneous shops, courier capacity, incidents, delay and duplicate daily rate', async () => {
     await setup();
     await call('/couriers/admin/' + b.id, admin, { kind: 'store', enabled: true }, 'PATCH');
-    await call(
-      '/couriers/config',
-      other,
-      { mode: 'OWN', autoRelease: true, delayMinutes: 10, requireCode: false },
-      'PATCH',
-    );
+    await configure(b,'OWN',true,false);
     const outsider = await db
       .model('User')
       .create({

@@ -104,7 +104,7 @@ export class RestaurantsController {
     private readonly ifoodConnectivity: IfoodConnectivity) {}
   @Get() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) list() { return this.restaurants.list(); }
   @Get('owner-integrity/diagnostic') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) ownerIntegrityDiagnostic() { return this.restaurants.ownerIntegrityDiagnostic(); }
-  @Get('integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
+  @Get('integrations/rappidex') @Header('Cache-Control', 'private, no-store') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) rappidexIntegrations() { return this.restaurants.rappidexIntegrations(); }
   @Get('integrations/ifood-widget') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   @Header('Cache-Control', 'no-store, private')
   ifoodWidgetIntegrations() { return this.restaurants.ifoodWidgetIntegrations(); }

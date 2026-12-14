@@ -1,4 +1,4 @@
-import { readBindings } from '../integrations/rappidex-binding';
+import { automaticRouting, readBindings } from '../integrations/rappidex-binding';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { FilterQuery, Model, Types } from 'mongoose';
@@ -253,7 +253,7 @@ export class RestaurantsService {
   }
 
   async rappidexIntegrations(): Promise<Array<Record<string, unknown>>> {
-    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked ifoodWidgetMerchantId').sort({ tradeName: 1, name: 1 }).lean();
+    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked +ifoodWidgetMerchantId').sort({ tradeName: 1, name: 1 }).lean();
     const restaurantIds = restaurants.map((restaurant) => restaurant._id);
     const settings = await this.settings.find({ restaurantId: { $in: restaurantIds } }).select('restaurantId deliveryEnabled rappidexEnabled').lean();
     const settingsByRestaurant = new Map(settings.map((item) => [item.restaurantId.toString(), item]));
@@ -270,6 +270,7 @@ export class RestaurantsService {
         open: restaurant.open,
         blocked: restaurant.blocked,
         deliveryEnabled: storeSettings?.deliveryEnabled ?? false,
+        ifoodMerchantId: restaurant.ifoodWidgetMerchantId??null,
         rappidexEnabled: remoteByRestaurant.get(String(restaurant._id))?.menuFlow==='ENABLED',
         rappidexState: remoteByRestaurant.get(String(restaurant._id))?.menuFlow??'UNKNOWN',
         ifoodRappidexState:remoteByRestaurant.get(String(restaurant._id))?.ifood??'UNKNOWN',
@@ -543,6 +544,7 @@ export class RestaurantsService {
     };
     const existing = await this.settings.findOne({ restaurantId });
     if(typeof input.rappidexEnabled==='boolean'){
+      if(automaticRouting())throw new ConflictException('A habilitação da integração é sincronizada com a Rappidex. Altere o vínculo na Rappidex e as preferências em Admin > Entregadores.');
       // Preserve the existing super-admin switch without allowing divergent
       // configuration between settings, retailer and the dispatch workers.
       return this.restaurants.db.transaction(async session=>{

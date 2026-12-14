@@ -40,7 +40,7 @@ const active = (j: Job) => running.some((s) => s === j.stage);
 const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER', deletedAt: null };
 const conflict = () => new ConflictException('Entrega atualizada ou indisponível. Atualize a lista.');
 const shopFields =
-  'name tradeName address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId';
+  'name tradeName address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision';
 const runningStages = [...running];
 
 @Injectable()
@@ -104,7 +104,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     return value;
   }
   private async config(store: Shop, session?: ClientSession) {
-    let enabled = store.ownAllowed;
+    let enabled = store.ownAllowed ?? undefined;
     if (enabled === undefined) {
       const plans = await this.plans
         .find({ active: true, $or: [{ isDefault: true }, { _id: store.billingPlanId ?? null }] })
@@ -126,6 +126,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       mode: chosen === 'OWN' && !enabled ? ('MANUAL' as const) : chosen,
       legacy: !automatic&&!store.logisticsMode,
       automatic,
+      revision: store.courierConfigRevision ?? 0,
       autoRelease: !!store.autoRelease,
       requireCode: !!store.requireCode,
       delayMinutes: store.delayMinutes ?? 45,
@@ -228,65 +229,76 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       { session, timestamps: false },
     );
   }
-  async configuration(actor: Actor) {
-    const store=await this.shop(id(actor.restaurantId));
+  private async configurationFor(rid:Id) {
+    const store=await this.shop(rid);
     const cfg=await this.config(store);
     const [routing]=await readBindings([{restaurantId:String(store._id),merchantId:store.ifoodWidgetMerchantId}]);
     return {...cfg,routing};
   }
-  async configure(actor: Actor, data: ConfigDto) {
-    const rid = id(actor.restaurantId);
+  async configuration(actor:Actor) {
+    if(actor.role!==Role.RESTAURANT_ADMIN)throw new ForbiddenException();
+    return this.configurationFor(id(actor.restaurantId));
+  }
+  private requirePlatformAdmin(actor:Actor) {
+    if(actor.role!==Role.SUPER_ADMIN)throw new ForbiddenException('Configuração exclusiva da administração do Menu Flow.');
+  }
+  async adminConfiguration(actor:Actor,key:string) {
+    this.requirePlatformAdmin(actor);
+    return this.configurationFor(id(key));
+  }
+  async configure(actor:Actor,key:string,data:ConfigDto) {
+    this.requirePlatformAdmin(actor);
+    const rid=id(key);
+    const revision=data.revision===0?{$in:[0,null]}:data.revision;
+    const match={_id:rid,blocked:false,courierConfigRevision:revision};
+    const due=new Date();
+    const preferences={
+      autoRelease:data.autoRelease,requireCode:data.requireCode,delayMinutes:data.delayMinutes,
+      courierConfigUpdatedBy:actor.sub,courierConfigUpdatedAt:due,courierConfigRevision:data.revision+1,
+    };
     if(automaticRouting()){
-      const store=await this.shop(rid);
-      const cfg=await this.config(store);
-      if(!cfg.enabled)throw new ForbiddenException('Entregadores próprios não habilitados para a loja.');
-      // Preferences do not modify the integration, its owner or legacy settings.
-      // Keep this write independent of queue reconciliation; a failed external
-      // sync must not turn a successful preferences update into HTTP 500.
-      const due=new Date();
-      const saved=await this.shops.updateOne({_id:rid,blocked:false},{$set:{autoRelease:data.autoRelease,
-        requireCode:data.requireCode,delayMinutes:data.delayMinutes,courierPreferencesDue:due}});
-      if(!saved.matchedCount)throw new NotFoundException('Loja indisponível.');
-      try {
-        await this.rearmPreferences(rid,due);
-      }catch(e){this.log.warn('Preferências salvas; reconciliação da fila pendente.');}
+      // Rappidex remains the sole authority for its binding. The platform
+      // administrator controls access and local preferences, not a second
+      // switch that could silently take over a remotely reserved order.
+      await this.shop(rid);
+      const saved=await this.shops.updateOne(match,{$set:{...preferences,courierPreferencesDue:due},
+        $inc:{logisticsRevision:1}},{runValidators:true});
+      if(!saved.matchedCount)throw new ConflictException('Configuração alterada. Atualize os dados antes de salvar.');
+      try{await this.rearmPreferences(rid,due);}
+      catch{this.log.warn('Preferências salvas; reconciliação da fila pendente.');}
       void this.drain(rid).catch(()=>this.log.warn('Reconciliação será retomada pelo worker.'));
       return {ok:true};
     }
-    await this.db.transaction(async (session) => {
-      const cfg = await this.config(await this.shop(rid, session), session);
-      if (data.mode === 'OWN' && !cfg.enabled) throw new ForbiddenException('Recurso não habilitado para a loja.');
-      if (data.mode === 'RAPPIDEX' && !hasRappidexTransport() && cfg.mode !== 'RAPPIDEX')
+    // Legacy installations retain explicit administrative modality selection.
+    // No store-level write is authorized from the merchant panel.
+    await this.db.transaction(async session=>{
+      const cfg=await this.config(await this.shop(rid,session),session);
+      if(data.mode==='OWN'&&!cfg.enabled)throw new ForbiddenException('Habilite entregadores próprios para esta loja antes de selecionar a modalidade.');
+      if(data.mode==='RAPPIDEX'&&!hasRappidexTransport()&&cfg.mode!=='RAPPIDEX')
         throw new ConflictException('Configure a integração Rappidex antes de ativar.');
-      await this.shops.updateOne(
-        { _id: rid },
-        {
-          $set: {
-            logisticsMode: data.mode,
-            autoRelease: data.autoRelease,
-            requireCode: data.requireCode,
-            delayMinutes: data.delayMinutes,
-          },
-          $inc: { logisticsRevision: 1 },
-        },
-        { session },
-      );
-      const existing = await this.settings.collection.findOne(
-        { restaurantId: { $in: [rid, String(rid)] } },
-        { session, projection: { _id: 1 } },
-      );
-      await this.settings.updateOne(
-        existing ? { _id: existing._id } : { restaurantId: rid },
-        { $set: { restaurantId: rid, rappidexEnabled: data.mode === 'RAPPIDEX' } },
-        { upsert: true, session },
-      );
-      await this.flag(rid, session);
-      await this.audit(rid, rid, actor.sub, 'MODE', cfg.mode, data.mode, session);
+      const saved=await this.shops.updateOne(match,{$set:{...preferences,logisticsMode:data.mode,courierPreferencesDue:due},
+        $inc:{logisticsRevision:1}},{session,runValidators:true});
+      if(!saved.matchedCount)throw new ConflictException('Configuração alterada. Atualize os dados antes de salvar.');
+      const opts={session,projection:{_id:1}};
+      const existing=await this.settings.collection.findOne({restaurantId:rid},opts) ??
+        await this.settings.collection.findOne({restaurantId:String(rid)},opts);
+      // Existing legacy document can hold a string ID. Use the native
+      // collection for that migration to avoid Mongoose casting filters.
+      if(existing)await this.settings.collection.updateOne({_id:existing._id},
+        {$set:{restaurantId:rid,rappidexEnabled:data.mode==='RAPPIDEX'}},{session});
+      else await this.settings.updateOne({restaurantId:rid},
+        {$set:{rappidexEnabled:data.mode==='RAPPIDEX'},$setOnInsert:{restaurantId:rid}},
+        {upsert:true,session,setDefaultsOnInsert:true});
+      await this.audit(rid,rid,actor.sub,'MODE',cfg.mode,data.mode,session);
     });
-    await this.drain(rid);
-    return { ok: true };
+    // The committed preference marker guarantees retry if the worker or
+    // external synchronization fails. Do not return 500 for a saved change.
+    try{await this.rearmPreferences(rid,due);await this.drain(rid);}
+    catch{this.log.warn('Configuração salva; reconciliação será retomada pelo worker.');}
+    return {ok:true};
   }
   async enable(actor: Actor, kind: string, key: string, enabled: boolean | null) {
+    this.requirePlatformAdmin(actor);
     const target = id(key);
     await this.db.transaction(async (session) => {
       const isPlan = kind === 'plan';
@@ -296,11 +308,11 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         : await this.shops.findByIdAndUpdate(target, change, { session });
       if (!before) throw new NotFoundException();
       const affected = isPlan
-        ? await this.shops.find({ ownAllowed: null, logisticsMode: 'OWN' }).select('_id').session(session).lean()
+        ? await this.shops.find({ ownAllowed: null, ...(!automaticRouting()&&{logisticsMode:'OWN'}) }).select('_id').session(session).lean()
         : [{ _id: target }];
       for (const shop of affected) {
         const row = await this.shops.findById(shop._id).select(shopFields).session(session).lean();
-        if (row?.logisticsMode === 'OWN' && !(await this.config(row, session)).enabled) {
+        if (!automaticRouting() && row?.logisticsMode === 'OWN' && !(await this.config(row, session)).enabled) {
           await this.shops.updateOne(
             { _id: row._id },
             { $set: { logisticsMode: 'MANUAL' }, $inc: { logisticsRevision: 1 } },
@@ -1212,6 +1224,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       this.settings.distinct('restaurantId', { rappidexEnabled: true }),
     ]);
     return {
+      automatic:automaticRouting(),
       shops: shops.map((s) => {
         const plan = effectiveRevenuePlan(
           { billingPlanMode: s.billingPlanMode, billingPlanId: plans.find((p) => p._id.equals(s.billingPlanId!)) },

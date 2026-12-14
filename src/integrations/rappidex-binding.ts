@@ -33,7 +33,8 @@ export async function readBindings(queries:BindingQuery[]):Promise<BindingStatus
   if(!base||!secret)return queries.map(unknown);
   const result:BindingStatus[]=[];
   for(let i=0;i<queries.length;i+=50){
-    const batch=queries.slice(i,i+50).map(q=>({restaurantId:q.restaurantId,...(q.merchantId&&uuid.test(q.merchantId)?{merchantId:q.merchantId}:{})}));
+    const requested=queries.slice(i,i+50);
+    const batch=requested.map(q=>({restaurantId:q.restaurantId,...(q.merchantId&&uuid.test(q.merchantId)?{merchantId:q.merchantId}:{})}));
     try {
       const response=await fetch(base+'/api/integrations/menuflow/companies/status',{
         method:'POST',redirect:'error',signal:AbortSignal.timeout(7000),
@@ -41,8 +42,11 @@ export async function readBindings(queries:BindingQuery[]):Promise<BindingStatus
         body:JSON.stringify({stores:batch}),
       });
       if(!response.ok)throw new Error();
-      result.push(...decodeBindings(await response.json(),batch,new Date().toISOString()));
-    }catch{result.push(...batch.map(unknown));}
+      const decoded=decodeBindings(await response.json(),batch,new Date().toISOString());
+      // A malformed saved merchant ID is not evidence of an absent link.
+      result.push(...decoded.map((row,index)=>requested[index].merchantId&&!batch[index].merchantId
+        ? {...row,merchantId:requested[index].merchantId,ifood:'UNKNOWN' as const}:row));
+    }catch{result.push(...requested.map(unknown));}
   }
   return result;
 }

@@ -550,4 +550,67 @@ describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
     await call('/couriers/admin/' + a.id, A.token, { kind: 'store', enabled: false }, 'PATCH', 403);
     assert.ok((await call('/couriers/admin', admin)).shops.length >= 2);
   });
+  test('grouped courier finance, exact preview, concurrent confirmation, historical receipts and tenant isolation',async()=>{
+    const {Types}=require('mongoose');
+    const ledger=db.collection('courier_earnings'),batches=db.collection('courier_payment_batches');
+    // Dedicated historical period keeps these test fixtures separate from
+    // orders produced in the other integration tests. Same displayed name,
+    // different driver IDs must remain separate groups.
+    const start='2025-01-07',end='2025-01-13',at=new Date('2025-01-09T15:00:00Z');
+    const restaurantId=a._id,driver=new Types.ObjectId(A.id),second=new Types.ObjectId(B.id);
+    const makeEntry=(ownerId,member,amount,kind='RIDE',paid=false)=>({
+      _id:new Types.ObjectId(),restaurantId:ownerId,driver:member,name:'Mesmo nome',
+      job:new Types.ObjectId(),number:'MF-TEST',key:'finance-test:'+randomUUID(),type:kind,amount,at,
+      ...(paid&&{paidAt:new Date('2025-01-10T15:00:00Z')})
+    });
+    const pending=Array.from({length:61},()=>makeEntry(restaurantId,driver,700));
+    const daily=makeEntry(restaurantId,driver,3000,'DAILY'),already=makeEntry(restaurantId,driver,700,'RIDE',true);
+    const foreign=makeEntry(b._id,driver,800),otherDriver=makeEntry(restaurantId,second,900);
+    await ledger.insertMany([...pending,daily,already,foreign,otherDriver]);
+    const base='/couriers/finance',q='start='+start+'&end='+end,own=q+'&driver='+A.id;
+    const summary=await call(base+'/summary?'+q,owner);
+    assert.equal(summary.groups.length,2);
+    const group=summary.groups.find(g=>g.driver===A.id);
+    assert.equal(group.pending,61*700+3000);
+    assert.equal(group.paid,700);assert.equal(group.pendingCount,62);assert.equal(group.dailyCount,1);
+    assert.equal((await call(base+'/summary?'+q,other)).totals.amount,800);
+    await call(base+'/summary?'+q,A.token,undefined,'GET',403);
+    const d1=await call(base+'/detail?'+own+'&status=PENDING',owner);
+    assert.equal(d1.entries.length,50);assert.equal(d1.hasMore,true);
+    assert.equal((await call(base+'/detail?'+own+'&status=PENDING&page=2',owner)).entries.length,12);
+    const getPreview=()=>call(base+'/preview?'+own,owner);
+    const payload=p=>({driver:p.driver,start:p.start,end:p.end,count:p.count,amount:p.amount,fingerprint:p.fingerprint});
+    const stale=await getPreview(),additional=makeEntry(restaurantId,driver,600);
+    await ledger.insertOne(additional);
+    await call(base+'/settle',owner,payload(stale),'POST',409);
+    assert.equal(await ledger.countDocuments({restaurantId,driver,at,paidAt:null}),63);
+    const current=payload(await getPreview());
+    await call(base+'/settle',other,current,'POST',409);
+    await call(base+'/settle',A.token,current,'POST',403);
+    // Repeated click / lost HTTP response returns the original batch.
+    const [first,secondResponse]=await Promise.all([call(base+'/settle',owner,current),call(base+'/settle',owner,current)]);
+    assert.equal(first.id,secondResponse.id);
+    assert.equal(first.count,63);assert.equal(first.amount,61*700+3000+600);
+    assert.equal(await batches.countDocuments({restaurantId,driver,fingerprint:current.fingerprint}),1);
+    assert.equal(await ledger.countDocuments({restaurantId,driver,at,paidAt:null}),0);
+    assert.equal(await ledger.countDocuments({restaurantId,driver,at,paymentBatchId:new Types.ObjectId(first.id)}),63);
+    assert.equal(await ledger.countDocuments({_id:{$in:[foreign._id,otherDriver._id]},paidAt:null}),2);
+    assert.equal(await ledger.countDocuments({_id:already._id,paymentBatchId:{$exists:false}}),1);
+    const historical=await call(base+'/detail?'+own,owner);
+    assert.equal(historical.batches[0].id,first.id);
+    assert.equal((await getPreview()).count,0);
+    const receiptPath=base+'/batches/'+first.id+'/report';
+    await call(receiptPath,other,undefined,'GET',404);
+    for(const path of [receiptPath,base+'/report?'+q,base+'/report?'+own]){
+      const pdf=await fetch(url+path,{headers:{Authorization:'Bearer '+owner}});
+      assert.equal(pdf.status,200);assert.equal(pdf.headers.get('content-type'),'application/pdf');
+      assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0,4).toString(),'%PDF');
+    }
+    // Entries arriving after the confirmation remain pending, not included
+    // in an idempotent retry of the original payment.
+    const later=makeEntry(restaurantId,driver,1000);await ledger.insertOne(later);
+    assert.equal((await call(base+'/settle',owner,current)).id,first.id);
+    assert.equal((await getPreview()).amount,1000);
+  });
+
 });

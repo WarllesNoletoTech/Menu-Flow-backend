@@ -17,6 +17,8 @@ import { OrdersRealtimeModule } from '../orders/orders-realtime.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { CourierController } from './courier.controller';
 import { CourierService } from './courier.service';
+import { CourierFinanceController } from './finance.controller';
+import { CourierFinanceService } from './finance.service';
 @Module({
   imports: [
     AuthModule,
@@ -32,7 +34,7 @@ import { CourierService } from './courier.service';
       { name: BillingPlan.name, schema: BillingPlanSchema },
     ]),
   ],
-  controllers: [CourierController],
-  providers: [CourierService],
+  controllers: [CourierController,CourierFinanceController],
+  providers: [CourierService,CourierFinanceService],
 })
 export class CourierModule {}

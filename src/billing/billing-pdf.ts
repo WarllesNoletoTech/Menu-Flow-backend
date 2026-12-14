@@ -657,19 +657,46 @@ export function renderMerchantSalesReportPdf(report: MerchantSalesReportPdf, log
   return renderRows(lines, report, String(businessName), "RELATÓRIO DE FATURAMENTO", logo);
 }
 
+type CourierPdfEntry={number:string;name:string;type:string;amount:number;paidAt?:Date|null;at:Date;driver?:unknown;paymentBatchId?:unknown};
+type CourierPdfReceipt={id:string;paidAt:Date;count:number;name:string};
+type CourierPdfStats={driver:string;name:string;completed:number;fees:number};
 export function renderCourierPdf(name:string, timezone:string, periodStart:Date, periodEnd:Date,
-  entries: {number:string;name:string;type:string;amount:number;paidAt?:Date;at:Date}[], fees?:number){
+  entries: CourierPdfEntry[], fees?:number, receipt?:CourierPdfReceipt,stats:CourierPdfStats[]=[]){
   const total=entries.reduce((n,e)=>n+e.amount,0);
   const paid=entries.reduce((n,e)=>n+(e.paidAt?e.amount:0),0);
-  const lines: SalesPdfLine[]=[{kind:'section',title:'RESUMO DO PERÍODO'}];
+  const lines: SalesPdfLine[]=[{kind:'section',title:receipt?'REGISTRO DE REPASSE':'RESUMO DO PERÍODO'}];
+  if(receipt)lines.push({kind:'metric',label:'Entregador',value:receipt.name},
+    {kind:'metric',label:'Identificador',value:receipt.id},{kind:'metric',label:'Registrado em',value:new Intl.DateTimeFormat('pt-BR',{timeZone:timezone||'America/Sao_Paulo',dateStyle:'short',timeStyle:'short'}).format(receipt.paidAt)},
+    {kind:'metric',label:'Lançamentos confirmados',value:String(receipt.count)},
+    {kind:'metric',label:'Registro manual (não comprovante bancário)',value:money(total),strong:true});
   if(fees!=null)lines.push({kind:'metric',label:'Taxas de entrega',value:money(fees)},
-    {kind:'metric',label:'Saldo após repasses',value:money(fees-total)});
+    {kind:'metric',label:'Taxas menos repasses',value:money(fees-total)});
   lines.push({kind:'metric',label:'Repasses',value:money(total),strong:true},
-    {kind:'metric',label:'Pagos',value:money(paid)},{kind:'metric',label:'Pendentes',value:money(total-paid)},
-    {kind:'section',title:'EXTRATO'},{kind:'tableHeader',first:'DATA / ENTREGA / ENTREGADOR',second:'PAGAMENTO',third:'REPASSE'});
-  for(const e of entries)lines.push({kind:'tableRow',first:[date(e.at,timezone),e.type==='DAILY'?'Diária':'#'+e.number,e.name].join(' · '),
-    second:e.paidAt?date(e.paidAt,timezone):'Pendente',third:money(e.amount)});
-  return renderRows(lines,{timezone,periodStart,periodEnd},name,'ENTREGAS E REPASSES');
+    {kind:'metric',label:'Pagos',value:money(paid)},{kind:'metric',label:'Pendentes',value:money(total-paid)});
+  const groups=new Map<string,CourierPdfEntry[]>();
+  for(const e of entries){const key=e.driver!=null?String(e.driver):e.name;
+    const rows=groups.get(key)??[];rows.push(e);groups.set(key,rows);}
+  const statsByDriver=new Map(stats.map(s=>[s.driver,s]));
+  for(const s of stats)if(!groups.has(s.driver))groups.set(s.driver,[]);
+  const labelFor=(key:string,rows:CourierPdfEntry[])=>rows[0]?.name||statsByDriver.get(key)?.name||'Entregador';
+  if(stats.length)lines.push({kind:'metric',label:'Entregas concluídas',value:String(stats.reduce((n,s)=>n+s.completed,0))});
+  const sorted=[...groups.entries()].sort((a,b)=>labelFor(a[0],a[1]).localeCompare(labelFor(b[0],b[1]),'pt-BR')||a[0].localeCompare(b[0]));
+  if(!sorted.length)lines.push({kind:'section',title:'EXTRATO'},{kind:'metric',label:'Nenhum lançamento no período',value:'-'});
+  for(const [key,rows] of sorted){
+    const subtotal=rows.reduce((n,e)=>n+e.amount,0),settled=rows.reduce((n,e)=>n+(e.paidAt?e.amount:0),0);
+    const stat=statsByDriver.get(key);
+    const label=labelFor(key,rows)+(rows[0]?.driver!=null||stat?' · '+key.slice(-8):'');
+    lines.push({kind:'section',title:clipPdfText(label.toUpperCase(),65)},
+      ...(stat?[{kind:'metric' as const,label:'Entregas concluídas / taxas',value:stat.completed+' / '+money(stat.fees)}]:[]),
+      {kind:'metric',label:'Lançamentos por entrega / diárias',value:rows.filter(e=>e.type==='RIDE').length+' / '+rows.filter(e=>e.type==='DAILY').length},
+      {kind:'metric',label:'Total do entregador',value:money(subtotal),strong:true},
+      {kind:'metric',label:'Pago',value:money(settled)},{kind:'metric',label:'Pendente',value:money(subtotal-settled)},
+      {kind:'tableHeader',first:'DATA / ENTREGA',second:'PAGAMENTO',third:'REPASSE'});
+    if(!rows.length)lines.push({kind:'tableRow',first:'Sem repasses neste período',second:'-',third:'-'});
+    for(const e of rows)lines.push({kind:'tableRow',first:[date(e.at,timezone),e.type==='DAILY'?'Diária':'#'+e.number].join(' · '),
+      second:e.paidAt?date(e.paidAt,timezone):'Pendente',third:money(e.amount)});
+  }
+  return renderRows(lines,{timezone,periodStart,periodEnd},name,receipt?'REGISTRO DE REPASSE':'ENTREGAS E REPASSES');
 }
 
 function renderRows(lines:SalesPdfLine[],report:Pick<MerchantSalesReportPdf,'periodStart'|'periodEnd'|'timezone'>,businessName:string,title:string,logo?:Buffer){

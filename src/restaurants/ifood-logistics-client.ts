@@ -5,7 +5,7 @@ const base='https://merchant-api.ifood.com.br';
 export class LogisticsHttpError extends Error {
   constructor(readonly status:number,readonly retryMs=0){super('iFood Logistics HTTP '+status);}
 }
-function retryMs(value:string|null){
+export function retryMs(value:string|null){
   if(!value)return 30000;
   const n=Number(value);
   const ms=Number.isFinite(n)?n*1000:Date.parse(value)-Date.now();

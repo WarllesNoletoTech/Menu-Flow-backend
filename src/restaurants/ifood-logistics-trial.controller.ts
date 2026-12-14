@@ -1,3 +1,4 @@
+import { consumeEnvelope } from './ifood-envelope';
 import { Body, Controller, ConflictException, Get, Header, Patch, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
 import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, MaxLength, Min } from 'class-validator';
 import { SkipThrottle } from '@nestjs/throttler';
@@ -30,9 +31,13 @@ export class IfoodLogisticsWebhookController {
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
     const legacy=await this.sessions.active();
-    if(legacy&&req.body&&typeof req.body==='object'&&
-      String((req.body as Record<string,unknown>).merchantId||'').toLowerCase()===legacy.merchantId)return this.trial.accept(req.body);
-    return this.operational.accept(req.body);
+    const accept=async(body:unknown)=>{
+      if(legacy&&body&&typeof body==='object'&&
+        String((body as Record<string,unknown>).merchantId||'').toLowerCase()===legacy.merchantId)return this.trial.accept(body);
+      const result=await this.operational.accept(body);
+      if(result&&'merchantIds' in result)return result;
+    };
+    return consumeEnvelope(req.body,accept);
   }
 }
 @Controller('couriers/ifood-logistics')

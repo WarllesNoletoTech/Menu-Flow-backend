@@ -75,3 +75,19 @@ test('Logistics event polling filters the configured merchants and excludes stor
   await client.acknowledge([id]);
   assert.equal(calls.length,3);
 });
+
+test('rejects overlapping PDV and Logistics app or signature credentials',t=>{
+  const {logisticsConfigured}=require('../dist/restaurants/ifood-logistics-trial-policy');
+  const env={IFOOD_PDV_ENABLED:'true',IFOOD_CLIENT_ID:'pdv',IFOOD_CLIENT_SECRET:'secret-a',IFOOD_WEBHOOK_SECRET:'key-a',
+    IFOOD_LOGISTICS_ENABLED:'true',IFOOD_LOGISTICS_CLIENT_ID:'logistics',IFOOD_LOGISTICS_CLIENT_SECRET:'secret-b'};
+  const restore=Object.keys(env).map(k=>[k,process.env[k]]);
+  t.after(()=>{for(const [k,v] of restore)if(v===undefined)delete process.env[k];else process.env[k]=v;});
+  Object.assign(process.env,env);
+  assert.equal(logisticsConfigured(),true);
+  for(const secret of ['key-a','secret-a']){
+    process.env.IFOOD_LOGISTICS_CLIENT_SECRET=secret;
+    assert.equal(logisticsConfigured(),false);
+  }
+  Object.assign(process.env,env,{IFOOD_LOGISTICS_CLIENT_ID:'pdv'});
+  assert.equal(logisticsConfigured(),false);
+});

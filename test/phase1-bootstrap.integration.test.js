@@ -34,6 +34,7 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
   const allowedOrigin = 'https://phase1-menu.example.test';
   const disallowedOrigin = 'https://untrusted.example.test';
   const initialPassword = `Phase1-${randomBytes(16).toString('hex')}`;
+  const jwtSecret = randomBytes(48).toString('base64url');
   let connection;
   let models;
   let workdir;
@@ -81,7 +82,7 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
       { name: 'Admin HTTP', email: `${randomUUID()}@example.test`, role: 'SUPER_ADMIN', passwordHash },
       { name: 'Cliente HTTP', email: `${randomUUID()}@example.test`, role: 'CUSTOMER', passwordHash },
       { name: 'Funcionário A', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', restaurantId: stores[0]._id, passwordHash },
-      { name: 'Funcionário B', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', restaurantId: stores[1]._id, passwordHash },
+      { name: 'Funcionário B', employeePosition: 'WAITER', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', restaurantId: stores[1]._id, passwordHash },
       { name: 'Lojista HTTP', email: `${randomUUID()}@example.test`, role: 'RESTAURANT_ADMIN', restaurantId: stores[0]._id, passwordHash },
       { name: 'Motoboy HTTP', email: `${randomUUID()}@example.test`, role: 'EMPLOYEE', employeePosition: 'COURIER', restaurantId: stores[0]._id, passwordHash },
     ]);
@@ -108,7 +109,7 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
         NODE_ENV: 'production',
         PORT: String(port),
         MONGODB_URI: uri,
-        JWT_SECRET: randomBytes(48).toString('base64url'),
+        JWT_SECRET: jwtSecret,
         JWT_EXPIRES_IN: '10m',
         CUSTOMER_JWT_EXPIRES_IN: '10m',
         FRONTEND_URL: allowedOrigin,
@@ -187,6 +188,29 @@ describe('phase 1 production API bootstrap and HTTP boundaries', { skip: !testUr
       if(position)assert.equal(result.data.employeePosition,position);
     }
     assert.equal((await request('/employee/orders',{token:fixtures.courierLogin.accessToken})).response.status,403);
+  });
+
+  test('waiter, kitchen and cashier authenticate without restaurant admin privileges', async () => {
+    for(const employeePosition of ['WAITER','KITCHEN','CASHIER']){
+      const account=employeePosition==='WAITER'?fixtures.employeeB:await models.User.create({
+        name:employeePosition, employeePosition, role:'EMPLOYEE', restaurantId:fixtures.stores[0]._id,
+        email:randomUUID()+'@example.test',passwordHash:await bcrypt.hash(initialPassword,4),
+      });
+      const token=(employeePosition==='WAITER'?fixtures.employeeBLogin:await login(account.email)).accessToken;
+      const me=await request('/auth/me',{token});
+      assert.equal(me.response.status,200);
+      assert.equal(me.data.employeePosition,employeePosition);
+      assert.equal((await request('/restaurants/me/ifood-orders',{token})).response.status,403);
+      assert.equal((await request('/admin/ifood-logistics/operational',{token})).response.status,403);
+    }
+  });
+
+  test('an expired signed session cannot access the operational API',async()=>{
+    const jwt=new (require('@nestjs/jwt').JwtService)({secret:jwtSecret});
+    const claims=jwt.verify(fixtures.adminLogin.accessToken);
+    const token=jwt.sign({...claims,exp:Math.floor(Date.now()/1000)-60});
+    assert.equal((await request('/auth/me',{token})).response.status,401);
+    assert.equal((await request('/admin/ifood-logistics/operational',{token})).response.status,401);
   });
 
   test('a password reset through HTTP invalidates the old JWT and accepts a new login', async () => {

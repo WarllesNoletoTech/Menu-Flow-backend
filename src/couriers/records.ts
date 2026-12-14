@@ -12,6 +12,7 @@ export interface Job {
   version: number;
   neighborhood: string;
   fee: number;
+  readyConfirmed?:boolean;
   ready: Date;
   driver?: Id;
   driverName?: string;

@@ -1,4 +1,3 @@
-import { automaticRouting } from '../integrations/rappidex-binding';
 import { checkoutFingerprint } from './checkout-fingerprint';
 import { CustomersService } from '../customers/customers.service';
 import { markCheckoutPrewriteRejection } from './checkout-prewrite';
@@ -1057,13 +1056,18 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     if (!Array.isArray(order.statusHistory)) order.statusHistory = [];
     order.statusHistory.push({ status, changedAt: now, changedBy: actor });
     if (status === "ACCEPTED") {
+      if(order.fulfillment!=='DELIVERY')order.logisticsOwner='NONE';
       order.acceptedAt = now;
       order.acceptedBy = actor;
       if (order.fulfillment === "DELIVERY" && !order.rappidexDeliveryId &&
           (!order.rappidexSyncStatus || order.rappidexSyncStatus === "WAITING_ACCEPTANCE")) {
         const store = await this.restaurants?.findById(rid).select('logisticsMode').lean();
-        // Preserve legacy installations that discover the link at acceptance.
-        const mode=automaticRouting()?'RAPPIDEX':store?.logisticsMode ?? 'RAPPIDEX';
+        // Explicit tenant choices win. Legacy stores need their own integration setting.
+        const linked=store?._id&&!store.logisticsMode
+          ? await this.settings.collection.findOne({restaurantId:{$in:[store._id,String(store._id)]},rappidexEnabled:true},
+              {projection:{_id:1}}):undefined;
+        const mode=store?.logisticsMode??(linked?'RAPPIDEX':'MANUAL');
+        order.logisticsOwner=mode;
         order.rappidexSyncRequested = mode==='RAPPIDEX';
         order.rappidexSyncStatus = mode==='RAPPIDEX' ? 'PENDING' : mode;
         if(order.rappidexSyncRequested) order.rappidexSyncNextAttemptAt=now;

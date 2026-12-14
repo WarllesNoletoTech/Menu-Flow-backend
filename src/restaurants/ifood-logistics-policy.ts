@@ -1,3 +1,4 @@
+import { verify } from 'node:crypto';
 // The official API flag or an explicitly designated test merchant is the
 // only basis for test isolation. Never infer a test from product names.
 export const DETACHED = 'DESVINCULADO';
@@ -31,16 +32,50 @@ export function hasRappidexResponsibility(order: { rappidexStatus?: string; rapp
  * permission to create a local delivery. Historical links take precedence. */
 export function logisticsOwner(order: Parameters<typeof hasRappidexResponsibility>[0] & {
   orderType?: string; deliveredBy?: string; courierStage?: string;
-  ownIntake?: boolean; rappidexNoLink?: boolean;
+  owner?: LogisticsOwner; ownIntake?: boolean; rappidexNoLink?: boolean;
 }, mode?: string) {
-  if (order.orderType !== 'DELIVERY') return 'NONE';
+  if (order.orderType !== 'DELIVERY') return order.orderType ? 'NONE' : 'UNRESOLVED';
   if (order.deliveredBy === 'IFOOD') return 'IFOOD';
   if (order.deliveredBy !== 'MERCHANT') return 'UNRESOLVED';
   if (order.rappidexStatus !== DETACHED && (order.rappidexDeliveryId || order.rappidexStatus)) return 'RAPPIDEX';
   if (order.courierStage) return 'OWN';
-  if (isHomologationOrder(order)) return 'TEST';
+  if (order.owner) return order.owner;
   if (order.rappidexStatus === DETACHED || order.ownIntake || order.rappidexNoLink) {
     return mode === 'OWN' ? 'OWN' : mode === 'MANUAL' ? 'MANUAL' : 'UNRESOLVED';
   }
   return 'UNRESOLVED';
+}
+
+
+export type LogisticsOwner = 'OWN'|'MANUAL'|'RAPPIDEX'|'IFOOD'|'NONE'|'UNRESOLVED';
+type Mode = 'OWN'|'MANUAL'|'RAPPIDEX';
+
+// Offline proof issued by the operator controlling merchant exclusivity, never
+// the web client. A grant only covers orders placed within its signed window.
+export function exclusiveWindow(restaurantId:string,merchantId:string,placedAt:Date,now=Date.now()) {
+  try {
+    const publicKey=process.env.IFOOD_EXCLUSIVITY_PUBLIC_KEY?.replace(/\\n/g,'\n');
+    const grants=process.env.IFOOD_EXCLUSIVITY_GRANTS;
+    if(!publicKey||!grants)return;
+    const grant=JSON.parse(grants)[restaurantId + ':' + merchantId];
+    if(!grant || typeof grant.signature!=='string')return;
+    const {since,until}=grant;
+    if(!Number.isSafeInteger(since)||!Number.isSafeInteger(until)||!(since<=+placedAt&&+placedAt<until&&since<=now&&now<until))return;
+    const claim=['menuflow-exclusive-v1',restaurantId,merchantId,since,until].join(':');
+    if(verify(null,Buffer.from(claim),publicKey,Buffer.from(grant.signature,'base64')))return new Date(until);
+  }catch{ /* Invalid or rotated grants never establish exclusive ownership. */ }
+}
+export function initialRoute(order:{merchantId:string;restaurantId:string;placedAt:Date;test:boolean;orderType?:string;deliveredBy?:string},mode?:Mode) {
+  const requestedMode=mode;
+  let owner:LogisticsOwner='UNRESOLVED';
+  if(order.orderType&&order.orderType!=='DELIVERY')owner='NONE';
+  else if(order.orderType==='DELIVERY'&&order.deliveredBy==='IFOOD')owner='IFOOD';
+  else if(order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&(mode==='OWN'||mode==='MANUAL')&&!isHomologationOrder(order)){
+    const exclusiveUntil=exclusiveWindow(order.restaurantId,order.merchantId,order.placedAt);
+    // A legacy allowlist narrows eligibility on standalone installations.
+    // It cannot attest to the state of an independent system by itself.
+    const restricted=!hasRappidexTransport()&&!!process.env.IFOOD_STANDALONE_MERCHANT_IDS?.trim();
+    if(exclusiveUntil&&(!restricted||standaloneIntake(order)))return {owner:mode,requestedMode,ownIntake:true,exclusiveUntil};
+  }
+  return {owner,requestedMode,ownIntake:false};
 }

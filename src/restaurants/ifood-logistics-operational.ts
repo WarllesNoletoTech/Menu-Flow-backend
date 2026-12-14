@@ -3,14 +3,14 @@ import {InjectConnection,InjectModel} from '@nestjs/mongoose';
 import {ClientSession,Connection,Model,Types} from 'mongoose';
 import {OptionalIndexReadiness} from '../common/optional-index-readiness';
 import {IFOOD_UUID,Restaurant} from '../common/schemas';
-import {IfoodOrder,IfoodOrders,pdvConfigured,supportedOrderCode} from './ifood-orders';
+import {IfoodOrder,IfoodOrders,eventMode,pdvConfigured,supportedOrderCode} from './ifood-orders';
 import {IfoodLogisticsClient,LogisticsHttpError} from './ifood-logistics-client';
 import {acceptedEvents,logisticsConfigured,TrialEvent} from './ifood-logistics-trial-policy';
 import {IfoodLogisticsSessions} from './ifood-logistics-sessions';
 import {LogisticsMode,OperationalMode} from './ifood-logistics-operational-policy';
-import {hasRappidexTransport,homologationMerchants} from './ifood-logistics-policy';
+import {exclusiveWindow,hasRappidexTransport,homologationMerchants} from './ifood-logistics-policy';
 
-type Evidence=TrialEvent&{restaurantId:Types.ObjectId;merchantId:string;orderId:string;intakeDue?:Date;attempts?:number;intakeDoneAt?:Date;intakeError?:string};
+type Evidence=TrialEvent&{receivedAt?:Date;source?:'WEBHOOK'|'POLLING';restaurantId:Types.ObjectId;merchantId:string;orderId:string;intakeDue?:Date;attempts?:number;intakeDoneAt?:Date;intakeError?:string};
 @Injectable()
 export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
   constructor(@InjectConnection() private db:Connection,
@@ -46,11 +46,37 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
   }
   async config(){
     const rows=await this.stores.find({blocked:false})
-      .select('name tradeName +ifoodWidgetMerchantId +ifoodStoreName +ifoodPdvSince +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').sort({name:1,_id:1}).lean();
+      .select('name tradeName logisticsMode autoRelease +ifoodWidgetMerchantId +ifoodStoreName +ifoodPdvSince +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').sort({name:1,_id:1}).lean();
+    // Summaries contain no customer data. Group by both tenant and merchant
+    // so an old binding cannot populate a new merchant's diagnosis.
+    const ids=rows.map(r=>r._id);
+    const key={restaurantId:'$restaurantId',merchantId:'$merchantId'};
+    const scope={restaurantId:{$in:ids}};
+    const countIf=(field:string)=>({$sum:{$cond:[{$ifNull:[field,false]},1,0]}});
+    const [orders,logistics,pdv,drivers]=await Promise.all([
+      this.orders.aggregate([{$match:scope},{$group:{_id:key,count:{$sum:1},last:{$max:'$createdAt'},
+        lastPdv:{$max:'$pdvImportedAt'},lastLogistics:{$max:'$logisticsImportedAt'},lastRemote:{$max:'$rappidexCheckedAt'},
+        unresolved:{$sum:{$cond:[{$and:[{$eq:['$owner','UNRESOLVED']},{$not:[{$in:['$status',['Concluído','Cancelado']]}]}]},1,0]}}}}]),
+      this.journal.aggregate([{$match:scope},{$group:{_id:key,last:{$max:'$at'},pending:countIf('$intakeDue'),errors:countIf('$intakeError')}}]).toArray(),
+      this.db.model('IfoodWebhookEvent').aggregate([{$match:scope},{$group:{_id:key,last:{$max:'$eventAt'},pending:countIf('$nextAttemptAt'),errors:countIf('$failedAt')}}]),
+      this.db.model('User').aggregate([{$match:{role:'EMPLOYEE',employeePosition:'COURIER',active:true,deletedAt:null}},
+        {$group:{_id:{$toString:'$restaurantId'},count:{$sum:1}}}]),
+    ]);
+    const index=(values:Record<string,any>[])=>new Map(values.map(row=>[String(row._id.restaurantId)+':'+row._id.merchantId,row]));
+    const stats=index(orders),events=index(logistics),queue=index(pdv);
+    const fleet=new Map(drivers.map(row=>[row._id,row.count]));
     return {configured:logisticsConfigured(),pdvConfigured:pdvConfigured(),rappidexAvailable:hasRappidexTransport(),
-      stores:rows.map(r=>({id:String(r._id),name:r.tradeName||r.name,merchantId:r.ifoodWidgetMerchantId||'',
+      eventMode:eventMode(),polling:process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false',
+      stores:rows.map(r=>{
+        const id=String(r._id),merchantId=r.ifoodWidgetMerchantId||'',k=id+':'+merchantId;
+        const stat=stats.get(k),event=events.get(k),inbox=queue.get(k);
+        return {id,name:r.tradeName||r.name,merchantId,logisticsMode:r.logisticsMode,autoRelease:r.autoRelease!==false,
+        drivers:fleet.get(id)??0,exclusiveUntil:exclusiveWindow(id,merchantId,new Date()),
+        received:stat?.count??0,lastImport:stat?.last,lastPdv:stat?.lastPdv,lastLogistics:stat?.lastLogistics,lastRemote:stat?.lastRemote,
+        unresolved:stat?.unresolved??0,lastEvent:event?.last,lastWebhook:inbox?.last,
+        pending:(event?.pending??0)+(inbox?.pending??0),errors:(event?.errors??0)+(inbox?.errors??0),
         storeName:r.ifoodStoreName||r.tradeName||r.name,pdvEnabled:!!r.ifoodPdvSince,
-        mode:r.ifoodLogisticsMerchantId===r.ifoodWidgetMerchantId?r.ifoodLogisticsMode??'OFF':'OFF'}))};
+        mode:r.ifoodLogisticsMerchantId===r.ifoodWidgetMerchantId?r.ifoodLogisticsMode??'OFF':'OFF'};})};
   }
   async configure(id:string,mode:LogisticsMode,productionApproved:boolean,merchantId?:string,storeName?:string){
     if(!/^[a-f0-9]{24}$/i.test(id))throw new BadRequestException('Loja inválida.');
@@ -61,7 +87,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     if(mode==='LIVE'&&!productionApproved)throw new BadRequestException('Confirme que o aplicativo Logistics de produção está homologado e autorizado.');
     if(mode!=='OFF')await this.requireIndexes();
     const legacy=await this.legacy.active();
-    if(legacy)throw new ConflictException('Encerre a sessão antiga antes de ativar o fluxo operacional.');
+    if(legacy&&String(legacy.restaurantId)===id)throw new ConflictException('Encerre a sessão antiga antes de ativar o fluxo operacional.');
     try{return await this.db.transaction(async session=>{
       const store=await this.stores.findOne({_id:id,blocked:false})
         .select('+ifoodWidgetMerchantId +ifoodStoreName +ifoodPdvSince +ifoodManagedMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince')
@@ -124,31 +150,33 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     return {oauth,details,httpStatus:status,lastEvent:last?.code,lastEventAt:last?.at,mode:store.ifoodLogisticsMode,
       pendingIntake,lastIntakeAt:lastIntake?.intakeDoneAt,lastIntakeError:lastIntake?.intakeError};
   }
-  async accept(body:unknown){
+  async accept(body:unknown,source:'WEBHOOK'|'POLLING'='WEBHOOK'){
     if(!body||typeof body!=='object'||Array.isArray(body))throw new BadRequestException();
     const b=body as Record<string,any>;
     // Logistics receives events but does not manage store presence.
     if(b.code==='KEEPALIVE'||b.fullCode==='KEEPALIVE')return {merchantIds:[]};
+    if(typeof b.fullCode!=='string'||!b.fullCode)throw new BadRequestException();
     if(!acceptedEvents.has(b.fullCode))return;
     if(![b.id,b.orderId,b.merchantId].every(v=>typeof v==='string'&&IFOOD_UUID.test(v)))throw new BadRequestException();
     const at=new Date(b.createdAt);
-    if(!Number.isFinite(at.getTime()))throw new BadRequestException();
+    if(typeof b.createdAt!=='string'||!Number.isFinite(at.getTime()))throw new BadRequestException();
     await this.requireIndexes();
     const merchantId=b.merchantId.toLowerCase(),orderId=b.orderId.toLowerCase();
-    await this.db.transaction(async session=>{
+    return this.db.transaction(async session=>{
       const store=await this.stores.findOne({blocked:false,ifoodWidgetMerchantId:merchantId,ifoodLogisticsMerchantId:merchantId,
         ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$lte:at}})
         .select('_id').session(session).lean();
       if(!store)return;
-      const row:Evidence={restaurantId:store._id,merchantId,orderId,id:b.id.toLowerCase(),code:b.fullCode as string,at,
+      const row:Evidence={source,receivedAt:new Date(),restaurantId:store._id,merchantId,orderId,id:b.id.toLowerCase(),code:b.fullCode as string,at,
         ...(supportedOrderCode(b.fullCode)&&{intakeDue:new Date(),attempts:0})};
       // Persist only identifiers and event types, never delivery codes.
       await this.journal.updateOne({merchantId,id:row.id},{$setOnInsert:row},{upsert:true,session});
       const stored=await this.journal.findOne({merchantId,id:row.id},{session});
-      if(!stored||stored.orderId!==orderId||stored.code!==row.code||String(stored.restaurantId)!==String(row.restaurantId))
+      if(!stored||stored.orderId!==orderId||stored.code!==row.code||+stored.at!==+at||String(stored.restaurantId)!==String(row.restaurantId))
         throw new ConflictException('Evento Logistics divergente.');
       await this.orders.updateOne({restaurantId:store._id,merchantId,orderId,logisticsChannel:{$in:['TEST','LIVE']}},
         {$set:{courierDue:new Date()}},{session,timestamps:false});
+      return {persisted:true as const};
     });
   }
   /** Import independently of PDV using durable event claims and the Logistics token.
@@ -184,10 +212,12 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
               {details,mode:store.ifoodLogisticsMode as OperationalMode}))
               throw new Error('Logistics projection not accepted');
           }
+          if(claimed.receivedAt)this.log.log({event:'ifood.logistics.projection',source:claimed.source,
+            elapsedMs:Date.now()-claimed.receivedAt.getTime(),attempt:claimed.attempts});
           await this.journal.updateOne(match,{$set:{intakeDoneAt:new Date()},$unset:{intakeDue:1,intakeError:1}});
         }catch(error){
           const delay=error instanceof LogisticsHttpError&&error.status===429?error.retryMs:
-            Math.min(300000,10000*Math.max(1,claimed.attempts??1));
+            Math.min(300000,5000*2**Math.min(6,claimed.attempts??1));
           const intakeError=error instanceof LogisticsHttpError
             ? (error.status===403?'Merchant sem autorização no aplicativo Logistics (HTTP 403).':'Consulta Logistics: HTTP '+error.status+'.')
             : 'Detalhes do pedido ainda indisponíveis ou incompatíveis.';
@@ -205,14 +235,31 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
         .select('+ifoodLogisticsMerchantId').lean();
       const ids=[...new Set(stores.map(s=>s.ifoodLogisticsMerchantId).filter((id):id is string=>!!id&&IFOOD_UUID.test(id)))];
       for(let i=0;i<ids.length;i+=100){
-        const batch=ids.slice(i,i+100);
+        const batch:string[]=[];
+        const now=new Date();
+        for(const merchant of ids.slice(i,i+100)){
+          const claim=await this.stores.updateOne({blocked:false,ifoodWidgetMerchantId:merchant,ifoodLogisticsMerchantId:merchant,
+            ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$type:'date'},
+            $or:[{ifoodLogisticsPollAfter:null},{ifoodLogisticsPollAfter:{$lte:now}}]},
+            {$set:{ifoodLogisticsPollAfter:new Date(+now+60000)}},{timestamps:false});
+          if(claim.modifiedCount)batch.push(merchant);
+        }
+        if(!batch.length)continue;
+        try{
         const events=await this.client.poll(batch);
         const ack:string[]=[];
         for(const event of events){
           if(typeof event?.id!=='string'||!IFOOD_UUID.test(event.id)||typeof event?.merchantId!=='string'||!batch.includes(event.merchantId.toLowerCase()))continue;
-          try{await this.accept(event);ack.push(event.id);}catch{/* leave unacknowledged */}
+          try{
+            const result=await this.accept(event,'POLLING');
+            if(result&&'persisted' in result&&result.persisted)ack.push(event.id);
+          }catch{this.log.warn('Evento Logistics não persistido. ACK retido.');}
         }
-        if(ack.length)await this.client.acknowledge(ack);
+        if(ack.length)await this.client.acknowledge([...new Set(ack)]);
+        }catch(error){
+          this.log.warn({event:'ifood.logistics.poll_failed',status:error instanceof LogisticsHttpError?error.status:undefined});
+          if(error instanceof LogisticsHttpError&&error.status===429)return;
+        }
       }
     }finally{this.polling=false;}
   }

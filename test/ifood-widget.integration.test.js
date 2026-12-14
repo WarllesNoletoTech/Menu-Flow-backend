@@ -378,6 +378,8 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.deepEqual(posts.slice(-2), [['readyToPickup', undefined], ['readyToPickup', undefined]]);
     await transition('Pronto para retirada');
     assert.equal(await send('readyToPickup'), 409);
+    assert.equal(await send('dispatch'),409,'unknown owner must not dispatch');
+    await row.updateOne({$set:{owner:'MANUAL',rappidexStatus:'DESVINCULADO',rappidexTestIsolated:true}});
     assert.equal(await send('dispatch'), 202);
     await transition('Em preparo', { orderType: 'TAKEOUT' });
     assert.equal(await send('readyToPickup'), 202);
@@ -481,6 +483,13 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.deepEqual(preparing.actions, ['readyToPickup', 'requestCancellation']);
     assert.equal(await command(preparing, 'readyToPickup'), 202);
     assert.equal(await receive('READY_TO_PICKUP'), true);
+    const unresolved=await query('in_progress');
+    assert.equal(unresolved.logisticsOwner,'UNRESOLVED');
+    assert.deepEqual(unresolved.actions,['requestCancellation']);
+    assert.equal(await command(unresolved,'dispatch'),409);
+    // A verified local receipt is required in addition to the commercial grant.
+    await db.model('IfoodOrder').updateOne({restaurantId:b._id,merchantId,orderId},
+      {$set:{owner:'MANUAL',rappidexLocalReserved:true,rappidexNoLink:true},$unset:{rappidexSyncAfter:1}});
     const ready = await query('in_progress');
     assert.deepEqual(ready.actions, ['dispatch', 'requestCancellation']);
     let revoked;

@@ -45,8 +45,8 @@ export class OrdersGateway implements OnGatewayConnection {
     for(const id of users) this.server?.to('user:'+id).emit('courier.updated',{});
   }
 
-  notifyIfoodChange(restaurantId: string) {
-    this.server?.to(`merchant:${restaurantId}`).emit('order.updated', {});
+  notifyIfoodChange(restaurantId: string, newIfood=false) {
+    this.server?.to(`merchant:${restaurantId}`).emit('order.updated', newIfood ? {newIfood} : {});
     this.server?.to('role:SUPER_ADMIN').emit('order.updated', {});
   }
 

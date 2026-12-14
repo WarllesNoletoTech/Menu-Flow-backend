@@ -26,10 +26,10 @@ import { IfoodLogisticsOperational } from '../restaurants/ifood-logistics-operat
 import { IfoodLogisticsClient,LogisticsHttpError } from '../restaurants/ifood-logistics-client';
 import { confirmed,confirmations,logisticsConfigured,verifiedCode } from '../restaurants/ifood-logistics-trial-policy';
 import { channelFor,nextOperation,stageAfter,canFinishOfficially,exactDetails,officialTerminal } from '../restaurants/ifood-logistics-operational-policy';
-import { DETACHED, hasRappidexTransport, isHomologationOrder } from '../restaurants/ifood-logistics-policy';
+import { DETACHED, exclusiveWindow, hasRappidexTransport, isHomologationOrder } from '../restaurants/ifood-logistics-policy';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RappidexIntegrationService } from '../integrations/rappidex.service';
-import { automaticRouting,readBindings } from '../integrations/rappidex-binding';
+import { readBindings } from '../integrations/rappidex-binding';
 import { RappidexArrivalNoticeService } from '../integrations/rappidex-arrival-notice.service';
 import { dayKey, payout, remoteLocal, requirePrice, running, Stage, titles } from './policy';
 import { Actor, Job, Entry, Event } from './records';
@@ -41,6 +41,9 @@ const id = (s: string) => {
   if (!/^[0-9a-f]{24}$/i.test(s)) throw new BadRequestException('Identificador inválido.');
   return new Types.ObjectId(s);
 };
+// User links exist as BSON ObjectId and legacy hex strings. $expr avoids
+// schema casting both branches to a single type. Never match by driver alone.
+const memberOf = (rid:Id) => ({$expr:{$in:['$restaurantId',[rid,String(rid)]]}});
 const active = (j: Job) => running.some((s) => s === j.stage);
 const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER', deletedAt: null };
 const conflict = () => new ConflictException('Entrega atualizada ou indisponível. Atualize a lista.');
@@ -151,15 +154,16 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       );
       enabled = plan.ownAllowed === true;
     }
-    const automatic=automaticRouting();
-    const chosen = automatic?(enabled?'OWN':'MANUAL'):(store.logisticsMode ?? 'RAPPIDEX');
+    const legacy = !store.logisticsMode && await this.settings.collection.findOne(
+      {restaurantId:{$in:[store._id,String(store._id)]},rappidexEnabled:true},{session,projection:{_id:1}});
+    const chosen = store.logisticsMode ?? (legacy ? 'RAPPIDEX' : 'MANUAL');
     return {
       enabled,
       mode: chosen === 'OWN' && !enabled ? ('MANUAL' as const) : chosen,
-      legacy: !automatic&&!store.logisticsMode,
-      automatic,
+      legacy: !store.logisticsMode,
+      automatic:false,
       revision: store.courierConfigRevision ?? 0,
-      autoRelease: !!store.autoRelease,
+      autoRelease: store.autoRelease!==false,
       requireCode: !!store.requireCode,
       delayMinutes: store.delayMinutes ?? 45,
     };
@@ -220,7 +224,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       );
     if (j.stage === 'FREE') {
       const rows = await this.users
-        .find({ ...courier, restaurantId: j.restaurantId, active: true, courierAvailable: true })
+        .find({ ...courier, ...memberOf(j.restaurantId), active: true, courierAvailable: true })
         .select('+courier +courierJobs')
         .session(session)
         .lean();
@@ -288,21 +292,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       autoRelease:data.autoRelease,requireCode:data.requireCode,delayMinutes:data.delayMinutes,
       courierConfigUpdatedBy:actor.sub,courierConfigUpdatedAt:due,courierConfigRevision:data.revision+1,
     };
-    if(automaticRouting()){
-      // Rappidex remains the sole authority for its binding. The platform
-      // administrator controls access and local preferences, not a second
-      // switch that could silently take over a remotely reserved order.
-      await this.shop(rid);
-      const saved=await this.shops.updateOne(match,{$set:{...preferences,courierPreferencesDue:due},
-        $inc:{logisticsRevision:1}},{runValidators:true});
-      if(!saved.matchedCount)throw new ConflictException('Configuração alterada. Atualize os dados antes de salvar.');
-      try{await this.rearmPreferences(rid,due);}
-      catch{this.log.warn('Preferências salvas; reconciliação da fila pendente.');}
-      void this.drain(rid).catch(()=>this.log.warn('Reconciliação será retomada pelo worker.'));
-      return {ok:true};
-    }
-    // Legacy installations retain explicit administrative modality selection.
-    // No store-level write is authorized from the merchant panel.
+    // A change applies to future orders. Existing claims are immutable.
     await this.db.transaction(async session=>{
       const cfg=await this.config(await this.shop(rid,session),session);
       if(data.mode==='OWN'&&!cfg.enabled)throw new ForbiddenException('Habilite entregadores próprios para esta loja antes de selecionar a modalidade.');
@@ -340,11 +330,11 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         : await this.shops.findByIdAndUpdate(target, change, { session });
       if (!before) throw new NotFoundException();
       const affected = isPlan
-        ? await this.shops.find({ ownAllowed: null, ...(!automaticRouting()&&{logisticsMode:'OWN'}) }).select('_id').session(session).lean()
+        ? await this.shops.find({ ownAllowed: null, logisticsMode:'OWN' }).select('_id').session(session).lean()
         : [{ _id: target }];
       for (const shop of affected) {
         const row = await this.shops.findById(shop._id).select(shopFields).session(session).lean();
-        if (!automaticRouting() && row?.logisticsMode === 'OWN' && !(await this.config(row, session)).enabled) {
+        if (row?.logisticsMode === 'OWN' && !(await this.config(row, session)).enabled) {
           await this.shops.updateOne(
             { _id: row._id },
             { $set: { logisticsMode: 'MANUAL' }, $inc: { logisticsRevision: 1 } },
@@ -369,7 +359,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   private async releaseSeat(job: Job, session: ClientSession) {
     if (job.driver)
       await this.users.updateOne(
-        { _id: job.driver, restaurantId: job.restaurantId },
+        { _id: job.driver, ...memberOf(job.restaurantId) },
         { $pull: { courierJobs: job._id } },
         { session },
       );
@@ -377,6 +367,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   }
   private validExternal(order: IfoodOrder, shop: Shop) {
     return (
+      (!order.owner||order.owner==='OWN') &&
       (order.logisticsChannel?this.operationalBinding(order,shop):
         pdvConfigured() && !!shop.ifoodPdvSince && order.placedAt >= shop.ifoodPdvSince &&
         shop.ifoodWidgetMerchantId === order.merchantId && canManage(order, shop)) &&
@@ -384,7 +375,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       order.orderType === 'DELIVERY' &&
       order.deliveredBy === 'MERCHANT' &&
       (order.rappidexStatus === DETACHED ||
-        ((order.ownIntake || order.rappidexNoLink) &&
+        ((order.ownIntake || (order.rappidexNoLink && (order.rappidexLocalReserved || !order.owner))) &&
           !order.rappidexDeliveryId &&
           !order.rappidexStatus &&
           !order.rappidexSyncAfter))
@@ -447,7 +438,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !local.rappidexMotoboyPhone
         ) {
           const store = await this.shop(restaurantId, session);
-          if (!automaticRouting()&&store.logisticsMode && store.logisticsMode !== 'RAPPIDEX') {
+          if (!local.logisticsOwner&&store.logisticsMode && store.logisticsMode !== 'RAPPIDEX') {
             await this.orders.updateOne(
               filter,
               { $set: { rappidexDetachAfter: now, rappidexReleaseRequested: false }, $inc: { __v: 1 } },
@@ -459,9 +450,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         return;
       }
       if (local && !['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'].includes(local.status)) return;
-      if (!job && ext && !(ext.logisticsChannel
-        ? [statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status)
-        : ext.status===statuses.READY_TO_PICKUP)) return;
+      if (!job && ext && ![statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status)) return;
       const shop = await this.shop(restaurantId, session);
       if (job && active(job)) {
         if (ext && this.validExternal(ext, shop)) {
@@ -476,80 +465,40 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       }
       const cfg = await this.config(shop, session);
       if (local && local.status === 'OUT_FOR_DELIVERY') return;
-      if(local&&cfg.automatic&&!job){
-        if(['NOT_LINKED','INTEGRATION_DISABLED'].includes(local.rappidexSyncStatus??'')){
-          // Old generic refusals did not reserve ownership. Recheck safely with
-          // the new idempotent remote contract before making a local job.
-          await this.orders.updateOne(filter,{$set:{rappidexSyncRequested:true,rappidexSyncStatus:'PENDING',
-            rappidexSyncNextAttemptAt:now,rappidexReleaseRequested:local.status==='READY'},$inc:{__v:1}},options);
+      // A preference edit must never transfer an open order or replace a job.
+      if(local){
+        if(local.logisticsOwner==='RAPPIDEX'||local.logisticsOwner==='MANUAL'||local.rappidexSyncRequested)return;
+        if(!['OWN','OWN_PENDING','DETACHED'].includes(local.rappidexSyncStatus??''))return;
+        if(cfg.mode!=='OWN'){
+          // Hide an unclaimed job while the fleet is paused. Do not give
+          // another system the delivery, or disturb an assigned driver.
+          if(job?.stage==='FREE'){
+            job.stage='WAITING';
+            await this.save(job,'FREE','system',session);
+            await this.orders.updateOne(filter,{$set:{courierStage:'WAITING'},$inc:{__v:1}},options);
+          }
           return;
         }
-        if(local.rappidexSyncRequested||!['OWN','MANUAL','OWN_PENDING','DETACHED'].includes(local.rappidexSyncStatus??''))return;
-        // Preserve already accepted explicit manual orders. New orders always
-        // resolve ownership through the authenticated Rappidex request.
-        if(local.rappidexSyncStatus==='MANUAL')return;
       }
-      if(ext&&cfg.automatic&&!job&&ext.rappidexStatus!==DETACHED&&!ext.rappidexLocalReserved&&!ext.ownIntake){
-        if(!ext.rappidexSyncAfter&&!ext.rappidexStatus&&!ext.rappidexDeliveryId)
-          await this.external.updateOne(filter,{$set:{rappidexSyncAfter:now,logisticsError:'Aguardando confirmação logística Rappidex'}},options);
-        return;
-      }
-      if (local?.rappidexDetachedId && cfg.mode === 'RAPPIDEX') {
-        // createDelivery is idempotent by original ID and would return the cancelled row.
-        cfg.mode = 'MANUAL';
-      }
-      if (
-        local &&
-        cfg.mode === 'RAPPIDEX' &&
-        ['NOT_LINKED', 'INTEGRATION_DISABLED'].includes(local.rappidexSyncStatus ?? '')
-      )
-        return;
-      if (local && cfg.mode === 'RAPPIDEX' && !['MANUAL', 'OWN'].includes(local.rappidexSyncStatus ?? '')) return;
-      if (cfg.mode !== 'OWN') {
-        if (job && job.stage !== 'TRANSFERRED') {
-          const old = job.stage;
-          job.stage = 'TRANSFERRED';
-          await this.save(job, old, 'system', session);
+      if(ext){
+        if(ext.owner&&ext.owner!=='OWN'){
+          if(ext.owner==='UNRESOLVED'&&!ext.rappidexSyncAfter&&!ext.rappidexLocalReserved&&ext.rappidexStatus!==DETACHED)
+            await this.external.updateOne(filter,{$set:{rappidexSyncAfter:now,logisticsError:'Responsabilidade logística pendente'}},options);
+          return;
         }
-        if (ext && job)
-          await this.external.updateOne(
-            filter,
-            {
-              $unset: { courierStage: 1 },
-              ...(cfg.mode === 'RAPPIDEX' && {
-                $set: { rappidexSyncAfter: now, ownIntake: false, rappidexNoLink: false },
-              }),
-            },
-            options,
-          );
-        if (local && local.rappidexSyncStatus !== cfg.mode) {
-          await this.orders.updateOne(
-            filter,
-            {
-              $unset: { courierStage: 1, deliveryCode: 1 },
-              $inc: { __v: 1 },
-              $set: {
-                rappidexSyncRequested: cfg.mode === 'RAPPIDEX',
-                rappidexSyncStatus: cfg.mode === 'MANUAL' ? 'MANUAL' : 'PENDING',
-                rappidexSyncNextAttemptAt: now,
-                rappidexReleaseRequested: cfg.mode === 'RAPPIDEX' && local.status === 'READY',
-              },
-            },
-            options,
-          );
-        }
-        return;
+        if(!ext.owner&&cfg.mode!=='OWN')return;
       }
+      if(!cfg.enabled)return;
       if (local && local.rappidexSyncStatus !== 'OWN')
         await this.orders.updateOne(
           filter,
           {
-            $set: { rappidexSyncStatus: 'OWN', rappidexSyncRequested: false, rappidexReleaseRequested: false },
+            $set: { logisticsOwner:'OWN',rappidexSyncStatus: 'OWN', rappidexSyncRequested: false, rappidexReleaseRequested: false },
             $inc: { __v: 1 },
           },
           options,
         );
-      if (local && local.status !== 'READY') return;
+      if (local && !['ACCEPTED','PREPARING','READY'].includes(local.status)) return;
       if (
         ext &&
         !ext.ownIntake &&
@@ -571,9 +520,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if (
         ext &&
         (!this.validExternal(ext, shop) ||
-          (ext.logisticsChannel
-            ? ![statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status)
-            : ext.status !== statuses.READY_TO_PICKUP || !ext.acceptedInMenuFlow || !ext.readyInMenuFlow))
+          ![statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status))
       )
         return;
       if(ext?.logisticsChannel&&!job){
@@ -608,8 +555,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         );
         return;
       }
-      if (job && (job.stage === 'FREE' || (job.stage === 'WAITING' && !cfg.autoRelease))) return;
-      const stage = cfg.autoRelease&&(!ext?.logisticsChannel||ext.status===statuses.READY_TO_PICKUP) ? 'FREE' : 'WAITING';
+      const ready=local?local.status==='READY':ext?.status===statuses.READY_TO_PICKUP;
+      const stage = cfg.autoRelease&&ready ? 'FREE' : 'WAITING';
+      if (job && (job.stage==='FREE'||job.stage===stage)) {
+        if(job.stage==='WAITING'&&ready&&!job.readyConfirmed)
+          await this.jobs.updateOne(filter,{$set:{readyConfirmed:true,ready:now}},{session});
+        return;
+      }
       const j: Job = {
         ...filter,
         stage,
@@ -619,6 +571,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         neighborhood: local?.address?.neighborhood || ext?.destination?.neighborhood || '',
         fee: ext?.logisticsChannel==='TEST'?0:src.deliveryFeeCents ?? 0,
         ...(ext?.logisticsChannel&&{logistics:job?.logistics??{mode:ext.logisticsChannel,step:0},test:ext.logisticsChannel==='TEST'}),
+        readyConfirmed:ready,
         ready: local?.readyAt ?? ext?.eventAt ?? now,
         code: !!local && cfg.requireCode,
       };
@@ -626,7 +579,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         await this.orders.updateOne(
           filter,
           {
-            $set: { courierStage: stage, ...(j.code && { deliveryCode: String(randomInt(100000, 1000000)) }) },
+            $set: { courierStage: stage, ...(j.code && !job && { deliveryCode: String(randomInt(100000, 1000000)) }) },
             $inc: { __v: 1 },
           },
           options,
@@ -676,7 +629,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   async available(actor: Actor, value: boolean) {
     const restaurantId = id(actor.restaurantId);
     const row = await this.users.updateOne(
-      { ...courier, _id: id(actor.sub), restaurantId, active: true },
+      { ...courier, _id: id(actor.sub), ...memberOf(restaurantId), active: true },
       { $set: { courierAvailable: value } },
     );
     if (!row.matchedCount) throw new ForbiddenException();
@@ -727,7 +680,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         throw conflict();
       let previous: Id | undefined;
       if (['RELEASE', 'ASSIGN', 'ACCEPT'].includes(action)) {
-        if (cfg.mode !== 'OWN') throw conflict();
+        if (!cfg.enabled || (ext&&ext.status!==statuses.READY_TO_PICKUP) || (local&&(cfg.mode!=='OWN'||local.status!=='READY')))throw conflict();
+        if(ext?.exclusiveUntil&&!j.driver&&!exclusiveWindow(String(restaurantId),ext.merchantId,ext.placedAt))
+          throw new ConflictException('Exclusividade pendente. Confira a autorização para a frota própria.');
         if (action === 'ACCEPT' ? merchant || j.stage !== 'FREE' : !merchant) throw new ForbiddenException();
         // Serialize routing changes with the store's current mode, and
         // assignments with all other writes to this employee's seat list.
@@ -745,7 +700,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           if(j.logistics&&j.driver)throw new ConflictException('Atribuição Logistics registrada; não reatribua no iFood.');
           const driver = id(merchant ? (input.driver ?? '') : actor.sub);
           if (j.driver?.equals(driver)) throw conflict();
-          const member = { _id: driver, restaurantId, ...courier, active: true, courierAvailable: true };
+          const member = { _id: driver, ...memberOf(restaurantId), ...courier, active: true, courierAvailable: true };
           const user = await this.users
             .findOne(member)
             .select('name +courier +courierJobs')
@@ -939,7 +894,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       }
       let payload:object|undefined;
       if(action==='assignDriver'){
-        const driver=await this.users.findOne({...courier,_id:job.driver,restaurantId:job.restaurantId,active:true})
+        const driver=await this.users.findOne({...courier,_id:job.driver,...memberOf(job.restaurantId),active:true})
           .select({name:1,phone:1,courier:1}).lean();
         const phone=[driver?.courier?.whatsapp,driver?.phone].map(v=>String(v??'').replace(/\D/g,'')).find(v=>/^\d{10,13}$/.test(v));
         if(!driver?.name?.trim()||!driver.courier||!phone)throw new ConflictException('Confira nome e telefone do entregador.');
@@ -1042,7 +997,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       for (const { _id } of rows) {
         try {
           await this.reconcile(_id, external);
-          if(external){const row=await this.external.findById(_id).select('restaurantId logisticsChannel').lean();if(row?.logisticsChannel)this.gateway.notifyIfoodChange(String(row.restaurantId));}
+          if(external){const row=await this.external.findById(_id).select('restaurantId logisticsChannel').lean();if(row)this.gateway.notifyIfoodChange(String(row.restaurantId));}
         } catch {
           this.log.warn('Reconciliação adiada para ' + _id);
           const delay = { $set: { courierDue: new Date(Date.now() + 30000) } };
@@ -1182,7 +1137,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const driver = self ? id(actor.sub) : q.driver ? id(q.driver) : undefined;
     const filter = { restaurantId, ...(driver ? { driver } : {}) };
     const people = await this.users
-      .find({ ...courier, restaurantId, ...(self ? { _id: driver, active: true } : {}) })
+      .find({ ...courier, ...memberOf(restaurantId), ...(self ? { _id: driver, active: true } : {}) })
       .select('name phone email active courierAvailable +courier +courierJobs')
       .lean();
     const me = self ? people[0] : undefined;
@@ -1281,7 +1236,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const visible = open.filter(
       (j) =>
         active(j) ||
-        (cfg.mode === 'OWN' &&
+        (cfg.enabled && (cfg.mode==='OWN'||j.source==='IFOOD') &&
           (!self || (me?.courier && (j.test||payout(me.courier, j.fee, j.neighborhood, j.manual) != null)))),
     );
     const mine = visible.filter((j) => active(j) && (!self || String(j.driver) === actor.sub));
@@ -1326,7 +1281,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       version: j.version,
       neighborhood: j.neighborhood,
       source: j.source,
-      ready: j.ready,
+      ready: j.ready,readyConfirmed:j.readyConfirmed,
       closed: j.closed,
       late: j.late,
       issue: j.issue,
@@ -1484,7 +1439,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const countsByPlan=new Map<string,number>();
     for(const shop of shopRows)if(shop.planId)countsByPlan.set(shop.planId,(countsByPlan.get(shop.planId)??0)+1);
     return {
-      automatic:automaticRouting(),shops:shopRows,
+      automatic:false,shops:shopRows,
       plans:plans.map(p=>({id:p._id,name:p.name,enabled:!!p.ownAllowed,isDefault:p.isDefault===true,
         shopCount:countsByPlan.get(String(p._id))??0,tierCount:p.tiers?.length??0})),
     };

@@ -9,7 +9,7 @@ import { statuses } from './ifood-actions';
 import { logisticsConfigured } from './ifood-logistics-trial-policy';
 import { canManage, IfoodOrder, pdvConfigured } from './ifood-orders';
 import { DETACHED, homologationMerchants, isHomologationOrder } from './ifood-logistics-policy';
-import { automaticRouting,localIfoodReceipt } from '../integrations/rappidex-binding';
+import { localIfoodReceipt } from '../integrations/rappidex-binding';
 
 class OriginDto {
   @IsMongoId() restaurantId!: string;
@@ -17,6 +17,8 @@ class OriginDto {
   @IsString() @Matches(IFOOD_UUID) orderId!: string;
 }
 
+const remoteCandidate = { owner:{$in:[null,'UNRESOLVED','RAPPIDEX']},courierStage:null,
+  ownIntake:{$ne:true},rappidexLocalReserved:{$ne:true},rappidexStatus:{$ne:DETACHED} };
 const ownDelivery = { orderType: 'DELIVERY', deliveredBy: 'MERCHANT' };
 const deliveryStages = new Set(['AGUARDANDO_LIBERACAO', 'PENDENTE', 'ACAMINHO', 'CHEGOU_ESTABELECIMENTO',
   'COLETADO', 'CHEGOU_DESTINO', 'AGUARDANDO_CODIGO', 'FINALIZADO', 'CANCELADO', DETACHED]);
@@ -45,7 +47,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     const store = await this.store(data.restaurantId, data.merchantId);
     if (!store?.ifoodPdvSince) return false;
     const key = { ...data, restaurantId: store._id, ...ownDelivery, placedAt: { $gte: store.ifoodPdvSince } };
-    const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage ownIntake rappidexNoLink').lean();
+    const read = () => this.orders.findOne(key).select('owner requestedMode test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage ownIntake rappidexNoLink').lean();
     let order = await read();
     // The Logistics import can race with the response to confirm.
     for (let i = 0; i < 5 && order?.status === statuses.PLACED && order.actionUntil &&
@@ -53,7 +55,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       await new Promise(resolve => setTimeout(resolve, 150));
       order = await read();
     }
-    return (automaticRouting()||!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && !order?.courierStage && !order?.ownIntake && !order?.rappidexNoLink && order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
+    return (!order?.requestedMode || order.requestedMode==='RAPPIDEX') && !order?.courierStage && !order?.ownIntake && !order?.rappidexNoLink && order?.acceptedInMenuFlow === true && order.rappidexStatus !== DETACHED && !isHomologationOrder(order) && canManage(order, store);
   }
 
   onModuleInit() {
@@ -73,7 +75,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       // and a crashed worker leaves the order eligible for another attempt.
       // Old releases removed the retry date on a generic "not linked" reply
       // but left a logistics status on the order. Recover these records too.
-      const due = await this.orders.find({ ...ownDelivery, $or: [
+      const due = await this.orders.find({ ...ownDelivery, ...remoteCandidate, $or: [
         {rappidexSyncAfter: { $lte: new Date() }},
         {rappidexSyncAfter:null,rappidexStatus:{$in:[...deliveryStages].filter(s=>!finished(s))}},
         {rappidexSyncAfter:null,rappidexStatus:null,rappidexDeliveryId:{$type:'string'}},
@@ -92,10 +94,10 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
     base: string, secret: string) {
     const lease = new Date(Date.now() + 30000);
     const order = await this.orders.findOneAndUpdate({
-      _id: candidate._id, eventId: candidate.eventId, rappidexSyncAfter: candidate.rappidexSyncAfter ?? null, ...ownDelivery,
+      _id: candidate._id, eventId: candidate.eventId, rappidexSyncAfter: candidate.rappidexSyncAfter ?? null, ...ownDelivery,...remoteCandidate,
     }, { $set: { rappidexSyncAfter: lease } }, { new: true, timestamps: false }).lean();
     if (!order) return;
-    const key = { _id: order._id, eventId: order.eventId, rappidexSyncAfter: lease };
+    const key = { _id: order._id, eventId: order.eventId, rappidexSyncAfter: lease,...remoteCandidate };
     const age = Date.now() - order.eventAt.getTime();
     const closed = [statuses.CONCLUDED, statuses.CANCELLED].includes(order.status);
     const expired = age > (closed ? 30 * 60_000 : 24 * 60 * 60_000);
@@ -118,7 +120,13 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         : { $unset: { rappidexSyncAfter:1 } }, { timestamps:false });
       return;
     }
-    const ready = !!store.ifoodPdvSince && pdvConfigured() && !test && !order.courierStage && !order.ownIntake && !order.rappidexNoLink && (automaticRouting()||!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
+    // An official ready event can also come from Gestor. Release only an
+    // existing remote delivery in that case, never manufacture a PDV action.
+    const explicitRemote=order.requestedMode==='RAPPIDEX'&&!!deliveryId&&order.owner==='RAPPIDEX';
+    const managed=!!store.ifoodPdvSince&&pdvConfigured()&&canManage(order,store)&&
+      order.acceptedInMenuFlow&&order.readyInMenuFlow;
+    const ready = !test && !order.courierStage && !order.ownIntake && !order.rappidexNoLink &&
+      (!order.requestedMode||order.requestedMode==='RAPPIDEX') && (managed||explicitRemote) &&
       order.status === statuses.READY_TO_PICKUP && (!order.actionUntil || order.actionUntil <= new Date()) &&
       (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO');
     if (ready && !await this.orders.exists({ ...key, status: statuses.READY_TO_PICKUP,
@@ -128,29 +136,32 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
         body: JSON.stringify({ restaurantId, merchantId, orderId, deliveryId, action: test ? 'ISOLATE_TEST' : ready ? 'READY' : 'STATUS',
-          reserveLocal:!test&&!closed&&(operational&&[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(order.status)||
+          reserveLocal:order.requestedMode!=='RAPPIDEX'&&!test&&!closed&&(operational&&[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(order.status)||
             order.acceptedInMenuFlow===true&&canManage(order,store)) }),
       });
-      if (!response.ok) throw new Error();
+      if (!response.ok||response.status===202) throw new Error();
       const result = await response.json();
+      const mode=order.requestedMode??store.logisticsMode;
+      const localOwner=mode==='OWN'?'OWN':mode==='MANUAL'?'MANUAL':'UNRESOLVED';
+      const checked={rappidexCheckedAt:new Date()};
       if (result?.found === false) {
         // Only a positive receipt for the exact test order may authorize
         // direct dispatch when no Logistics record has ever been observed.
         if (test && !knownDelivery && result.isolated === true && result.linked===false &&
             result.orderId === orderId && result.merchantId === merchantId) {
           const saved = await this.orders.updateOne(key, {
-            $set: {rappidexStatus:DETACHED,rappidexTestIsolated:true,courierDue:new Date()}, $unset:{rappidexSyncAfter:1},
+            $set: {...checked,owner:order.logisticsChannel?'OWN':'MANUAL',rappidexStatus:DETACHED,rappidexTestIsolated:true,courierDue:new Date()}, $unset:{rappidexSyncAfter:1},
           }, {timestamps:false});
           if (saved.modifiedCount) this.gateway.notifyIfoodChange(restaurantId);
           return;
         }
         // A generic no-link response cannot clear an existing delivery.
         // It might be assigned, orphaned, or awaiting the new backend.
-        if (!localIfoodReceipt(result,restaurantId,merchantId,orderId) || knownDelivery || test) await this.orders.updateOne(key, { $set: {
-          rappidexSyncAfter: new Date(Date.now() + (age < 120_000 ? 5000 : 60_000)),
+        if (!localIfoodReceipt(result,restaurantId,merchantId,orderId) || knownDelivery || test || mode==='RAPPIDEX') await this.orders.updateOne(key, { $set: {
+          ...checked,logisticsError:'Responsabilidade logística pendente',rappidexSyncAfter: new Date(Date.now() + (age < 120_000 ? 5000 : 60_000)),
         } }, { timestamps: false });
         else {
-          const saved = await this.orders.updateOne(key, { $set:{courierDue:new Date(),rappidexNoLink:true,rappidexLocalReserved:true}, $unset: { rappidexSyncAfter: 1, logisticsError:1 } }, { timestamps: false });
+          const saved = await this.orders.updateOne(key, { $set:{...checked,owner:localOwner,courierDue:new Date(),rappidexNoLink:true,rappidexLocalReserved:true}, $unset: { rappidexSyncAfter: 1, logisticsError:1 } }, { timestamps: false });
           if (saved.modifiedCount) this.gateway.notifyIfoodChange(restaurantId);
         }
         return;
@@ -158,8 +169,11 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       if (result?.found !== true || result.orderId !== orderId || result.merchantId !== merchantId ||
           typeof result.deliveryId !== 'string' || !IFOOD_UUID.test(result.deliveryId) || (deliveryId && result.deliveryId !== deliveryId) ||
           !deliveryStages.has(result.status)) throw new Error();
+      const progression=[...deliveryStages];
+      if(order.rappidexStatus&&progression.indexOf(result.status)<progression.indexOf(order.rappidexStatus))
+        throw new Error('Regressão de status remoto');
       const saved = await this.orders.updateOne(key, {
-        $set: { ...(result.status===DETACHED && {courierDue:new Date(),...(test&&{rappidexTestIsolated:true})}),rappidexNoLink:false,rappidexLocalReserved:false,logisticsError:'',rappidexDeliveryId: result.deliveryId, rappidexStatus: result.status,
+        $set: { ...checked,owner:result.status===DETACHED?localOwner:'RAPPIDEX', ...(result.status===DETACHED && {courierDue:new Date(),...(test&&{rappidexTestIsolated:true})}),rappidexNoLink:false,rappidexLocalReserved:false,logisticsError:'',rappidexDeliveryId: result.deliveryId, rappidexStatus: result.status,
           ...(!finished(result.status) && { rappidexSyncAfter: new Date(Date.now() + 10000) }) },
         ...(finished(result.status) && { $unset: { rappidexSyncAfter: 1 } }),
       }, { timestamps: false });

@@ -1,3 +1,4 @@
+import { consumeEnvelope } from './ifood-envelope';
 import {
   BadRequestException, Controller, Get, Header, Headers, HttpCode, Injectable, Logger, OnModuleDestroy, OnModuleInit,
   Post, Req, ServiceUnavailableException, UnauthorizedException,
@@ -22,6 +23,8 @@ export class IfoodWebhookEvent {
   @Prop({ default: 0 }) attempts!: number;
   @Prop() nextAttemptAt?: Date;
   @Prop() expiresAt?: Date;
+  @Prop() receivedAt?: Date;
+  @Prop() projectedAt?: Date;
   @Prop() failedAt?: Date;
 }
 export const IfoodWebhookEventSchema = SchemaFactory.createForClass(IfoodWebhookEvent);
@@ -80,18 +83,26 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
     const key = { merchantId, eventId: event.id.toLowerCase() };
     try {
       await this.events.updateOne(key, { $setOnInsert: {
-        ...key, restaurantId: store._id, since: store.ifoodPdvSince, eventAt,
+        ...key, restaurantId: store._id, since: store.ifoodPdvSince, eventAt,receivedAt:new Date(),
         fullCode: event.fullCode, orderId: event.orderId.toLowerCase(), nextAttemptAt: new Date(),
       } }, { upsert: true });
     } catch (error) {
       if ((error as { code?: number }).code !== 11000 || !await this.events.exists(key)) throw error;
     }
+    if(!await this.events.exists({...key,restaurantId:store._id,since:store.ifoodPdvSince,eventAt,
+      fullCode:event.fullCode,orderId:event.orderId.toLowerCase()}))throw new BadRequestException('Evento divergente.');
   }
 
   async drain() {
     if (!pdvConfigured() || this.running) return;
     this.running = true;
     try {
+      // Reopen exhausted work in small batches, including records left by
+      // previous versions. Keep dead letters identifiable between attempts.
+      const overdue=await this.events.find({nextAttemptAt:null,failedAt:{$lte:new Date(Date.now()-900000)}})
+        .select('_id').limit(10).lean();
+      if(overdue.length)await this.events.updateMany({_id:{$in:overdue.map(e=>e._id)},nextAttemptAt:null,failedAt:{$exists:true}},
+        {$set:{nextAttemptAt:new Date(),attempts:0},$unset:{expiresAt:1}});
       for (let i = 0; i < 25; i++) {
         // An atomic lease lets another dyno resume after a restart.
         const job = await this.events.findOneAndUpdate({ nextAttemptAt: { $lte: new Date() } }, {
@@ -106,11 +117,12 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
             fullCode: job.fullCode, createdAt: job.eventAt.toISOString(),
           });
         } catch { /* Temporary OAuth, order API or database failure. */ }
-        const retry = !done && job.attempts < 10;
-        if (!done && !retry) this.log.warn({ event: 'ifood.webhook.exhausted', jobId: String(job._id), attempts: job.attempts });
+        const retry = !done&&job.attempts<10;
+        if(done&&job.receivedAt)this.log.log({event:'ifood.pdv.projection',elapsedMs:Date.now()-job.receivedAt.getTime(),attempt:job.attempts});
+        if (!done && job.attempts%10===0) this.log.warn({ event: 'ifood.webhook.exhausted', jobId: String(job._id), attempts: job.attempts });
         await this.events.updateOne({ _id: job._id, attempts: job.attempts }, retry
-          ? { $set: { nextAttemptAt: new Date(Date.now() + Math.min(300000, 2000 * 2 ** job.attempts)) } }
-          : { $unset: { nextAttemptAt: 1 }, $set: { expiresAt: new Date(Date.now() + 7 * 86400000), ...(!done && { failedAt: new Date() }) } });
+          ? { $set: { failedAt:new Date(), nextAttemptAt: new Date(Date.now() + Math.min(300000, 2000 * 2 ** Math.min(job.attempts,8))) } }
+          : { $unset: { nextAttemptAt: 1,...(done&&{failedAt:1}) }, $set: { ...(done?{projectedAt:new Date()}:{failedAt:new Date()}),expiresAt: new Date(Date.now() + 7 * 86400000) } });
       }
     } finally { this.running = false; }
   }
@@ -137,7 +149,7 @@ export class IfoodWebhookController {
     const mac = createHmac('sha256', signingKey).update(req.rawBody).digest();
     if (!timingSafeEqual(mac, Buffer.from(signature, 'hex'))) throw new UnauthorizedException();
     try {
-      return await this.webhook.accept(req.body);
+      return await consumeEnvelope(req.body,event=>this.webhook.accept(event));
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
       throw new ServiceUnavailableException();

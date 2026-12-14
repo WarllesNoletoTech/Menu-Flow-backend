@@ -378,7 +378,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
     const order = await this.orders.findById(orderId).lean();
     if (!order || order.fulfillment !== 'DELIVERY') return;
     if (!['ACCEPTED', 'PREPARING', 'READY'].includes(order.status)) return;
-    if (order.rappidexDeliveryId) return;
+    if (order.rappidexDeliveryId || (order.logisticsOwner && order.logisticsOwner!=='RAPPIDEX')) return;
 
     const activated = await this.orders.updateOne(
       {
@@ -387,7 +387,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         rappidexDeliveryId: { $in: [null, ''] },
         rappidexCancelRequested: { $ne: true },
         rappidexSyncRequested: { $ne: true },
-        rappidexSyncStatus: { $in: [null, 'WAITING_ACCEPTANCE'] },
+        logisticsOwner:{$in:[null,'RAPPIDEX']},rappidexSyncStatus: { $in: [null, 'WAITING_ACCEPTANCE'] },
       },
       {
         $set: {
@@ -404,7 +404,8 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
   private async syncOrder(orderId: string) {
     if (!Types.ObjectId.isValid(orderId)) return;
     const order = await this.orders.findById(orderId).lean();
-    if (!order || order.fulfillment !== 'DELIVERY' || !order.rappidexSyncRequested) return;
+    if (!order || order.fulfillment !== 'DELIVERY' || !order.rappidexSyncRequested ||
+        (order.logisticsOwner&&order.logisticsOwner!=='RAPPIDEX')) return;
     if (!['ACCEPTED', 'PREPARING', 'READY'].includes(order.status)) return;
 
     if (order.rappidexDeliveryId) {
@@ -423,6 +424,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         status: { $in: ['ACCEPTED', 'PREPARING', 'READY'] },
         rappidexDeliveryId: { $in: [null, ''] },
         rappidexSyncRequested: true,
+        logisticsOwner: {$in:[null,'RAPPIDEX']}, courierStage:null,
         rappidexCancelRequested: { $ne: true },
         rappidexSyncStatus: { $in: [null, 'PENDING', 'FAILED'] },
         $or: rappidexDue('rappidexSyncNextAttemptAt', now),
@@ -484,6 +486,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
               rappidexSyncRequested: false,
               rappidexReleaseRequested: false,
               rappidexCancelRequested: false,
+              ...(local&&{logisticsOwner:'UNRESOLVED'}),
               rappidexSyncStatus: local?'OWN_PENDING':['OWN','MANUAL','DETACHED','WAITING_ACCEPTANCE','PENDING'].includes(reason)?'REFUSED':reason,
               courierDue:new Date(),
               rappidexSyncError: response.message || '',
@@ -886,7 +889,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
         return;
       }
       if(receipt.found!==true||receipt.cancelled!==true||receipt.deliveryId!==order.rappidexDeliveryId||receipt.locked||receipt.finished)throw new Error();
-      await this.orders.updateOne(key,{$set:{rappidexDetachedId:receipt.deliveryId,rappidexSyncStatus:'DETACHED',courierDue:new Date(),
+      await this.orders.updateOne(key,{$set:{rappidexDetachedId:receipt.deliveryId,logisticsOwner:'UNRESOLVED',rappidexSyncStatus:'DETACHED',courierDue:new Date(),
         rappidexSyncRequested:false,rappidexReleaseRequested:false,rappidexSyncError:''},$inc:{__v:1},
         $unset:{rappidexDetachAfter:1,rappidexDeliveryId:1,rappidexStatus:1,rappidexStatusLabel:1,rappidexMotoboyName:1,rappidexMotoboyPhone:1}});
     }catch{
@@ -907,12 +910,12 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
       const unqueued = await this.orders.find({
         fulfillment: 'DELIVERY', status: { $in: recoverable },
         rappidexDeliveryId: { $in: [null, ''] }, rappidexSyncRequested: { $ne: true },
-        rappidexCancelRequested: { $ne: true }, courierStage:null, rappidexStatus:null, rappidexSyncStatus:{$in:oldNoLink},
+        rappidexCancelRequested: { $ne: true }, logisticsOwner:{$in:[null,'RAPPIDEX']}, courierStage:null, rappidexStatus:null, rappidexSyncStatus:{$in:oldNoLink},
       }).select('_id').sort({ createdAt: 1, _id: 1 }).limit(20).lean();
       if (unqueued.length) await this.orders.updateMany({
         _id: { $in: unqueued.map(order => order._id) }, fulfillment: 'DELIVERY', status: { $in: recoverable },
         rappidexDeliveryId: { $in: [null, ''] }, rappidexSyncRequested: { $ne: true },
-        rappidexCancelRequested: { $ne: true }, courierStage:null, rappidexStatus:null, rappidexSyncStatus:{$in:oldNoLink},
+        rappidexCancelRequested: { $ne: true }, logisticsOwner:{$in:[null,'RAPPIDEX']}, courierStage:null, rappidexStatus:null, rappidexSyncStatus:{$in:oldNoLink},
       }, { $set: { rappidexSyncRequested: true, rappidexSyncStatus: 'PENDING', rappidexSyncNextAttemptAt: readyAt }, $inc: { __v: 1 } });
 
       const [cancellations, releases, creations] = await Promise.all([
@@ -930,7 +933,7 @@ export class RappidexIntegrationService implements OnModuleInit, OnModuleDestroy
           ],
         }).select('_id').sort({ rappidexReleaseNextAttemptAt: 1, createdAt: 1, _id: 1 }).limit(20).lean(),
         this.orders.find({
-          rappidexSyncRequested: true, fulfillment: 'DELIVERY', status: { $in: live },
+          rappidexSyncRequested: true, logisticsOwner: {$in:[null,'RAPPIDEX']}, courierStage:null, fulfillment: 'DELIVERY', status: { $in: live },
           rappidexCancelRequested: { $ne: true }, rappidexSyncStatus: { $in: [null, 'PENDING', 'FAILED'] },
           $or: rappidexDue('rappidexSyncNextAttemptAt', readyAt),
           $and: [{ $or: [{ rappidexLastAttemptAt: null }, { rappidexLastAttemptAt: { $lt: new Date(readyAt.getTime() - 20_000) } }] }],

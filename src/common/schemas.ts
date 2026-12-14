@@ -100,6 +100,7 @@ export class Restaurant {
   @Prop({select:false}) ifoodLogisticsSince?:Date;
   // Bind the explicit management grant to the exact merchant, never to a store name.
   @Prop({ select: false, match: IFOOD_UUID }) ifoodManagedMerchantId?: string;
+  @Prop({ select: false }) ifoodLogisticsPollAfter?: Date;
   @Prop({ select: false }) ifoodPollAfter?: Date;
   @Prop({ min: 0, select: false }) ifoodRevision?: number;
   @Prop({ enum: EstablishmentType, default: EstablishmentType.RESTAURANT })
@@ -421,6 +422,7 @@ export class Order {
 
   // Rappidex metadata is kept separate from Menu Flow's own order status.
   // Delivery orders can be dispatched asynchronously without blocking checkout.
+  @Prop({type:String,enum:['OWN','MANUAL','RAPPIDEX','NONE','UNRESOLVED']}) logisticsOwner?:string;
   @Prop({ default: false, index: true }) rappidexSyncRequested?: boolean;
   @Prop({ trim: true }) rappidexSyncStatus?: string;
   @Prop({ min: 0, default: 0 }) rappidexSyncAttempts?: number;

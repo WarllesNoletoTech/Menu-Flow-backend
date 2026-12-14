@@ -78,9 +78,15 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
       orderType:'DELIVERY',delivery:{deliveredBy:'MERCHANT',deliveryAddress:{formattedAddress:'Rua de teste 1',neighborhood:'Centro'}},
       items:[{name:'Produto',quantity:1}],total:{orderAmount:30,deliveryFee:5},customer:{phone:{number:'5594999999999'}}});
     const realId=randomUUID();
-    t.mock.method(client,'details',async id=>details(id,id!==realId));
+    let unavailable=false;
+    t.mock.method(client,'details',async id=>{
+      if(unavailable)throw new Error('details unavailable');
+      return details(id,id!==realId);
+    });
     const actions=[];
-    t.mock.method(client,'action',async(id,action,payload)=>{actions.push({id,action,payload});return {status:202};});
+    t.mock.method(client,'action',async(id,action,payload)=>{actions.push({id,action,payload});
+      if(action==='verifyDeliveryCode'&&payload?.code==='654321')return {status:200,body:{orderId:id,status:'VERIFIED'}};
+      return {status:202};});
     const original=global.fetch,remote=[];
     t.mock.method(global,'fetch',async(input,init)=>{
       if(String(input).startsWith(env.RAPPIDEX_API_URL)){
@@ -100,6 +106,13 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.ok(row);assert.equal(row.status,statuses.CONFIRMED);assert.equal(row.logisticsChannel,'TEST');
     assert.equal(await orders.countDocuments({orderId}),1);assert.equal(await orders.countDocuments({orderId:realId}),0);
     assert.equal(await db.collection('ifood_logistics_operational_events').countDocuments({merchantId,id:accepted.id}),1);
+    const page = await request('/restaurants/me/ifood-orders?group=in_progress',owner);
+    assert.equal(page.enabled,true,'Logistics-only imports are visible in the PDV');
+    assert.equal(page.items.length,1);
+    assert.deepEqual(page.items[0].actions,[]);
+    assert.equal(page.items[0].manageable,false);
+    assert.equal((await request('/restaurants/integrations/ifood-orders?group=in_progress',admin)).items.length,1);
+    assert.deepEqual((await request('/restaurants/me/ifood-orders?group=in_progress',other)).items,[]);
     await worker.tick();
     const jobs=db.collection('courier_jobs');
     assert.equal(await jobs.countDocuments({_id:row._id}),0,'no local delivery without remote isolation');
@@ -111,9 +124,23 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.ok(visible.jobs.some(j=>j.id===String(row._id)&&j.stage==='WAITING'));
     assert.ok(!(await request('/couriers',other)).jobs.some(j=>j.id===String(row._id)));
     const command=(token,action,version,expected=201)=>request('/couriers/jobs/'+row._id,token,{action,version},'POST',expected);
+    await command(owner,'RELEASE',job.version,409);
+    await command(courier.token,'ACCEPT',job.version,409);
+    assert.equal(actions.length,0,'never publish a courier job during preparation');
+    await send(event('READY_TO_PICKUP'));await operational.drainIntake();await worker.tick();
+    job=await jobs.findOne({_id:row._id});
     await command(owner,'RELEASE',job.version);
     job=await jobs.findOne({_id:row._id});assert.equal(job.stage,'FREE');
-    await command(courier.token,'ACCEPT',job.version);
+    unavailable=true;
+    await command(courier.token,'ACCEPT',job.version,409);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(String(job.driver),courier.id);
+    assert.equal(job.logistics.step,0);
+    assert.equal(actions.length,0);
+    assert.ok(job.logistics.retryAt);
+    unavailable=false;
+    await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
+    await command(courier.token,'LOGISTICS_ASSIGN',job.version);
     job=await jobs.findOne({_id:row._id});assert.equal(job.stage,'ASSIGNED');assert.equal(job.price,0);
     assert.equal(actions.length,1);assert.equal(actions[0].action,'assignDriver');
     assert.equal(job.logistics.step,0,'HTTP 202 is not official confirmation');
@@ -121,18 +148,195 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
       await send(event(code));await operational.drainIntake();await worker.tick();
       job=await jobs.findOne({_id:row._id});assert.equal(job.logistics.step,step);
     };
+    await command(courier.token,'PICKED',job.version,409);
     await confirm('ASSIGN_DRIVER',1);
     await command(courier.token,'GOING_ORIGIN',job.version);await confirm('GOING_TO_ORIGIN',2);
     await command(courier.token,'AT_ORIGIN',job.version);await confirm('ARRIVED_AT_ORIGIN',3);
-    await command(courier.token,'PICKED',job.version,409);
     assert.equal(actions.some(a=>a.action==='dispatch'),false);
-    await send(event('READY_TO_PICKUP'));await operational.drainIntake();await worker.tick();
-    job=await jobs.findOne({_id:row._id});
     await command(courier.token,'PICKED',job.version);await confirm('DISPATCHED',4);
     await command(courier.token,'ARRIVED',job.version);await confirm('ARRIVED_AT_DESTINATION',5);
-    await confirm('CONCLUDED',5);
+    await confirm('DELIVERY_DROP_CODE_REQUESTED',5);
+    await command(courier.token,'DONE',job.version,400);
+    await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'654321'},'POST',201);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(job.stage,'VERIFYING');
+    assert.equal(JSON.stringify(job).includes('654321'),false);
+    const finish=worker.finish.bind(worker);
+    const failure=t.mock.method(worker,'finish',async(...args)=>{
+      await finish(...args);
+      throw new Error('transaction interrupted before commit');
+    });
+    await confirm('CONCLUDED',6);
+    assert.equal(job.stage,'VERIFYING','a failed commit must not close the job');
+    assert.ok((await orders.findOne({orderId})).courierDue);
+    failure.mock.restore();
+    await orders.updateOne({orderId},{$set:{courierDue:new Date(0)}});
+    await worker.tick();
+    job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'DONE');
     assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
-    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination']);
+    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode']);
+  });
+  test('only persisted members of the polled batch qualify for acknowledgment',async t=>{
+    const valid=event('ASSIGN_DRIVER',randomUUID());
+    const batch=[valid,valid,event('CONFIRMED',randomUUID(),randomUUID()),
+      {...event('PLACED'),createdAt:'2000-01-01T00:00:00Z'},event('UNKNOWN'),{...event('CONFIRMED'),orderId:'bad'}];
+    const ack=[];
+    const poll=t.mock.method(client,'poll',async ids=>{assert.deepEqual(ids,[merchantId]);return batch;});
+    t.mock.method(client,'acknowledge',async ids=>{
+      const journal=db.collection('ifood_logistics_operational_events');
+      for(const id of ids){
+        const row=await journal.findOne({merchantId,id});
+        assert.equal(row?.source,'POLLING');
+        assert.equal(String(row?.restaurantId),store.id);
+        ack.push(id);
+      }
+    });
+    await Promise.all([operational.poll(),operational.poll()]);
+    await operational.poll();
+    assert.equal(poll.mock.callCount(),1);
+    assert.deepEqual(ack,[valid.id]);
+    await assert.rejects(operational.accept({...valid,orderId:randomUUID()}),/divergente/);
+  });
+
+  test('exclusive LIVE intake survives a rate limit, merges PDV and releases once without Rappidex',async t=>{
+    const {generateKeyPairSync,sign}=require('node:crypto');
+    const {IfoodOrders}=require('../dist/restaurants/ifood-orders');
+    const {LogisticsHttpError}=require('../dist/restaurants/ifood-logistics-client');
+    const {initialRoute}=require('../dist/restaurants/ifood-logistics-policy');
+    const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+    const merchant=randomUUID(),id=randomUUID();
+    const since=Date.now()-10000,until=Date.now()+120000;
+    const key=foreign.id+':'+merchant;
+    const signature=sign(null,Buffer.from(['menuflow-exclusive-v1',foreign.id,merchant,since,until].join(':')),privateKey).toString('base64');
+    const grants=JSON.stringify({[key]:{since,until,signature}});
+    const config={IFOOD_EXCLUSIVITY_PUBLIC_KEY:publicKey.export({type:'spki',format:'pem'}),IFOOD_EXCLUSIVITY_GRANTS:grants,
+      IFOOD_PDV_ENABLED:'false',IFOOD_CLIENT_ID:'pdv-only',IFOOD_CLIENT_SECRET:'pdv-secret',IFOOD_EVENT_MODE:'webhook'};
+    const restore=Object.keys(config).map(k=>[k,process.env[k]]);
+    t.after(()=>{for(const [k,v] of restore)if(v===undefined)delete process.env[k];else process.env[k]=v;});
+    Object.assign(process.env,config);
+    await db.model('Restaurant').updateOne({_id:foreign._id},{$set:{autoRelease:true}});
+    await configure(foreign.id,{mode:'LIVE',merchantId:merchant,productionApproved:true});
+    const binding=await db.model('Restaurant').findById(foreign._id).select('+ifoodLogisticsSince').lean();
+    const placedAt=new Date();
+    const decision={restaurantId:foreign.id,merchantId:merchant,placedAt,orderType:'DELIVERY',deliveredBy:'MERCHANT',test:false};
+    assert.equal(initialRoute(decision,'OWN').owner,'OWN');
+    assert.equal(initialRoute({...decision,restaurantId:store.id},'OWN').owner,'UNRESOLVED');
+    assert.equal(initialRoute({...decision,placedAt:new Date(since-1)},'OWN').owner,'UNRESOLVED');
+    assert.equal(initialRoute({...decision,deliveredBy:'IFOOD'},'OWN').owner,'IFOOD');
+    assert.equal(initialRoute({...decision,orderType:'TAKEOUT'},'RAPPIDEX').owner,'NONE');
+    process.env.IFOOD_EXCLUSIVITY_GRANTS=JSON.stringify({[key]:{since,until:until+10000,signature}});
+    assert.equal(initialRoute(decision,'OWN').owner,'UNRESOLVED');
+    process.env.IFOOD_EXCLUSIVITY_GRANTS=grants;
+
+    const details={id,merchant:{id:merchant},createdAt:placedAt.toISOString(),orderType:'DELIVERY',
+      delivery:{deliveredBy:'MERCHANT',deliveryAddress:{formattedAddress:'Rua 1',neighborhood:'Centro'}}};
+    const original=global.fetch,remote=[];
+    t.mock.method(global,'fetch',async(input,init)=>{
+      if(String(input).startsWith(url))return original(input,init);
+      remote.push(String(input));throw new Error('external transport unavailable');
+    });
+    let first=true;
+    t.mock.method(client,'details',async order=>{
+      assert.equal(order,id);
+      if(first){first=false;throw new LogisticsHttpError(429,8000);}
+      return details;
+    });
+    const confirmed=event('CONFIRMED',id,merchant);
+    await send({events:[confirmed,confirmed]});
+    await operational.drainIntake();
+    const queue=db.collection('ifood_logistics_operational_events');
+    const record=await queue.findOne({merchantId:merchant,id:confirmed.id});
+    assert.match(record.intakeError,/429/);
+    assert.ok(record.intakeDue>new Date());
+    const orders=db.model('IfoodOrder'),jobs=db.collection('courier_jobs');
+    assert.equal(await orders.countDocuments({orderId:id}),0);
+    await queue.updateOne({_id:record._id},{$set:{intakeDue:new Date(0)}});
+    const restarted=new IfoodLogisticsOperational(db,db.model('Restaurant'),orders,client,operational.legacy,app.get(IfoodOrders));
+    await restarted.requireIndexes();
+    await Promise.all([restarted.drainIntake(),operational.drainIntake()]);
+    assert.equal((await queue.findOne({_id:record._id})).attempts,2);
+    await worker.tick();await sync.tick();
+    const row=await orders.findOne({orderId:id}).lean();
+    assert.equal(row.owner,'OWN');
+    assert.equal(row.totalCents,undefined);
+    assert.equal((await jobs.findOne({_id:row._id})).stage,'WAITING');
+    const list=async()=>request('/restaurants/me/ifood-orders?group=in_progress',other);
+    assert.deepEqual((await list()).items[0].actions,[]);
+    assert.deepEqual((await request('/restaurants/me/ifood-orders?group=in_progress',owner)).items,[]);
+
+    process.env.IFOOD_PDV_ENABLED='true';
+    const pdv=app.get(IfoodOrders),scope={_id:foreign._id,ifoodWidgetMerchantId:merchant,ifoodPdvSince:binding.ifoodLogisticsSince};
+    await db.model('Restaurant').updateOne({_id:foreign._id},{$set:{ifoodPdvSince:scope.ifoodPdvSince,ifoodManagedMerchantId:merchant}});
+    t.mock.method(pdv,'call',async()=>Response.json({...details,customer:{name:'Cliente único'},items:[{name:'Pizza',quantity:1}],total:{orderAmount:39}}));
+    assert.equal(await pdv.receive(scope,confirmed),true);
+    const page=await list();
+    assert.equal(page.items.length,1);
+    assert.equal(page.items[0].totalCents,3900);
+    assert.equal(page.items[0].preparation.customer,'Cliente único');
+    assert.equal(page.items[0].manageable,true);
+    const adminPage=await request('/restaurants/integrations/ifood-orders?group=in_progress',admin);
+    assert.equal(adminPage.items[0].preparation,undefined);
+    assert.equal(adminPage.items[0].identity,page.items[0].identity);
+    const ready=event('READY_TO_PICKUP',id,merchant);
+    await send([ready,ready]);await operational.drainIntake();await worker.tick();
+    await send(event('PLACED',id,merchant));await operational.drainIntake();await worker.tick();await sync.tick();
+    assert.equal(await orders.countDocuments({orderId:id}),1);
+    assert.equal((await jobs.findOne({_id:row._id})).stage,'FREE');
+    const result=await list();
+    assert.equal(result.items[0].status,statuses.READY_TO_PICKUP);
+    assert.equal(result.items[0].totalCents,3900);
+    assert.deepEqual(remote,[]);
+  });
+  test('Rappidex mode reuses a remote delivery after downtime and never takes over on a generic refusal',async t=>{
+    const remoteStore=await db.model('Restaurant').create({name:'Rota remota',slug:randomUUID(),logisticsMode:'RAPPIDEX',ownAllowed:true});
+    const merchant=randomUUID(),id=randomUUID(),deliveryId=randomUUID();
+    await configure(remoteStore.id,{mode:'LIVE',merchantId:merchant,productionApproved:true});
+    const placedAt=new Date().toISOString();
+    t.mock.method(client,'details',async orderId=>({id:orderId,createdAt:placedAt,merchant:{id:merchant},
+      orderType:'DELIVERY',delivery:{deliveredBy:'MERCHANT',deliveryAddress:{formattedAddress:'Rua 1'}}}));
+    const original=global.fetch,calls=[];
+    let response;
+    t.mock.method(global,'fetch',async(input,init)=>{
+      if(String(input).startsWith(url))return original(input,init);
+      const body=JSON.parse(init.body);
+      calls.push({url:String(input),body});
+      if(!response)throw new Error('offline');
+      return Response.json(response);
+    });
+    const action=t.mock.method(client,'action',async()=>{throw new Error('no local commands');});
+    const orders=db.model('IfoodOrder'),jobs=db.collection('courier_jobs');
+    const filter={restaurantId:remoteStore._id,merchantId:merchant,orderId:id};
+    const read=()=>orders.findOne(filter).lean();
+    const retry=async()=>{
+      await orders.updateOne(filter,{$set:{rappidexSyncAfter:new Date(0)}});
+      await sync.tick();await worker.tick();
+    };
+    await send(event('CONFIRMED',id,merchant));await operational.drainIntake();
+    await sync.tick();await worker.tick();
+    assert.equal((await read()).owner,'UNRESOLVED');
+    assert.ok((await read()).rappidexSyncAfter);
+    response={found:false,linked:false};
+    await retry();
+    assert.equal((await read()).owner,'UNRESOLVED');
+    response={found:true,merchantId:merchant,orderId:id,deliveryId,status:'AGUARDANDO_LIBERACAO'};
+    await retry();
+    const linked=await read();
+    assert.equal(linked.owner,'RAPPIDEX');
+    assert.equal(linked.rappidexDeliveryId,deliveryId);
+    await db.model('Restaurant').updateOne({_id:remoteStore._id},{$set:{logisticsMode:'OWN'}});
+    assert.deepEqual(calls.map(c=>c.body.action),['STATUS','STATUS','STATUS']);
+    await send(event('READY_TO_PICKUP',id,merchant));await operational.drainIntake();
+    response.status='PENDENTE';
+    await sync.tick();await worker.tick();
+    assert.equal(calls.at(-1).body.action,'READY');
+    assert.equal(calls.at(-1).body.deliveryId,deliveryId);
+    await retry();
+    assert.equal(calls.at(-1).body.action,'STATUS');
+    assert.equal(calls.filter(c=>c.body.action==='READY').length,1);
+    assert.ok(calls.every(c=>c.url.endsWith('/ifood/sync')&&c.body.reserveLocal===false));
+    assert.equal(await jobs.countDocuments({_id:linked._id}),0);
+    assert.equal(await db.collection('courier_earnings').countDocuments({job:linked._id}),0);
+    assert.equal(action.mock.callCount(),0);
   });
 });

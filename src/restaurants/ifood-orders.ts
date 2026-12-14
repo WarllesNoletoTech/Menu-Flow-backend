@@ -1,4 +1,6 @@
-import { automaticRouting } from '../integrations/rappidex-binding';
+import { createHash } from 'node:crypto';
+import { retryMs } from './ifood-logistics-client';
+import { coordinatesMap } from '../common/delivery-map';
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -7,14 +9,14 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
-import { isHomologationOrder, standaloneIntake, logisticsOwner } from './ifood-logistics-policy';
+import { isHomologationOrder, initialRoute, logisticsOwner, exclusiveWindow, type LogisticsOwner } from './ifood-logistics-policy';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
 import { inTrialWindow } from './ifood-logistics-trial-policy';
 import { channelFor,OperationalMode } from './ifood-logistics-operational-policy';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
-type Item = { name: string; quantity: number; options?: Component[] };
+type Item = { observations?: string; name: string; quantity: number; options?: Component[] };
 const selectionFields = { _id: false, name: String, quantity: Number };
 const componentFields = { ...selectionFields, customizations: { type: [selectionFields], default: undefined } };
 
@@ -27,8 +29,8 @@ function selection(value: Selection): Selection {
   }
   return { name: value.name.trim(), quantity: value.quantity ?? undefined };
 }
-function projectItem({ name, quantity, options }: Item) {
-  return { name, quantity, options: options?.map(option => ({
+function projectItem({ name, quantity, options, observations }: Item) {
+  return { name, quantity, ...(typeof observations==='string' && {observations}), options: options?.map(option => ({
     ...selection(option), customizations: option.customizations?.map(selection),
   })) };
 }
@@ -43,6 +45,13 @@ function cents(value?: number) {
 export type Destination={address:string;neighborhood:string;phone:string;notes:string;payment:string;collect?:number;change?:number;requiresExternalCode:boolean};
 @Schema({ timestamps: true })
 export class IfoodOrder {
+  @Prop({type:String,enum:['NONE','IFOOD','OWN','MANUAL','RAPPIDEX','UNRESOLVED']}) owner?: LogisticsOwner;
+  @Prop({type:String,enum:['OWN','MANUAL','RAPPIDEX']}) requestedMode?: string;
+  @Prop() exclusiveUntil?:Date;
+  @Prop() pdvImportedAt?:Date;
+  @Prop() logisticsImportedAt?:Date;
+  @Prop() rappidexCheckedAt?:Date;
+  @Prop({type:Object,select:false}) preparation?: ReturnType<typeof preparation>;
   @Prop() courierStage?:string;
   @Prop({type:String,enum:['TEST','LIVE']}) logisticsChannel?:OperationalMode;
   @Prop() rappidexTestIsolated?:boolean;
@@ -69,11 +78,11 @@ export class IfoodOrder {
   @Prop() rappidexDeliveryId?: string;
   @Prop() rappidexStatus?: string;
   @Prop() rappidexSyncAfter?: Date;
-  @Prop({ required: true }) totalCents!: number;
+  @Prop() totalCents?: number;
   @Prop() subtotalCents?: number;
   @Prop() deliveryFeeCents?: number;
   @Prop() benefitsCents?: number;
-  @Prop({ type: [{ ...selectionFields, options: { type: [componentFields], default: undefined } }] }) items!: Item[];
+  @Prop({ type: [{ ...selectionFields, observations: String, options: { type: [componentFields], default: undefined } }] }) items!: Item[];
 }
 export const IfoodOrderSchema = SchemaFactory.createForClass(IfoodOrder);
 IfoodOrderSchema.index({ courierDue: 1 }, { sparse:true });
@@ -100,8 +109,24 @@ const groups = {
   cancelled: [statuses.CANCELLED],
 };
 type Query = { group?: string; page?: string; limit?: string; start?: string; end?: string };
-type ListingStore = Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodPdvSince' | 'timezone' | 'ifoodManagedMerchantId' | 'logisticsMode'>
+type ListingStore = Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodPdvSince' | 'timezone' | 'ifoodManagedMerchantId' | 'logisticsMode' | 'ifoodLogisticsMerchantId' | 'ifoodLogisticsSince' | 'ifoodLogisticsMode'>
   & { _id: Types.ObjectId; name?: string; tradeName?: string };
+const listingFields = 'ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId timezone logisticsMode ifoodLogisticsMode ifoodLogisticsMerchantId ifoodLogisticsSince';
+// Keep each activation window attached to its own channel. Taking the earliest
+// date would leak old PDV orders through a newer Logistics-only binding.
+function readScopes(store:ListingStore) {
+  const merchantId=store.ifoodWidgetMerchantId;
+  if(!merchantId)return [];
+  const key={restaurantId:store._id,merchantId};
+  const pdv=store.ifoodPdvSince&&pdvConfigured();
+  const mode=store.ifoodLogisticsMode;
+  return [
+    ...(pdv?[{...key,placedAt:{$gte:store.ifoodPdvSince!}}]:[]),
+    ...(store.ifoodLogisticsMerchantId===merchantId&&store.ifoodLogisticsSince&&(mode==='TEST'||mode==='LIVE')
+      ?[{...key,logisticsChannel:mode,placedAt:{$gte:store.ifoodLogisticsSince},
+          test:mode==='TEST'?true:{$ne:true}}]:[]),
+  ];
+}
 type OrderEvent = { id: string; merchantId: string; orderId: string; fullCode: string; createdAt: string };
 export function supportedOrderCode(code: string) { return Object.hasOwn(statuses, code); }
 export function isOrderEvent(value: unknown): value is OrderEvent {
@@ -112,12 +137,28 @@ export function isOrderEvent(value: unknown): value is OrderEvent {
     && typeof event.createdAt === 'string' && Number.isFinite(Date.parse(event.createdAt));
 }
 type Details = {
-  test?: boolean; isTest?:boolean; orderType?: string; delivery?: { deliveredBy?: string; deliveryAddress?:{formattedAddress?:string;streetName?:string;streetNumber?:string;neighborhood?:string;complement?:string;reference?:string;city?:string;state?:string}; observations?:string; deliveryCode?:unknown; deliveryCodeRequired?:boolean };
-  customer?:{phone?:{number?:string}};
+  test?: boolean; isTest?:boolean; orderType?: string; delivery?: { deliveredBy?: string; deliveryAddress?:{coordinates?:{latitude?:number;longitude?:number};formattedAddress?:string;streetName?:string;streetNumber?:string;neighborhood?:string;complement?:string;reference?:string;city?:string;state?:string}; observations?:string; deliveryCode?:unknown; deliveryCodeRequired?:boolean };
+  preparationStartDateTime?:string; preparationTime?:number; customer?:{name?:string;phone?:{number?:string}};
   payments?:{pending?:number;methods?:Array<{method?:string;prepaid?:boolean;cash?:{changeFor?:number}}>};
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number; subTotal?: number; deliveryFee?: number; benefits?: number }; items: Item[];
 };
+// Only merchant-facing fields. No phone, codes or raw payment payload in the feed.
+function preparation(order:Details) {
+  const address=order.delivery?.deliveryAddress;
+  const coords=address?.coordinates;
+  const text=(value:unknown)=>typeof value==='string'?value.trim()||undefined:undefined;
+  return {
+    customer:text(order.customer?.name),
+    address:text(address?.formattedAddress)||[text(address?.streetName),text(address?.streetNumber)].filter(Boolean).join(', ')||undefined,
+    neighborhood:text(address?.neighborhood), complement:text(address?.complement),
+    map:coordinatesMap(coords?.latitude,coords?.longitude),
+    notes:text(order.delivery?.observations),
+    payment:order.payments?.methods?.map(m=>text(m.method)).filter(Boolean).join(', ')||undefined,
+    minutes:Number.isFinite(order.preparationTime)?order.preparationTime:undefined,
+    start:text(order.preparationStartDateTime),
+  };
+}
 function destination(order:Details,allowTest=false):Destination|undefined {
   if(order.delivery?.deliveredBy!=='MERCHANT'||order.orderType!=='DELIVERY'||((order.test===true||order.isTest===true)&&!allowTest)) return;
   const a=order.delivery.deliveryAddress;
@@ -170,11 +211,11 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   onModuleDestroy() { clearInterval(this.timer); }
 
   async list(restaurantId: string, query: Query = {}) {
-    if (!pdvConfigured()) return { enabled: false, items: [] };
     const store = await this.stores.findOne({ _id: restaurantId, blocked: false })
-      .select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId timezone logisticsMode').lean();
-    if (!store?.ifoodPdvSince || !store.ifoodWidgetMerchantId) return { enabled: false, items: [] };
-    const base = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, placedAt: { $gte: store.ifoodPdvSince } };
+      .select(listingFields).lean();
+    const scopes=store?readScopes(store):[];
+    if (!store || !scopes.length) return { enabled: false, items: [] };
+    const base = { $or:scopes };
     const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test -_id';
     // Preserve the original, ungrouped inbox for existing clients.
     if (query.group === undefined) {
@@ -185,15 +226,15 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   }
 
   async listAdmin(query: Query & { city?: string; state?: string }) {
-    if (!pdvConfigured()) return { enabled: false, items: [] };
     if ([query.city, query.state].some(value => value !== undefined && (typeof value !== 'string' || value.length > 120))) {
       throw new BadRequestException('Cidade ou estado inválido.');
     }
     const stores = await this.stores.find({
-      blocked: false, ifoodPdvSince: { $type: 'date' }, ifoodWidgetMerchantId: { $type: 'string' },
+      blocked: false, ifoodWidgetMerchantId: { $type: 'string' },
+      $or:[{ifoodPdvSince:{$type:'date'}},{ifoodLogisticsMode:{$in:['TEST','LIVE']}}],
       ...(query.city?.trim() && { city: query.city.trim() }),
       ...(query.state?.trim() && { state: query.state.trim().toUpperCase() }),
-    }).select('name tradeName timezone ifoodWidgetMerchantId ifoodPdvSince').lean();
+    }).select('name tradeName '+listingFields).lean();
     return this.grouped(query, stores);
   }
 
@@ -209,12 +250,11 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const ranges = new Map<string, ZonedRange>();
     // Keep each restaurant, current merchant and activation date in the same clause.
     const scopes = stores.flatMap(store => {
-      if (!store.ifoodPdvSince || !store.ifoodWidgetMerchantId) return [];
+      if (!store.ifoodWidgetMerchantId) return [];
       const zone = store.timezone || 'America/Sao_Paulo';
       if (query.start && query.end && !ranges.has(zone)) ranges.set(zone, zonedDateRange(query.start, query.end, zone));
       names.set(String(store._id), store.tradeName || store.name || 'Estabelecimento');
-      return [{ base: { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId,
-        placedAt: { $gte: store.ifoodPdvSince } }, range: ranges.get(zone) }];
+      return readScopes(store).map(base=>({base,range:ranges.get(zone)}));
     });
     if (!scopes.length) return { enabled: true, items: [], counts: { pending: 0, inProgress: 0, completed: 0, cancelled: 0 }, hasMore: false };
     const filter = (group: keyof typeof groups) => ({
@@ -222,8 +262,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       $or: scopes.map(({ base, range }) => range && (group === 'completed' || group === 'cancelled')
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
-    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy merchantId rappidexStatus -_id'
-      + (owner ? ' logisticsError logisticsChannel courierStage eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter ownIntake rappidexNoLink' : ' restaurantId');
+    const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy merchantId rappidexStatus owner courierStage logisticsError createdAt'
+      + (owner ? ' +preparation logisticsChannel eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter ownIntake rappidexNoLink' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
@@ -233,43 +273,67 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const windows=owner?.ifoodWidgetMerchantId&&rows.length&&this.logisticsSessions
       ? await this.logisticsSessions.windows(owner._id,owner.ifoodWidgetMerchantId,
         new Date(Math.min(...rows.map(r=>r.placedAt.getTime()))),new Date(Math.max(...rows.map(r=>r.placedAt.getTime())))) : [];
-    const items = rows.map(({ actionUntil, restaurantId, acceptedInMenuFlow, merchantId, rappidexDeliveryId, rappidexSyncAfter, ...order }) => {
+    const jobs = owner && rows.length ? await this.orders.db.collection('courier_jobs').find({
+      restaurantId:owner._id,source:'IFOOD',_id:{$in:rows.map(row=>row._id)},
+    },{projection:{driverName:1,stage:1,version:1,error:1}}).toArray():[];
+    const jobsById = new Map(jobs.map(job=>[String(job._id),job]));
+    const items = rows.map(({ _id, owner:decision, actionUntil, restaurantId, acceptedInMenuFlow, merchantId, rappidexDeliveryId, rappidexSyncAfter, ...order }) => {
+      const identity=createHash('sha256').update([String(owner?._id??restaurantId),merchantId,order.orderId].join(':')).digest('hex');
       const homologation = isHomologationOrder({ ...order, merchantId });
-      if (!owner) return { ...order, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
+      const logisticsOwnerValue=logisticsOwner({...order,owner:decision,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner?.logisticsMode);
+      if (!owner) return { ...order, identity, logisticsOwner:logisticsOwnerValue, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
-      const manageable = canManage(order, owner);
+      const manageable = !!owner.ifoodPdvSince && order.placedAt>=owner.ifoodPdvSince && pdvConfigured() && canManage(order, owner);
+      if(homologation)delete order.preparation;
+      const job=jobsById.get(String(_id));
+      const release=job?.stage==='WAITING'&&logisticsOwnerValue==='OWN'&&order.status===statuses.READY_TO_PICKUP&&!waiting
+        ? {id:String(_id),version:job.version}:undefined;
       const logisticsTrial=!!order.logisticsChannel||(order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w)));
-      return { ...order, homologation, logisticsTrial, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
+      return { ...order, identity, homologation, logisticsTrial, logisticsOwner:logisticsOwnerValue, driverName:job?.driverName, courierStage:job?.stage??order.courierStage, deliveryError:job?.error, release, manageable, waiting, actions: manageable && !waiting
         ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter,logisticsTrial })
-          .filter(action=>action!=='dispatch'||homologation||(!automaticRouting()&&owner.logisticsMode!=='OWN')) : [] };
+          .filter(action=>action!=='dispatch'||logisticsOwnerValue==='MANUAL') : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
     const total = query.group === 'in_progress' ? inProgress : counts[query.group as keyof typeof counts];
     return { enabled: true, items, counts, hasMore: page * limit < total };
   }
 
-  private async accessToken() {
+  private inflight?:Promise<string>;
+  private pausedUntil=0;
+  private rateLimit(response:Response){
+    if(response.status===429)this.pausedUntil=Math.max(this.pausedUntil,Date.now()+retryMs(response.headers.get('retry-after')));
+  }
+  private accessToken() {
+    if(Date.now()<this.pausedUntil)return Promise.reject(new IfoodHttpError(429));
+    return this.inflight??=this.loadToken().finally(()=>{this.inflight=undefined;});
+  }
+  private async loadToken() {
     if (!this.token || Date.now() >= this.token.expires) {
       const response = await fetch(api + '/authentication/v1.0/oauth/token', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         body: new URLSearchParams({ grantType: 'client_credentials',
           clientId: process.env.IFOOD_CLIENT_ID!.trim(), clientSecret: process.env.IFOOD_CLIENT_SECRET!.trim() }),
       });
+      this.rateLimit(response);
       if (!response.ok) throw new IfoodHttpError(response.status);
       const auth = await response.json() as { accessToken: string; expiresIn: number };
-      if (!auth.accessToken || !Number.isFinite(auth.expiresIn)) throw new Error('Resposta OAuth inválida');
+      if (!auth.accessToken || !Number.isFinite(auth.expiresIn)||auth.expiresIn<=0) throw new Error('Resposta OAuth inválida');
       this.token = { value: auth.accessToken, expires: Date.now() + (auth.expiresIn - 60) * 1000 };
     }
     return this.token.value;
   }
 
-  private async call(path: string, init: RequestInit = {}) {
+  private async call(path: string, init: RequestInit = {}, refresh=true):Promise<Response> {
     const token = await this.accessToken().catch(() => { throw new Error('OAuth iFood'); });
     const result = await fetch(api + path, {
       ...init, headers: { ...init.headers, Authorization: 'Bearer ' + token },
       redirect: 'error', signal: AbortSignal.timeout(8000),
     });
-    if (result.status === 401) this.token = undefined;
+    this.rateLimit(result);
+    if (result.status === 401) {
+      if(this.token?.value===token)this.token=undefined;
+      if(refresh&&(!init.method||init.method==='GET'))return this.call(path,init,false);
+    }
     if (!result.ok) throw new IfoodHttpError(result.status);
     return result;
   }
@@ -340,10 +404,12 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   async submit(actor: { sub: string; restaurantId: string }, orderId: string, input: IfoodActionDto, pickup=false) {
     const { store, order, path } = await this.managedOrder(actor.restaurantId, orderId);
     const { action, eventId } = input;
+    if(action==='dispatch'&&!pickup&&order.exclusiveUntil&&!exclusiveWindow(actor.restaurantId,order.merchantId,order.placedAt))
+      throw new ConflictException('Confirmação de exclusividade vencida.');
     if(action==='dispatch'&&(order.logisticsChannel||this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order)))
       throw new ConflictException('Pedido reservado ao Logistics. Utilize a aba Entregadores.');
-    if(action==='dispatch' && !isHomologationOrder(order) &&
-       (pickup ? order.courierStage!=='PICKED' : !!order.courierStage || store.logisticsMode==='OWN'||automaticRouting()))
+    const owner=logisticsOwner(order,store.logisticsMode);
+    if(action==='dispatch' && (pickup ? owner!=='OWN'||order.courierStage!=='PICKED' : owner!=='MANUAL'||!!order.courierStage))
       throw new ConflictException('O despacho é registrado na retirada pelo entregador.');
     if (order.eventId !== eventId || !allowedActions(pickup ? {...order,courierStage:undefined} : order).includes(action)) {
       throw new ConflictException('Ação indisponível para o status atual. Atualize os pedidos.');
@@ -361,7 +427,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     // A detach receipt or absence of responsibility must remain the same
     // when the command is claimed. A stale browser cannot override logistics.
     const logisticsSnapshot = action === 'dispatch' || action==='requestCancellation' ? {
-      courierStage: order.courierStage ?? null,
+      owner:order.owner??null, courierStage: order.courierStage ?? null,
       logisticsChannel:order.logisticsChannel??null,
       rappidexStatus: order.rappidexStatus ?? null,
       rappidexDeliveryId: order.rappidexDeliveryId ?? null,
@@ -401,7 +467,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         _id: order._id, restaurantId: store._id, merchantId: order.merchantId, orderId: order.orderId,
       }, { $set: {
         ...(action === 'confirm' ? { acceptedInMenuFlow: true } : { readyInMenuFlow: true }),
-        ...(!order.ownIntake && !order.rappidexLocalReserved && {rappidexSyncAfter: new Date()}), courierDue:new Date(),
+        ...(['UNRESOLVED','RAPPIDEX'].includes(owner) && !order.rappidexLocalReserved && {rappidexSyncAfter: new Date()}), courierDue:new Date(),
       } });
     }
     return { submitted: true };
@@ -432,18 +498,18 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
           });
           if (response.status === 204) continue;
           const events = await response.json() as OrderEvent[];
-          const accepted = [];
+          const accepted = new Set<string>();
           for (const event of events) {
             if (!isOrderEvent(event)) continue;
             const store = batch.get(event.merchantId.toLowerCase());
             if (!store) continue;
             try {
-              if (await this.receive(store, event)) accepted.push({ id: event.id });
+              if (await this.receive(store, event)) accepted.add(event.id);
             } catch { this.log.warn('Evento iFood pendente de nova tentativa.'); }
           }
           // This acknowledges persisted events only. It never accepts an order.
-          if (accepted.length) await this.call('/events/v1.0/events/acknowledgment', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(accepted),
+          if (accepted.size) await this.call('/events/v1.0/events/acknowledgment', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify([...accepted].map(id=>({id}))),
           });
         } catch {
           // Leave this batch unacknowledged for redelivery, continue with other stores.
@@ -465,74 +531,84 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
-    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status ownIntake courierStage rappidexNoLink rappidexLocalReserved logisticsChannel').lean();
+    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status test ownIntake owner requestedMode courierStage rappidexStatus rappidexNoLink rappidexLocalReserved logisticsChannel pdvImportedAt logisticsImportedAt').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
-    if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
     const allowed = predecessors(statuses[event.fullCode]);
-    if (current && !allowed.includes(current.status)) return true;
-    // Terminal events are meaningful for an existing order, not a new delivery.
-    if(logistics&&!current&&['CANCELLED','CONCLUDED','DISPATCHED'].includes(event.fullCode))return true;
+    const duplicate = current && (current.eventId === event.id || current.eventAt > eventAt || !allowed.includes(current.status));
+    if(duplicate && (logistics ? current.logisticsImportedAt : current.pdvImportedAt))
+      return !!await this.stores.exists(scope);
+    // Persist an early terminal event so a delayed PLACED cannot reopen it.
+
     const order = logistics?.details ?? await (await this.call('/order/v1.0/orders/' + key.orderId)).json() as Details;
     const placedAt = new Date(order.createdAt);
     const amount = cents(order.total?.orderAmount);
     if (order.id?.toLowerCase() !== key.orderId || order.merchant?.id?.toLowerCase() !== key.merchantId ||
         !Number.isFinite(placedAt.getTime()) || placedAt < store.ifoodPdvSince ||
-        amount == null || !Array.isArray(order.items) || !order.items.length ||
-        order.items.some(item => !item.name?.trim() || !Number.isFinite(item.quantity) || item.quantity <= 0)) return false;
+        (!logistics && (amount == null || !Array.isArray(order.items) || !order.items.length)) ||
+        (order.items!=null && (!Array.isArray(order.items) || order.items.some(item => !item.name?.trim() || !Number.isFinite(item.quantity) || item.quantity <= 0)))) return false;
     if (!await this.stores.exists(scope)) return false;
     // Decide once, on first intake. Losing the transport configuration
     // later must never clear a prior lease or authorize a transfer.
-    const ownIntake=current?current.ownIntake===true:
-      !logistics && event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test===true||order.isTest===true }) &&
-      !!await this.stores.exists({ ...store, logisticsMode: 'OWN' });
     const binding=current?null:await this.stores.findOne(scope)
-      .select('+ifoodWidgetMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').lean();
+      .select('logisticsMode +ifoodWidgetMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').lean();
+    if(!current&&!binding)return false;
     const officialTest=order.test===true||order.isTest===true;
-    const logisticsChannel=current?.logisticsChannel??(binding&&['PLACED','CONFIRMED','PREPARATION_STARTED','READY_TO_PICKUP'].includes(event.fullCode)?channelFor(binding,{...key,test:officialTest,orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy,placedAt},isHomologationOrder({test:officialTest,merchantId:key.merchantId})):undefined);
+    const logisticsChannel=current?.logisticsChannel??(binding?channelFor(binding,{...key,test:officialTest,orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy,placedAt},isHomologationOrder({test:officialTest,merchantId:key.merchantId})):undefined);
     // Never import a carrier delivery, a real order into TEST, or take over
     // a pre-existing order that was not explicitly routed to this channel.
     if(logistics&&(logisticsChannel!==logistics.mode || order.orderType!=='DELIVERY'||order.delivery?.deliveredBy!=='MERCHANT' ||
       (logistics.mode==='TEST'? !officialTest : isHomologationOrder({test:officialTest,merchantId:key.merchantId}))))return true;
-    const values = {
-      ...(logisticsChannel&&{logisticsChannel}),
-      ownIntake,eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true||order.isTest===true,
-      orderType: order.orderType, deliveredBy: order.delivery?.deliveredBy,
-      destination:destination(order,logisticsChannel==='TEST'),courierDue:new Date(),
-      // Read-only tracking also covers orders accepted in Gestor. Only a
-      // separate pair of PDV receipts authorizes a release.
-      ...(order.orderType === 'DELIVERY' && order.delivery?.deliveredBy === 'MERCHANT' &&
-        !ownIntake && !current?.courierStage && !current?.rappidexLocalReserved && event.fullCode !== 'PLACED' && { rappidexSyncAfter: new Date() }),
-      displayId: String(order.displayId || key.orderId), totalCents: amount,
-      subtotalCents: cents(order.total.subTotal), deliveryFeeCents: cents(order.total.deliveryFee),
-      benefitsCents: cents(order.total.benefits), items: order.items.map(projectItem),
+    const route=current?undefined:initialRoute({...key,restaurantId:String(store._id),placedAt,
+      test:officialTest,orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy},binding?.logisticsMode);
+    const decision=current?.owner??route?.owner;
+    const now=new Date();
+    const source=logistics?{logisticsImportedAt:now}:{pdvImportedAt:now};
+    const commercial={
+      displayId:String(order.displayId||key.orderId), totalCents:amount,
+      subtotalCents:cents(order.total?.subTotal),deliveryFeeCents:cents(order.total?.deliveryFee),
+      benefitsCents:cents(order.total?.benefits),items:(order.items??[]).map(projectItem),
+      preparation:!isHomologationOrder({test:officialTest||current?.test,merchantId:key.merchantId})?preparation(order):undefined,
     };
-    // An insert can lose to a simultaneous first event. Retry the conditional
-    // update once against that winner, never against a different tenant.
-    const clear: Record<string, 1> = { actionUntil: 1,logisticsError:1 };
-    for (const field of ['subtotalCents', 'deliveryFeeCents', 'benefitsCents'] as const) {
-      if (values[field] == null) clear[field] = 1;
-    }
-    // Once the official API marked an order as test, a later response that
-    // omits that flag cannot turn it into a real delivery.
-    const {test, ownIntake:_intake, logisticsChannel:_channel, ...eventValues} = values;
-    // The channel is an immutable decision of the first successful insert.
-
+    const target=destination(order,logisticsChannel==='TEST');
+    // A PDV copy may supply commercial fields absent from the Logistics response.
+    // Enrich without changing lifecycle, courier ownership or pending actions.
+    const enrich=async()=>{
+      const result=await this.orders.updateOne({...key,placedAt,...(logistics
+        ? {logisticsChannel:logistics.mode,logisticsImportedAt:null}:{pdvImportedAt:null})},
+        {$set:{...source,...(!logistics&&commercial),...(officialTest&&{test:true})}});
+      if(result.modifiedCount)this.gateway.notifyIfoodChange(String(store._id));
+      return !!result.matchedCount||!!await this.orders.exists({...key,placedAt});
+    };
+    if(duplicate)return enrich();
+    const remote=order.orderType==='DELIVERY' && order.delivery?.deliveredBy==='MERCHANT' &&
+      (!decision||decision==='UNRESOLVED'||decision==='RAPPIDEX') && !current?.ownIntake &&
+      !current?.courierStage&&!current?.rappidexLocalReserved&&current?.rappidexStatus!=='DESVINCULADO'&&event.fullCode!=='PLACED';
+    const eventValues={
+      ...source,eventId:event.id,eventAt,status:statuses[event.fullCode],placedAt,
+      orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy,
+      ...(target&&{destination:target}),courierDue:now,
+    };
+    const values={...eventValues,...commercial,...route,logisticsChannel,test:officialTest,...(remote&&{rappidexSyncAfter:now})};
     const advance = () => this.orders.updateOne({
-      ...key, ...(eventValues.rappidexSyncAfter ? {courierStage:null}:{}), eventAt: { $lte: eventAt }, status: { $in: allowed },
-    }, { $set: { ...eventValues, ...(test && {test:true}) }, $unset: clear }, { runValidators: true });
+      ...key,placedAt,eventAt:{$lte:eventAt},status:{$in:allowed},
+    },{$set:{...eventValues,...(!logistics&&commercial),...(officialTest&&{test:true})},
+      $unset:{actionUntil:1}}, {runValidators:true});
     if (!current) {
       try {
         await this.orders.create({ ...key, ...values });
-        this.gateway.notifyIfoodChange(String(store._id));
+        const alert=event.fullCode==='PLACED'&&!isHomologationOrder({test:officialTest,merchantId:key.merchantId});
+        this.gateway.notifyIfoodChange(String(store._id),alert);
         return true;
       } catch (error) {
         if ((error as { code?: number }).code !== 11000) throw error;
       }
     }
     const saved = await advance();
-    if (saved.modifiedCount) this.gateway.notifyIfoodChange(String(store._id));
-    if (saved.matchedCount) return true;
-    return !!await this.orders.exists({ ...key, placedAt: { $gte: store.ifoodPdvSince },
-      $or: [{ eventAt: { $gt: eventAt } }, { status: { $nin: allowed } }] });
+    if(!saved.matchedCount)return enrich();
+    if(remote)await this.orders.updateOne({...key,eventId:event.id,owner:{$in:['UNRESOLVED','RAPPIDEX',null]},
+      courierStage:null,rappidexStatus:{$ne:'DESVINCULADO'},ownIntake:{$ne:true},rappidexLocalReserved:{$ne:true}},
+      {$set:{rappidexSyncAfter:now}});
+    if(saved.modifiedCount)this.gateway.notifyIfoodChange(String(store._id));
+    return true;
   }
 }

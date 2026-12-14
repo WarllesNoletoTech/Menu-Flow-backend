@@ -214,7 +214,7 @@ export class RestaurantsService {
         const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId +ifoodLogisticsMode').session(session).lean();
         if (!previous) throw new ConflictException(ifoodConflict);
         const sameMerchant = !unlink && previous.ifoodWidgetMerchantId === normalized;
-        if(previous.ifoodLogisticsMode&&previous.ifoodLogisticsMode!=='OFF'&&(!sameMerchant||input.pdvEnabled===false))
+        if(previous.ifoodLogisticsMode&&previous.ifoodLogisticsMode!=='OFF'&&!sameMerchant)
           throw new ConflictException('Desative Logistics antes de alterar o vínculo PDV.');
         const since = sameMerchant ? previous.ifoodPdvSince : undefined;
         const receive = !unlink && (input.pdvEnabled ?? !!since);
@@ -255,7 +255,7 @@ export class RestaurantsService {
   }
 
   async rappidexIntegrations(): Promise<Array<Record<string, unknown>>> {
-    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked +ifoodWidgetMerchantId').sort({ tradeName: 1, name: 1 }).lean();
+    const restaurants = await this.restaurants.find().select('name tradeName city state open blocked logisticsMode +ifoodWidgetMerchantId').sort({ tradeName: 1, name: 1 }).lean();
     const restaurantIds = restaurants.map((restaurant) => restaurant._id);
     const settings = await this.settings.find({ restaurantId: { $in: restaurantIds } }).select('restaurantId deliveryEnabled rappidexEnabled').lean();
     const settingsByRestaurant = new Map(settings.map((item) => [item.restaurantId.toString(), item]));
@@ -273,6 +273,7 @@ export class RestaurantsService {
         blocked: restaurant.blocked,
         deliveryEnabled: storeSettings?.deliveryEnabled ?? false,
         ifoodMerchantId: restaurant.ifoodWidgetMerchantId??null,
+        logisticsMode:restaurant.logisticsMode,
         rappidexEnabled: remoteByRestaurant.get(String(restaurant._id))?.menuFlow==='ENABLED',
         rappidexState: remoteByRestaurant.get(String(restaurant._id))?.menuFlow??'UNKNOWN',
         ifoodRappidexState:remoteByRestaurant.get(String(restaurant._id))?.ifood??'UNKNOWN',

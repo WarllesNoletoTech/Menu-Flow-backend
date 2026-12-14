@@ -211,9 +211,11 @@ export class RestaurantsService {
     try {
       return await this.restaurants.db.transaction(async session => {
         const filter = { _id: restaurantId, ifoodRevision: expected };
-        const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId').session(session).lean();
+        const previous = await this.restaurants.findOne(filter).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId +ifoodLogisticsMode').session(session).lean();
         if (!previous) throw new ConflictException(ifoodConflict);
         const sameMerchant = !unlink && previous.ifoodWidgetMerchantId === normalized;
+        if(previous.ifoodLogisticsMode&&previous.ifoodLogisticsMode!=='OFF'&&(!sameMerchant||input.pdvEnabled===false))
+          throw new ConflictException('Desative Logistics antes de alterar o vínculo PDV.');
         const since = sameMerchant ? previous.ifoodPdvSince : undefined;
         const receive = !unlink && (input.pdvEnabled ?? !!since);
         if (input.pdvManageAll && !receive) throw new BadRequestException('Habilite o PDV para permitir a gestão de pedidos.');

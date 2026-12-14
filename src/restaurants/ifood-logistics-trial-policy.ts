@@ -10,7 +10,7 @@ export const confirmations: Record<string,string> = {
 export const acceptedEvents=new Set(['PLACED','CONFIRMED','PREPARATION_STARTED','READY_TO_PICKUP','CONCLUDED','CANCELLED',
   'DELIVERY_DROP_CODE_REQUESTED',...Object.values(confirmations)]);
 export type TrialEvent={id:string;code:string;at:Date};
-export type Pending={nonce:string;action:LogisticsAction;at:Date;http?:number};
+export type Pending={nonce:string;action:LogisticsAction;at:Date;http?:number;sentAt?:Date};
 export function logisticsConfigured() {
   return process.env.IFOOD_LOGISTICS_ENABLED==='true' &&
     !!process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim() && !!process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim();

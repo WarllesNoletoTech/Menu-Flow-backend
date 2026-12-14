@@ -40,7 +40,7 @@ export class ConfigDto {
   @IsInt() @Min(1) @Max(1440) delayMinutes!: number;
 }
 export class CommandDto {
-  @IsIn(['RELEASE', 'ASSIGN', 'ACCEPT', 'PICKED', 'OUT', 'ARRIVED', 'DONE', 'ISSUE']) action!: string;
+  @IsIn(['RELEASE', 'ASSIGN', 'ACCEPT', 'PICKED', 'OUT', 'ARRIVED', 'DONE', 'ISSUE', 'LOGISTICS_ASSIGN', 'GOING_ORIGIN', 'AT_ORIGIN']) action!: string;
   @IsInt() @Min(1) version!: number;
   @IsOptional() @IsMongoId() driver?: string;
   @IsOptional() @IsString() @MaxLength(10) code?: string;

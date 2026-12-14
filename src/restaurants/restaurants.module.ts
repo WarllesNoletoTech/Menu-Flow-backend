@@ -15,6 +15,7 @@ import { IfoodConnectivity } from './ifood-connectivity';
 import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 import { IfoodLogisticsClient } from './ifood-logistics-client';
+import { IfoodLogisticsOperational } from './ifood-logistics-operational';
 import { IfoodLogisticsTrial } from './ifood-logistics-trial';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
 import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodLogisticsSessionController } from './ifood-logistics-trial.controller';
@@ -37,7 +38,7 @@ import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodLogi
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
   controllers: [IfoodLogisticsSessionController,IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [IfoodLogisticsSessions,IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
-  exports: [RestaurantsService,IfoodOrders],
+  providers: [IfoodLogisticsOperational,IfoodLogisticsSessions,IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
+  exports: [RestaurantsService,IfoodOrders,IfoodLogisticsClient,IfoodLogisticsOperational],
 })
 export class RestaurantsModule {}

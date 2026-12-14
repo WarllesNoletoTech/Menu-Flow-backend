@@ -95,6 +95,9 @@ export class Restaurant {
   @Prop({ select: false }) ifoodUpdatedAt?: Date;
   @Prop({ type: Types.ObjectId, ref: "User", select: false }) ifoodUpdatedBy?: Types.ObjectId;
   @Prop({ select: false }) ifoodPdvSince?: Date;
+  @Prop({type:String,enum:['OFF','TEST','LIVE'],select:false}) ifoodLogisticsMode?:import('../restaurants/ifood-logistics-operational-policy').LogisticsMode;
+  @Prop({select:false,match:IFOOD_UUID}) ifoodLogisticsMerchantId?:string;
+  @Prop({select:false}) ifoodLogisticsSince?:Date;
   // Bind the explicit management grant to the exact merchant, never to a store name.
   @Prop({ select: false, match: IFOOD_UUID }) ifoodManagedMerchantId?: string;
   @Prop({ select: false }) ifoodPollAfter?: Date;

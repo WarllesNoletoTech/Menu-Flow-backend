@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, Types } from 'mongoose';
-import { randomInt } from 'node:crypto';
+import { randomInt,randomUUID } from 'node:crypto';
 import { BillingPlan, Order, Restaurant, RestaurantSettings, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { safeDeliveryMap } from '../common/delivery-map';
@@ -21,6 +21,10 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { OrdersService } from '../orders/orders.service';
 import { IfoodOrder, IfoodOrders, canManage, pdvConfigured } from '../restaurants/ifood-orders';
 import { statuses } from '../restaurants/ifood-actions';
+import { IfoodLogisticsOperational } from '../restaurants/ifood-logistics-operational';
+import { IfoodLogisticsClient,LogisticsHttpError } from '../restaurants/ifood-logistics-client';
+import { confirmed,confirmations,logisticsConfigured,verifiedCode } from '../restaurants/ifood-logistics-trial-policy';
+import { channelFor,nextOperation,stageAfter,canFinishOfficially,exactDetails,officialTerminal } from '../restaurants/ifood-logistics-operational-policy';
 import { DETACHED, hasRappidexTransport, isHomologationOrder } from '../restaurants/ifood-logistics-policy';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RappidexIntegrationService } from '../integrations/rappidex.service';
@@ -40,7 +44,7 @@ const active = (j: Job) => running.some((s) => s === j.stage);
 const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER', deletedAt: null };
 const conflict = () => new ConflictException('Entrega atualizada ou indisponível. Atualize a lista.');
 const shopFields =
-  'name tradeName address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision';
+  'name tradeName address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince';
 const runningStages = [...running];
 
 @Injectable()
@@ -62,6 +66,8 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     private gateway: OrdersGateway,
     private notices: NotificationsService,
     private whatsapp: RappidexArrivalNoticeService,
+    private logistics:IfoodLogisticsOperational,
+    private logisticsApi:IfoodLogisticsClient,
   ) {}
   private get jobs() {
     return this.db.db!.collection<Job>('courier_jobs');
@@ -78,6 +84,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       this.jobs.createIndex({ restaurantId: 1, stage: 1, closed: -1 }),
       this.jobs.createIndex({ restaurantId: 1, driver: 1, stage: 1 }),
       this.jobs.createIndex({ delayAt: 1 }, { sparse: true }),
+      this.jobs.createIndex({'logistics.pending.at':1},{sparse:true}),
       this.entries.createIndex({ key: 1 }, { unique: true }),
       this.entries.createIndex({ restaurantId: 1, at: -1 }),
       this.entries.createIndex({ restaurantId: 1, driver: 1, at: -1 }),
@@ -197,7 +204,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           (u) =>
             u.courier &&
             (u.courierJobs?.length ?? 0) < u.courier.limit &&
-            payout(u.courier, j.fee, j.neighborhood, j.manual) != null,
+            (j.test||payout(u.courier, j.fee, j.neighborhood, j.manual) != null),
         )
         .map((u) => String(u._id));
     }
@@ -350,7 +357,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       order.placedAt >= shop.ifoodPdvSince &&
       shop.ifoodWidgetMerchantId === order.merchantId &&
       canManage(order, shop) &&
-      !isHomologationOrder(order) &&
+      (order.logisticsChannel==='TEST'?order.test===true&&order.rappidexTestIsolated===true&&order.rappidexStatus===DETACHED:!isHomologationOrder(order)) &&
       order.orderType === 'DELIVERY' &&
       order.deliveredBy === 'MERCHANT' &&
       (order.rappidexStatus === DETACHED ||
@@ -359,6 +366,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !order.rappidexStatus &&
           !order.rappidexSyncAfter))
     );
+  }
+
+  private operationalBinding(order:IfoodOrder,shop:Shop){
+    return !!order.logisticsChannel&&logisticsConfigured()&&channelFor(shop,order,isHomologationOrder(order))===order.logisticsChannel;
   }
 
   // Changes to the source and the job commit together. Every new event re-arms
@@ -380,10 +391,16 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if (ext) await this.external.updateOne(filter, unset, options);
       else await this.orders.updateOne(filter, unset, options);
       if (job && ['DONE', 'CANCELLED'].includes(job.stage)) return;
+      if(ext&&job?.logistics){
+        await this.reconcileLogistics(job,ext,session);
+        // Waiting jobs still follow normal release preferences. A terminal or
+        // assigned job is exclusively owned by the Logistics state machine.
+        if(!['WAITING','FREE'].includes(job.stage)||ext.status!==statuses.READY_TO_PICKUP)return;
+      }
       if (local?.fulfillment && local.fulfillment !== 'DELIVERY') return;
       if (
         ['CANCELLED', 'REJECTED', statuses.CANCELLED].includes(src.status) ||
-        (ext && (isHomologationOrder(ext) || ext.deliveredBy !== 'MERCHANT' || ext.orderType !== 'DELIVERY'))
+        (ext && ((isHomologationOrder(ext)&&ext.logisticsChannel!=='TEST') || ext.deliveredBy !== 'MERCHANT' || ext.orderType !== 'DELIVERY'))
       ) {
         if (job) {
           const old = job.stage;
@@ -534,7 +551,25 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !ext.readyInMenuFlow)
       )
         return;
-      if (ext && (!ext.destination?.address || ext.destination.requiresExternalCode)) {
+      if(ext?.logisticsChannel&&!job){
+        const events=await this.logistics.events(ext,session);
+        const terminal=officialTerminal(events);
+        if(terminal==='CONFLICT'||events.some(e=>Object.values(confirmations).includes(e.code))){
+          await this.external.updateOne(filter,{$set:{logisticsError:'Pedido com movimentação externa. Confira o iFood antes de atribuir.'}},options);
+          return;
+        }
+        if(terminal){
+          const event=events.find(e=>e.code===terminal);
+          await this.external.updateOne(filter,{$set:{status:statuses[terminal],
+            ...(event&&event.at>=ext.eventAt&&{eventAt:event.at,eventId:event.id})}},options);
+          return;
+        }
+      }
+      if(ext?.logisticsChannel&&!this.operationalBinding(ext,shop)){
+        await this.external.updateOne(filter,{$set:{logisticsError:'Logistics indisponível para o vínculo deste pedido'}},options);
+        return;
+      }
+      if (ext && (!ext.destination?.address || ext.destination.requiresExternalCode&&!ext.logisticsChannel)) {
         await this.external.updateOne(
           filter,
           {
@@ -557,7 +592,8 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         number: local?.orderNumber || ext?.displayId || String(key),
         source: local ? (local.checkoutSource ?? 'POS') : 'IFOOD',
         neighborhood: local?.address?.neighborhood || ext?.destination?.neighborhood || '',
-        fee: src.deliveryFeeCents ?? 0,
+        fee: ext?.logisticsChannel==='TEST'?0:src.deliveryFeeCents ?? 0,
+        ...(ext?.logisticsChannel&&{logistics:job?.logistics??{mode:ext.logisticsChannel,step:0},test:ext.logisticsChannel==='TEST'}),
         ready: local?.readyAt ?? ext?.eventAt ?? now,
         code: !!local && cfg.requireCode,
       };
@@ -588,12 +624,12 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       number: j.number,
       at,
     };
-    if (j.price)
+    if (!j.test&&j.price)
       await this.entries.insertOne(
         { ...base, _id: new Types.ObjectId(), key: 'ride:' + j._id, type: 'RIDE', amount: j.price },
         { session },
       );
-    if (j.daily) {
+    if (!j.test&&j.daily) {
       const key = ['day', j.restaurantId, j.driver, dayKey(at, store.timezone)].join(':');
       await this.entries.updateOne(
         { key },
@@ -646,12 +682,14 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if (ext) {
         if (
           !this.validExternal(ext, store) ||
-          ext.destination?.requiresExternalCode ||
+          (ext.destination?.requiresExternalCode&&!j.logistics) ||
           !ext.destination?.address ||
           ![statuses.READY_TO_PICKUP, statuses.DISPATCHED, statuses.CONCLUDED].includes(ext.status) ||
           (ext.actionUntil && ext.actionUntil > new Date() && action !== 'ISSUE')
         )
           throw conflict();
+        if(j.logistics&&(!this.operationalBinding(ext,store)||ext.logisticsChannel!==j.logistics.mode))throw conflict();
+        if(j.logistics&&ext.status===statuses.CONCLUDED&&action!=='ISSUE')throw conflict();
         if (!active(j) && ext.status !== statuses.READY_TO_PICKUP) throw conflict();
       } else if (
         !local ||
@@ -678,6 +716,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           j.stage = 'FREE';
         } else {
           if (!['WAITING', 'FREE', 'ASSIGNED'].includes(j.stage)) throw conflict();
+          if(j.logistics&&j.driver)throw new ConflictException('Atribuição Logistics registrada; não reatribua no iFood.');
           const driver = id(merchant ? (input.driver ?? '') : actor.sub);
           if (j.driver?.equals(driver)) throw conflict();
           const member = { _id: driver, restaurantId, ...courier, active: true, courierAvailable: true };
@@ -689,7 +728,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           const p = user?.courier;
           if (!p || !user || (user.courierJobs?.length ?? 0) >= p.limit)
             throw new ConflictException('Entregador indisponível ou no limite de entregas.');
-          const price = payout(p, j.fee, j.neighborhood, j.manual);
+          const price = j.test?0:payout(p, j.fee, j.neighborhood, j.manual);
           requirePrice(price);
           if (j.driver) {
             previous = j.driver;
@@ -703,9 +742,16 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
             assigned: new Date(),
             price,
             pay: p.pay,
-            daily: ['DAILY', 'MIXED'].includes(p.pay) ? p.daily : 0,
+            daily: !j.test&&['DAILY', 'MIXED'].includes(p.pay) ? p.daily : 0,
             delayAt: new Date(Date.now() + cfg.delayMinutes * 60000),
           });
+          if(j.logistics){
+            // Persist the assignment claim in the same transaction as the seat.
+            const events=await this.logistics.events(ext!,session);
+            if(officialTerminal(events)||events.some(e=>Object.values(confirmations).includes(e.code)))
+              throw new ConflictException('Pedido já possui movimentação oficial. Confira o Gestor iFood.');
+            j.logistics.pending={nonce:randomUUID(),action:'assignDriver',at:new Date()};
+          }
         }
       } else {
         if (merchant || String(j.driver) !== actor.sub || !active(j)) throw new ForbiddenException();
@@ -715,7 +761,15 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           await this.save(j, from, actor.sub, session, 'ISSUE');
           return {};
         }
-        if (action === 'PICKED' && j.stage === 'ASSIGNED' && (!ext || ext.status === statuses.READY_TO_PICKUP)) {
+        if(j.logistics){
+          const operation=nextOperation(j.logistics,action);
+          if(!operation||!ext)throw new ConflictException('Aguarde a confirmação oficial ou atualize a entrega.');
+          const events=await this.logistics.events(ext,session);
+          if(officialTerminal(events)||events.some(e=>e.code===confirmations[operation]))throw conflict();
+          if(operation==='verifyDeliveryCode'&&!/^\d{1,10}$/.test(input.code||''))throw new BadRequestException('Informe o código recebido do cliente iFood.');
+          j.logistics.pending={nonce:randomUUID(),action:operation,at:new Date()};
+          delete j.error;
+        } else if (action === 'PICKED' && j.stage === 'ASSIGNED' && (!ext || ext.status === statuses.READY_TO_PICKUP)) {
           j.stage = 'PICKED';
           j.picked = new Date();
           if (ext) j.error = 'Aguardando evento de despacho do iFood';
@@ -748,6 +802,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if (j.stage !== 'DONE') await this.save(j, from, actor.sub, session, action, previous);
       if (ext) {
         await this.external.updateOne(filter, { $set: { courierStage: j.stage } }, { session });
+        if(j.logistics){
+          if(j.logistics.pending)return {logistics:{order:ext,nonce:j.logistics.pending.nonce}};
+          return {};
+        }
         if (j.stage === 'PICKED') return { dispatch: ext };
       }
       if (local) {
@@ -769,6 +827,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       return {};
     });
     if (result.invalid) throw new ConflictException('Código inválido. Após cinco erros, aguarde cinco minutos.');
+    if (result.logistics)await this.sendLogistics(result.logistics.order,result.logistics.nonce,input.code);
     if (result.dispatch) await this.dispatch(actor, result.dispatch);
     if (result.announce) {
       const order = await this.orders.findOne(filter);
@@ -780,6 +839,118 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     void this.flush().catch(() => this.log.warn('Notificações serão reprocessadas.'));
     return { ok: true };
   }
+  private async reconcileLogistics(job:Job,ext:IfoodOrder,session:ClientSession){
+    const state=job.logistics!,from=job.stage;
+    const filter={_id:job._id,restaurantId:job.restaurantId};
+    const events=await this.logistics.events(ext,session);
+    const terminal=officialTerminal(events);
+    if(terminal==='CONFLICT'||(terminal==='CANCELLED'&&ext.status===statuses.CONCLUDED)||
+      (terminal==='CONCLUDED'&&ext.status===statuses.CANCELLED)){
+      job.error='Eventos terminais divergentes no iFood. Confira a conciliação.';
+      await this.save(job,from,'ifood',session);return;
+    }
+    const sourceTerminal=terminal==='CANCELLED'||ext.status===statuses.CANCELLED?'CANCELLED':
+      terminal==='CONCLUDED'||ext.status===statuses.CONCLUDED?'CONCLUDED':undefined;
+    if(sourceTerminal==='CANCELLED'||ext.deliveredBy!=='MERCHANT'||ext.orderType!=='DELIVERY'){
+      job.stage='CANCELLED';job.closed=new Date();await this.releaseSeat(job,session);
+      await this.save(job,from,'ifood',session);
+      await this.external.updateOne(filter,{$set:{courierStage:job.stage,...(sourceTerminal&&{status:statuses.CANCELLED})}},{session});return;
+    }
+    let changed=false;
+    if(!state.codeRequested&&events.some(e=>e.code==='DELIVERY_DROP_CODE_REQUESTED')){state.codeRequested=true;changed=true;}
+    const receipt=state.pending?.sentAt?confirmed(state.pending,events):undefined;
+    if(receipt){
+      state.step++;delete state.pending;delete state.retryAt;delete job.error;
+      job.stage=stageAfter(state.step);changed=true;
+      if(state.step===4)job.picked=receipt.at;
+    }
+    // The separate Logistics webhook is also an official source for dispatch
+    // and conclusion; keep the PDV status monotonic if its event is delayed.
+    if(state.step>=4&&ext.status===statuses.READY_TO_PICKUP)
+      await this.external.updateOne(filter,{$set:{status:statuses.DISPATCHED,courierStage:job.stage}},{session});
+    if(sourceTerminal==='CONCLUDED'){
+      const concluded=events.find(e=>e.code==='CONCLUDED');
+      await this.external.updateOne(filter,{$set:{status:statuses.CONCLUDED,...(concluded&&concluded.at>=ext.eventAt&&{eventAt:concluded.at,eventId:concluded.id})}},{session});
+      if(canFinishOfficially(state,!!ext.destination?.requiresExternalCode)&&job.driver){
+        await this.finish(job,await this.shop(job.restaurantId,session),'ifood',session);return;
+      }
+      if(!job.driver){
+        job.stage='CANCELLED';job.closed=new Date();job.error='Concluído no iFood sem corrida Menu Flow.';
+        await this.releaseSeat(job,session);changed=true;
+      }else if(!job.error||job.error!=='Conclusão externa sem comprovação das etapas. Confira o iFood.'){
+        job.error='Conclusão externa sem comprovação das etapas. Confira o iFood.';changed=true;
+      }
+    }
+    if(changed){
+      await this.save(job,from,'ifood',session);
+      await this.external.updateOne(filter,{$set:{courierStage:job.stage}},{session});
+    }
+  }
+
+  private async sendLogistics(ext:IfoodOrder & {_id:Id},nonce:string,code?:string){
+    const filter={restaurantId:ext.restaurantId,_id:ext._id,'logistics.pending.nonce':nonce};
+    const job=await this.jobs.findOne(filter);
+    if(!job?.logistics?.pending)return;
+    const action=job.logistics.pending.action;
+    let sent=false;
+    if(job.logistics.pending.sentAt)return;
+    const unsent={...filter,'logistics.pending.sentAt':{$exists:false}};
+    try{
+      const store=await this.shop(ext.restaurantId);
+      const current=await this.external.findOne({_id:ext._id,restaurantId:ext.restaurantId}).select('+destination').lean();
+      if(!current||!this.validExternal(current,store)||!this.operationalBinding(current,store)||
+        current.logisticsChannel!==job.logistics.mode||[statuses.CANCELLED,statuses.CONCLUDED].includes(current.status))
+        throw new ConflictException('Vínculo ou pedido alterado.');
+      const evidence=await this.logistics.events(current);
+      if(officialTerminal(evidence)||evidence.some(e=>e.code===confirmations[action]))throw new ConflictException('O iFood já registrou movimentação ou encerramento. Confira os eventos.');
+      const details=await this.logisticsApi.details(current.orderId);
+      if(!exactDetails(details,{...current,mode:job.logistics.mode}))throw new ConflictException('Detalhes oficiais incompatíveis com este pedido.');
+      if(action==='dispatch'&&details.orderTiming==='SCHEDULED'){
+        const start=new Date(details.schedule?.deliveryDateTimeStart);
+        if(!Number.isFinite(start.getTime())||start>new Date())throw new ConflictException('Aguarde a janela agendada do iFood.');
+      }
+      let payload:object|undefined;
+      if(action==='assignDriver'){
+        const driver=await this.users.findOne({...courier,_id:job.driver,restaurantId:job.restaurantId,active:true})
+          .select({name:1,phone:1,courier:1}).lean();
+        const phone=[driver?.courier?.whatsapp,driver?.phone].map(v=>String(v??'').replace(/\D/g,'')).find(v=>/^\d{10,13}$/.test(v));
+        if(!driver?.name?.trim()||!driver.courier||!phone)throw new ConflictException('Confira nome e telefone do entregador.');
+        // This module uses motorcycle couriers; reject other known vehicles.
+        const vehicle=String(driver.courier.vehicle||'').trim().toLowerCase();
+        if(vehicle&&!['moto','motocicleta','motorcycle','motorbike','motoboy'].includes(vehicle))throw new ConflictException('Configure o veículo do entregador como moto.');
+        payload={workerName:driver.name,workerPhone:phone,workerVehicleType:'MOTORCYCLE'};
+      }else if(action==='verifyDeliveryCode')payload={code};
+      if(!await this.external.exists({_id:ext._id,restaurantId:ext.restaurantId,merchantId:ext.merchantId,
+        logisticsChannel:job.logistics.mode,status:{$nin:[statuses.CANCELLED,statuses.CONCLUDED]}}))throw new ConflictException('Pedido encerrado ou alterado.');
+      const claim=await this.jobs.updateOne({...unsent,closed:{$exists:false}},
+        {$set:{'logistics.pending.sentAt':new Date()},$inc:{version:1}});
+      if(!claim.modifiedCount)return;
+      sent=true;
+      const result=await this.logisticsApi.action(current.orderId,action,payload);
+      // 202 is only acceptance, never evidence of completed movement.
+      if(action==='verifyDeliveryCode'&&result.status===200&&verifiedCode(result.body,current.orderId)){
+        await this.jobs.updateOne(filter,{$set:{'logistics.step':6,'logistics.verified':true,stage:'VERIFYING'},
+          $unset:{'logistics.pending':1,'logistics.retryAt':1,error:1},$inc:{version:1}});
+      }else{
+        await this.jobs.updateOne(filter,{$set:{'logistics.pending.http':result.status},$inc:{version:1}});
+      }
+    }catch(e){
+      const status=e instanceof LogisticsHttpError?e.status:undefined;
+      const rejected=!sent||status!==undefined&&[400,401,403,404,412,422,429].includes(status);
+      const delay=status===429&&e instanceof LogisticsHttpError?e.retryMs:status===422?30000:5000;
+      const msg=rejected?(status?'iFood Logistics recusou a operação (HTTP '+status+').':e instanceof ConflictException?e.message:'Não foi possível consultar os detalhes Logistics.'):
+        'Operação sem confirmação oficial. Aguarde o evento; não reenvie.';
+      if(rejected)await this.jobs.updateOne(sent?filter:unsent,{$set:{error:msg,'logistics.retryAt':new Date(Date.now()+delay)},
+        $unset:{'logistics.pending':1},$inc:{version:1}});
+      else await this.jobs.updateOne(filter,{$set:{error:msg},$inc:{version:1}});
+      throw new ConflictException(msg);
+    }finally{
+      await this.external.updateOne({_id:ext._id,restaurantId:ext.restaurantId},{$set:{courierDue:new Date()}},{timestamps:false});
+      this.gateway.courierChanged(String(ext.restaurantId),job.driver?[String(job.driver)]:[]);
+      this.gateway.notifyIfoodChange(String(ext.restaurantId));
+    }
+  }
+
   private async dispatch(actor: Actor, ext: IfoodOrder & { _id: Id }) {
     try {
       await this.ifood.submit(actor, ext.orderId, { action: 'dispatch', eventId: ext.eventId }, true);
@@ -796,7 +967,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const ext = await this.external
       .findOne({ ...filter, courierStage: 'PICKED', status: statuses.READY_TO_PICKUP })
       .lean();
-    if (!ext || !this.validExternal(ext, await this.shop(filter.restaurantId))) throw conflict();
+    if (!ext || ext.logisticsChannel || !this.validExternal(ext, await this.shop(filter.restaurantId))) throw conflict();
     await this.dispatch(actor, ext);
     return { ok: true };
   }
@@ -843,6 +1014,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       for (const { _id } of rows) {
         try {
           await this.reconcile(_id, external);
+          if(external){const row=await this.external.findById(_id).select('restaurantId logisticsChannel').lean();if(row?.logisticsChannel)this.gateway.notifyIfoodChange(String(row.restaurantId));}
         } catch {
           this.log.warn('Reconciliação adiada para ' + _id);
           const delay = { $set: { courierDue: new Date(Date.now() + 30000) } };
@@ -852,6 +1024,21 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       }
     };
     await Promise.all([batch(false), batch(true)]);
+  }
+  private async drainLogisticsCommands(){
+    if(!logisticsConfigured())return;
+    const cutoff=new Date(Date.now()-30000);
+    // Never store the customer's code. A pre-send crash can be retried by
+    // entering it again, but a sent/ambiguous request remains reserved.
+    await this.jobs.updateMany({'logistics.pending.action':'verifyDeliveryCode','logistics.pending.sentAt':{$exists:false},
+      'logistics.pending.at':{$lte:cutoff},closed:{$exists:false}},
+      {$unset:{'logistics.pending':1},$set:{error:'Informe novamente o código do cliente.'},$inc:{version:1}});
+    const rows=await this.jobs.find({'logistics.pending.action':{$in:['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination']},
+      'logistics.pending.sentAt':{$exists:false},'logistics.pending.at':{$lte:cutoff},closed:{$exists:false}}).limit(12).toArray();
+    for(let i=0;i<rows.length;i+=4)await Promise.all(rows.slice(i,i+4).map(async job=>{
+      const ext=await this.external.findOne({_id:job._id,restaurantId:job.restaurantId}).lean();
+      if(ext&&job.logistics?.pending)await this.sendLogistics(ext,job.logistics.pending.nonce).catch(()=>undefined);
+    }));
   }
   async tick() {
     if (this.busy) return;
@@ -869,6 +1056,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       for(const s of preferences)if(s.courierPreferencesDue)try{await this.rearmPreferences(s._id,s.courierPreferencesDue);}
         catch{this.log.warn('Reconciliação de preferências pendente.');}
       await this.drain();
+      await this.drainLogisticsCommands();
       const late = { delayAt: { $lte: new Date() } };
       for (const row of await this.jobs.find(late).limit(30).toArray()) {
         await this.db.transaction(async (session) => {
@@ -896,6 +1084,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       const rid = String(e.restaurantId);
       try {
         this.gateway.courierChanged(rid, e.users);
+        // Official test orders are visible in the same queues, but never send real notifications.
+        if(await this.jobs.findOne({_id:e.target,restaurantId:e.restaurantId,test:true},{projection:{_id:1}})){
+          await this.events.updateOne({_id:e._id},{$unset:{due:1}});continue;
+        }
         if (['FREE', 'WAITING'].includes(e.to)) {
           const order = await this.orders
             .findOne({ _id: e.target, restaurantId: e.restaurantId })
@@ -1008,7 +1200,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .toArray(),
       this.jobs
         .aggregate([
-          { $match: { ...filter, stage: 'DONE', closed: range } },
+          { $match: { ...filter, test:{$ne:true},stage: 'DONE', closed: range } },
           {
             $group: {
               _id: null,
@@ -1057,13 +1249,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           },
         ])
         .next(),
-      this.jobs.countDocuments({ ...filter, stage: 'DONE', closed: { $gte: date(today) } }),
+      this.jobs.countDocuments({ ...filter, test:{$ne:true},stage: 'DONE', closed: { $gte: date(today) } }),
     ]);
     const visible = open.filter(
       (j) =>
         active(j) ||
         (cfg.mode === 'OWN' &&
-          (!self || (me?.courier && payout(me.courier, j.fee, j.neighborhood, j.manual) != null))),
+          (!self || (me?.courier && (j.test||payout(me.courier, j.fee, j.neighborhood, j.manual) != null)))),
     );
     const mine = visible.filter((j) => active(j) && (!self || String(j.driver) === actor.sub));
     const [local, ext] = await Promise.all([
@@ -1113,7 +1305,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       issue: j.issue,
       code: j.code,
       error: j.error,
-      price: j.price ?? (me?.courier ? payout(me.courier, j.fee, j.neighborhood, j.manual) : j.manual),
+      price: j.test?0:j.price ?? (me?.courier ? payout(me.courier, j.fee, j.neighborhood, j.manual) : j.manual),
+      test:j.test===true,
+      logistics:j.logistics?{step:j.logistics.step,pending:j.logistics.pending?.action,pendingAt:j.logistics.pending?.at,
+        codeRequested:j.logistics.codeRequested===true,retryAt:j.logistics.retryAt,verified:j.logistics.verified===true}:undefined,
       destination: destinations.get(String(j._id)),
       ...(!self && { driver: j.driver, driverName: j.driverName, fee: j.fee }),
     }));
@@ -1171,7 +1366,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       actor.role === Role.RESTAURANT_ADMIN
         ? await this.jobs
             .aggregate([
-              { $match: { ...filter, stage: 'DONE', closed: range } },
+              { $match: { ...filter, test:{$ne:true},stage: 'DONE', closed: range } },
               { $group: { _id: null, fees: { $sum: '$fee' } } },
             ])
             .next()
@@ -1200,7 +1395,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
             $group: {
               _id: '$restaurantId',
               active: { $sum: { $cond: [{ $in: ['$stage', runningStages] }, 1, 0] } },
-              done: { $sum: { $cond: [{ $eq: ['$stage', 'DONE'] }, 1, 0] } },
+              done: { $sum: { $cond: [{ $and:[{$eq:['$stage','DONE']},{$ne:[{$ifNull:['$test',false]},true]}] }, 1, 0] } },
               errors: { $sum: { $cond: ['$error', 1, 0] } },
             },
           },

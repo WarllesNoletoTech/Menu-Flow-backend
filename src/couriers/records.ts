@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { CourierProfile, Stage } from './policy';
+import type { OperationalState } from '../restaurants/ifood-logistics-operational-policy';
 
 type Id = Types.ObjectId;
 export interface Job {
@@ -28,6 +29,8 @@ export interface Job {
   closed?: Date;
   error?: string;
   issue?: string;
+  logistics?:OperationalState;
+  test?:boolean;
 }
 export interface Entry {
   _id: Id;

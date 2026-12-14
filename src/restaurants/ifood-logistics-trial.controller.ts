@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
+import { Body, Controller, ConflictException, Get, Header, Patch, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
 import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, Min } from 'class-validator';
 import { SkipThrottle } from '@nestjs/throttler';
 import { createHmac,timingSafeEqual } from 'node:crypto';
@@ -7,6 +7,8 @@ import { Role } from '../common/roles';
 import { Roles,RolesGuard } from '../common/roles.guard';
 import { IfoodLogisticsTrial } from './ifood-logistics-trial';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
+import { IfoodLogisticsOperational } from './ifood-logistics-operational';
+import type { LogisticsMode } from './ifood-logistics-operational-policy';
 import { logisticsActions,LogisticsAction,signatureOk,logisticsConfigured } from './ifood-logistics-trial-policy';
 
 class LogisticsCommandDto {
@@ -17,7 +19,7 @@ class LogisticsCommandDto {
 type Actor={sub:string;role:string;restaurantId:string;employeePosition?:string};
 @Controller('integrations/ifood/logistics')
 export class IfoodLogisticsWebhookController {
-  constructor(private trial:IfoodLogisticsTrial){}
+  constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational){}
   @Get('webhook') @Header('Cache-Control','no-store')
   info(){return {message:'Webhook independente do Menu Flow Logistics'};}
   @Post('webhook') @HttpCode(202) @SkipThrottle()
@@ -26,7 +28,9 @@ export class IfoodLogisticsWebhookController {
     const secret=process.env.IFOOD_LOGISTICS_CLIENT_SECRET!.trim();
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
-    return this.trial.accept(req.body);
+    const legacy=await this.sessions.active();
+    if(legacy)return this.trial.accept(req.body);
+    return this.operational.accept(req.body);
   }
 }
 @Controller('couriers/ifood-logistics')
@@ -34,7 +38,9 @@ export class IfoodLogisticsWebhookController {
 @CourierAccess()
 @Roles(Role.RESTAURANT_ADMIN,Role.EMPLOYEE)
 export class IfoodLogisticsTrialController {
-  constructor(private trial:IfoodLogisticsTrial){}
+  constructor(private trial:IfoodLogisticsTrial,private operational:IfoodLogisticsOperational){}
+  @Get('operational') @Roles(Role.RESTAURANT_ADMIN) @Header('Cache-Control','private, no-store')
+  operationalStatus(@Req() r:{user:Actor}){return this.operational.storeStatus(r.user.restaurantId);}
   @Get() @Header('Cache-Control','private, no-store')
   list(@Req() r:{user:Actor}){return this.trial.list(r.user);}
   @Get('diagnostic') @Roles(Role.RESTAURANT_ADMIN) @Header('Cache-Control','private, no-store')
@@ -50,17 +56,27 @@ class LogisticsSessionDto {
   @IsMongoId() driverId!:string;
   @IsBoolean() exclusiveTest!:boolean;
 }
+class OperationalConfigDto {
+  @IsIn(['OFF','TEST','LIVE']) mode!:LogisticsMode;
+  @IsOptional() @IsBoolean() productionApproved?:boolean;
+}
 @Controller('admin/ifood-logistics')
 @UseGuards(JwtGuard,RolesGuard)
 @Roles(Role.SUPER_ADMIN)
 export class IfoodLogisticsSessionController {
-  constructor(private sessions:IfoodLogisticsSessions){}
+  constructor(private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational){}
   @Get() @Header('Cache-Control','private, no-store')
   config(){return this.sessions.config();}
+  @Get('operational') @Header('Cache-Control','private, no-store')
+  operationalConfig(){return this.operational.config();}
+  @Patch('operational/:id')
+  configure(@Param('id') id:string,@Body() body:OperationalConfigDto){return this.operational.configure(id,body.mode,body.productionApproved===true);}
+  @Get('operational/:id/diagnostic') @Header('Cache-Control','private, no-store')
+  diagnostic(@Param('id') id:string){return this.operational.diagnostic(id);}
   @Get('drivers/:restaurantId') @Header('Cache-Control','private, no-store')
   drivers(@Param('restaurantId') id:string){return this.sessions.drivers(id);}
   @Post('session')
-  start(@Req() r:{user:{sub:string}},@Body() body:LogisticsSessionDto){return this.sessions.start(r.user.sub,body);}
+  start(@Req() _r:{user:{sub:string}},@Body() _body:LogisticsSessionDto){throw new ConflictException('Ative Logistics na configuração da loja. Não é necessário iniciar uma sessão.');}
   @Post('session/:id/end')
   end(@Req() r:{user:{sub:string}},@Param('id') id:string){return this.sessions.end(r.user.sub,id);}
 }

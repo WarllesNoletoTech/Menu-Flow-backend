@@ -10,6 +10,7 @@ import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-stat
 import { isHomologationOrder, standaloneIntake, logisticsOwner } from './ifood-logistics-policy';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
 import { inTrialWindow } from './ifood-logistics-trial-policy';
+import { channelFor,OperationalMode } from './ifood-logistics-operational-policy';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
@@ -43,6 +44,8 @@ export type Destination={address:string;neighborhood:string;phone:string;notes:s
 @Schema({ timestamps: true })
 export class IfoodOrder {
   @Prop() courierStage?:string;
+  @Prop({type:String,enum:['TEST','LIVE']}) logisticsChannel?:OperationalMode;
+  @Prop() rappidexTestIsolated?:boolean;
   @Prop() ownIntake?:boolean;
   @Prop() rappidexNoLink?:boolean;
   @Prop() rappidexLocalReserved?:boolean;
@@ -115,8 +118,8 @@ type Details = {
   id: string; merchant: { id: string }; displayId: string; createdAt: string;
   total: { orderAmount: number; subTotal?: number; deliveryFee?: number; benefits?: number }; items: Item[];
 };
-function destination(order:Details):Destination|undefined {
-  if(order.delivery?.deliveredBy!=='MERCHANT'||order.orderType!=='DELIVERY'||(order.test===true||order.isTest===true)) return;
+function destination(order:Details,allowTest=false):Destination|undefined {
+  if(order.delivery?.deliveredBy!=='MERCHANT'||order.orderType!=='DELIVERY'||((order.test===true||order.isTest===true)&&!allowTest)) return;
   const a=order.delivery.deliveryAddress;
   if(!a) return;
   const methods=order.payments?.methods??[];
@@ -220,7 +223,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         ? { ...base, eventAt: { $gte: range.start, $lte: range.end } } : base),
     });
     const fields = 'orderId displayId status placedAt totalCents subtotalCents deliveryFeeCents benefitsCents items test orderType deliveredBy merchantId rappidexStatus -_id'
-      + (owner ? ' logisticsError courierStage eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter ownIntake rappidexNoLink' : ' restaurantId');
+      + (owner ? ' logisticsError logisticsChannel courierStage eventId actionUntil acceptedInMenuFlow rappidexDeliveryId rappidexSyncAfter ownIntake rappidexNoLink' : ' restaurantId');
     const [rows, pending, inProgress, completed, cancelled] = await Promise.all([
       this.orders.find(filter(query.group as keyof typeof groups)).select(fields).sort({ placedAt: -1, orderId: -1 })
         .skip((page - 1) * limit).limit(limit).lean(),
@@ -235,7 +238,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       if (!owner) return { ...order, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
       const manageable = canManage(order, owner);
-      const logisticsTrial=order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w));
+      const logisticsTrial=!!order.logisticsChannel||(order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w)));
       return { ...order, homologation, logisticsTrial, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
         ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter,logisticsTrial })
           .filter(action=>action!=='dispatch'||homologation||(!automaticRouting()&&owner.logisticsMode!=='OWN')) : [] };
@@ -337,8 +340,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   async submit(actor: { sub: string; restaurantId: string }, orderId: string, input: IfoodActionDto, pickup=false) {
     const { store, order, path } = await this.managedOrder(actor.restaurantId, orderId);
     const { action, eventId } = input;
-    if(action==='dispatch'&&this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order))
-      throw new ConflictException('Pedido reservado à sessão de homologação Logistics. Use o painel Logistics.');
+    if(action==='dispatch'&&(order.logisticsChannel||this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order)))
+      throw new ConflictException('Pedido reservado ao Logistics. Utilize a aba Entregadores.');
     if(action==='dispatch' && !isHomologationOrder(order) &&
        (pickup ? order.courierStage!=='PICKED' : !!order.courierStage || store.logisticsMode==='OWN'||automaticRouting()))
       throw new ConflictException('O despacho é registrado na retirada pelo entregador.');
@@ -359,6 +362,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     // when the command is claimed. A stale browser cannot override logistics.
     const logisticsSnapshot = action === 'dispatch' || action==='requestCancellation' ? {
       courierStage: order.courierStage ?? null,
+      logisticsChannel:order.logisticsChannel??null,
       rappidexStatus: order.rappidexStatus ?? null,
       rappidexDeliveryId: order.rappidexDeliveryId ?? null,
       rappidexSyncAfter: order.rappidexSyncAfter ?? null,
@@ -454,7 +458,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
-    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status ownIntake courierStage rappidexNoLink rappidexLocalReserved').lean();
+    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status ownIntake courierStage rappidexNoLink rappidexLocalReserved logisticsChannel').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
     if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
     const allowed = predecessors(statuses[event.fullCode]);
@@ -473,10 +477,15 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const ownIntake=current?current.ownIntake===true:
       event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test===true||order.isTest===true }) &&
       !!await this.stores.exists({ ...store, logisticsMode: 'OWN' });
+    const binding=current?null:await this.stores.findOne({...store,blocked:false})
+      .select('+ifoodWidgetMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').lean();
+    const officialTest=order.test===true||order.isTest===true;
+    const logisticsChannel=current?.logisticsChannel??(binding&&['PLACED','CONFIRMED','PREPARATION_STARTED','READY_TO_PICKUP'].includes(event.fullCode)?channelFor(binding,{...key,test:officialTest,orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy,placedAt},isHomologationOrder({test:officialTest,merchantId:key.merchantId})):undefined);
     const values = {
+      ...(logisticsChannel&&{logisticsChannel}),
       ownIntake,eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true||order.isTest===true,
       orderType: order.orderType, deliveredBy: order.delivery?.deliveredBy,
-      destination:destination(order),courierDue:new Date(),
+      destination:destination(order,logisticsChannel==='TEST'),courierDue:new Date(),
       // Read-only tracking also covers orders accepted in Gestor. Only a
       // separate pair of PDV receipts authorizes a release.
       ...(order.orderType === 'DELIVERY' && order.delivery?.deliveredBy === 'MERCHANT' &&
@@ -493,7 +502,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     }
     // Once the official API marked an order as test, a later response that
     // omits that flag cannot turn it into a real delivery.
-    const {test, ownIntake:_intake, ...eventValues} = values;
+    const {test, ownIntake:_intake, logisticsChannel:_channel, ...eventValues} = values;
+    // The channel is an immutable decision of the first successful insert.
 
     const advance = () => this.orders.updateOne({
       ...key, ...(eventValues.rappidexSyncAfter ? {courierStage:null}:{}), eventAt: { $lte: eventAt }, status: { $in: allowed },

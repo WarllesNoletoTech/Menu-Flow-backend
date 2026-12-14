@@ -1,12 +1,13 @@
 import { Body, Controller, Get, Header, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
-import { IsIn, IsInt, IsOptional, IsString, Matches, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, Min } from 'class-validator';
 import { SkipThrottle } from '@nestjs/throttler';
 import { createHmac,timingSafeEqual } from 'node:crypto';
 import { CourierAccess,JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles,RolesGuard } from '../common/roles.guard';
 import { IfoodLogisticsTrial } from './ifood-logistics-trial';
-import { logisticsActions,LogisticsAction,signatureOk,trialScope } from './ifood-logistics-trial-policy';
+import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
+import { logisticsActions,LogisticsAction,signatureOk,logisticsConfigured } from './ifood-logistics-trial-policy';
 
 class LogisticsCommandDto {
   @IsIn(logisticsActions) action!:LogisticsAction;
@@ -21,7 +22,7 @@ export class IfoodLogisticsWebhookController {
   info(){return {message:'Webhook independente do Menu Flow Logistics'};}
   @Post('webhook') @HttpCode(202) @SkipThrottle()
   async receive(@Req() req:{rawBody?:Buffer;body:unknown},@Headers('x-ifood-signature') signature?:string){
-    if(!trialScope())throw new ServiceUnavailableException();
+    if(!logisticsConfigured())throw new ServiceUnavailableException();
     const secret=process.env.IFOOD_LOGISTICS_CLIENT_SECRET!.trim();
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
@@ -42,4 +43,24 @@ export class IfoodLogisticsTrialController {
   details(@Req() r:{user:Actor},@Param('id') id:string){return this.trial.details(r.user,id);}
   @Post('orders/:id') @HttpCode(202)
   command(@Req() r:{user:Actor},@Param('id') id:string,@Body() body:LogisticsCommandDto){return this.trial.command(r.user,id,body);}
+}
+
+class LogisticsSessionDto {
+  @IsMongoId() restaurantId!:string;
+  @IsMongoId() driverId!:string;
+  @IsBoolean() exclusiveTest!:boolean;
+}
+@Controller('admin/ifood-logistics')
+@UseGuards(JwtGuard,RolesGuard)
+@Roles(Role.SUPER_ADMIN)
+export class IfoodLogisticsSessionController {
+  constructor(private sessions:IfoodLogisticsSessions){}
+  @Get() @Header('Cache-Control','private, no-store')
+  config(){return this.sessions.config();}
+  @Get('drivers/:restaurantId') @Header('Cache-Control','private, no-store')
+  drivers(@Param('restaurantId') id:string){return this.sessions.drivers(id);}
+  @Post('session')
+  start(@Req() r:{user:{sub:string}},@Body() body:LogisticsSessionDto){return this.sessions.start(r.user.sub,body);}
+  @Post('session/:id/end')
+  end(@Req() r:{user:{sub:string}},@Param('id') id:string){return this.sessions.end(r.user.sub,id);}
 }

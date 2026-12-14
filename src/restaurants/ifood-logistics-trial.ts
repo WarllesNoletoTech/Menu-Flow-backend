@@ -1,12 +1,13 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
-  OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+  OnModuleInit } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import { Connection,Model,Types } from 'mongoose';
+import { ClientSession,Connection,Model,Types } from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
 import { IfoodLogisticsClient,LogisticsHttpError } from './ifood-logistics-client';
-import { acceptedEvents, confirmed, LogisticsAction, nextTrialAction, Pending, TrialEvent, trialScope,
+import { IfoodLogisticsSessions, LogisticsSession } from './ifood-logistics-sessions';
+import { acceptedEvents, confirmed, LogisticsAction, nextTrialAction, Pending, TrialEvent, logisticsConfigured,
   validIsolation,validTrialDetails,verifiedCode } from './ifood-logistics-trial-policy';
 
 type Actor={sub:string;role:string;restaurantId:string;employeePosition?:string};
@@ -14,26 +15,35 @@ type Trial={restaurantId:Types.ObjectId;merchantId:string;orderId:string;since:D
   step:number;revision:number;pending?:Pending;terminal?:string;driverId?:string;lastHttp?:number;
   error?:string;retryAt?:Date;verifiedAt?:Date;detailsCheckedAt?:Date;expiresAt:Date;
   operations?:{action:LogisticsAction;at:Date;http?:number;confirmedAt?:Date}[]};
-type Scope=NonNullable<ReturnType<typeof trialScope>>;
+type Scope=LogisticsSession;
 @Injectable()
 export class IfoodLogisticsTrial implements OnModuleInit {
   constructor(@InjectConnection() private db:Connection,
     @InjectModel(Restaurant.name) private stores:Model<Restaurant>,
-    @InjectModel(User.name) private users:Model<User>,private api:IfoodLogisticsClient){}
+    @InjectModel(User.name) private users:Model<User>,private api:IfoodLogisticsClient,
+    private sessions:IfoodLogisticsSessions){}
   private get trials(){return this.db.db!.collection<Trial>('ifood_logistics_trials');}
   async onModuleInit(){
-    if(!trialScope())return;
+    if(!logisticsConfigured())return;
     await this.trials.createIndex({merchantId:1,orderId:1},{unique:true});
     await this.trials.createIndex({restaurantId:1,since:1});
-    await this.trials.createIndex({expiresAt:1},{expireAfterSeconds:0});
+    // Do not expire a pending/active trial while awaiting official confirmation.
+    const indexes=await this.trials.indexes();
+    const ttl=indexes.find(i=>i.expireAfterSeconds!==undefined&&i.key?.expiresAt===1&&!i.partialFilterExpression);
+    if(ttl?.name){
+      try{await this.trials.dropIndex(ttl.name);}
+      catch(e){if((e as {code?:number}).code!==27)throw e;}
+    }
+    await this.trials.createIndex({expiresAt:1},{expireAfterSeconds:0,partialFilterExpression:{terminal:{$exists:true}}});
   }
-  private async binding(scope:Scope,restaurantId?:string){
-    return this.stores.findOne({...(restaurantId?{_id:restaurantId}:{}),blocked:false,
+  private async binding(scope:Scope,restaurantId?:string,session?:ClientSession){
+    if(restaurantId&&restaurantId!==String(scope.restaurantId))return null;
+    return this.stores.findOne({_id:scope.restaurantId,blocked:false,
       logisticsMode:'OWN',ifoodWidgetMerchantId:scope.merchantId,ifoodPdvSince:{$lte:scope.since}})
-      .select('_id').lean();
+      .select('_id').session(session??null).lean();
   }
   private async access(actor:Actor){
-    const scope=trialScope();
+    const scope=await this.sessions.scope();
     if(!scope)return;
     const admin=actor.role===Role.RESTAURANT_ADMIN;
     if(!admin&&(actor.role!==Role.EMPLOYEE||actor.employeePosition!=='COURIER'||actor.sub!==scope.driverId))return;
@@ -42,34 +52,35 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     return {scope,admin,restaurantId:store._id};
   }
   async accept(body:unknown){
-    const scope=trialScope();
-    if(!scope)throw new ServiceUnavailableException();
+    const scope=await this.sessions.scope();
     if(!body||typeof body!=='object'||Array.isArray(body))throw new BadRequestException();
     const b=body as Record<string,any>;
     if(b.code==='KEEPALIVE'||b.fullCode==='KEEPALIVE'){
       const ids=b.merchantIds??b.metadata?.merchantIds;
       if(ids==null)return;
       if(!Array.isArray(ids)||ids.some((id:unknown)=>typeof id!=='string'||!IFOOD_UUID.test(id)))throw new BadRequestException();
-      return {merchantIds:ids.some((id:string)=>id.toLowerCase()===scope.merchantId)&&await this.binding(scope)?[scope.merchantId]:[]};
+      return {merchantIds:scope&&ids.some((id:string)=>id.toLowerCase()===scope.merchantId)&&await this.binding(scope)?[scope.merchantId]:[]};
     }
-    if(!acceptedEvents.has(b.fullCode))return;
+    if(!scope||!acceptedEvents.has(b.fullCode))return;
     if(![b.id,b.orderId,b.merchantId].every(id=>typeof id==='string'&&IFOOD_UUID.test(id)))throw new BadRequestException();
     const at=new Date(b.createdAt);
     if(!Number.isFinite(at.getTime()))throw new BadRequestException();
     if(b.merchantId.toLowerCase()!==scope.merchantId||at<scope.since)return;
-    const store=await this.binding(scope);
-    if(!store)return;
-    const key={merchantId:scope.merchantId,orderId:b.orderId.toLowerCase(),restaurantId:store._id,since:scope.since};
-    const e={id:b.id.toLowerCase(),code:b.fullCode as string,at};
-    // Acknowledge only after durable write. Never retain raw metadata or drop codes.
-    const update={$setOnInsert:{...key,step:0,revision:0,expiresAt:new Date(Date.now()+14*86400000)},
-      $addToSet:{events:e},...(b.fullCode==='CANCELLED'||b.fullCode==='CONCLUDED'?{$set:{terminal:b.fullCode as string}}:{})};
-    try{await this.trials.updateOne(key,update,{upsert:true});}
-    catch(error){if((error as {code?:number}).code!==11000)throw error;
-      // Never bind a historical order to another test session or establishment.
-      const r=await this.trials.updateOne(key,update);
-      if(!r.matchedCount)throw new ConflictException('Vínculo histórico divergente.');
-    }
+    await this.db.transaction(async session=>{
+      await this.sessions.lock(scope,session);
+      const store=await this.binding(scope,undefined,session);
+      if(!store)return;
+      const key={merchantId:scope.merchantId,orderId:b.orderId.toLowerCase(),restaurantId:store._id,since:scope.since};
+      const e={id:b.id.toLowerCase(),code:b.fullCode as string,at};
+      const historical=await this.trials.findOne({merchantId:key.merchantId,orderId:key.orderId},{session});
+      // Do not rebind an order from an earlier session even if an event is replayed.
+      if(historical&&(String(historical.restaurantId)!==String(store._id)||historical.since.getTime()!==scope.since.getTime()))return;
+      const terminal=b.fullCode==='CANCELLED'||b.fullCode==='CONCLUDED';
+      // Acknowledge only after durable write. Never retain raw metadata or drop codes.
+      await this.trials.updateOne(key,{$setOnInsert:{...key,step:0,revision:0,expiresAt:new Date(Date.now()+14*86400000)},
+        $addToSet:{events:e},...(terminal&&!historical?.terminal?{$set:{terminal:b.fullCode as string,expiresAt:new Date(Date.now()+14*86400000)}}:{})},
+        {upsert:true,session});
+    });
   }
   private async reconcile(t:Trial){
     const event=confirmed(t.pending,t.events||[]);
@@ -133,8 +144,8 @@ export class IfoodLogisticsTrial implements OnModuleInit {
         methods:(Array.isArray(o.payments?.methods)?o.payments.methods:[]).map((m:any)=>({method:m.method,value:m.value,prepaid:m.prepaid}))}};
   }
   private async isolate(t:Trial){
-    const base=process.env.RAPPIDEX_API_URL!.trim().replace(/\/+$/,'').replace(/\/api$/,'');
     try{
+      const base=process.env.RAPPIDEX_API_URL!.trim().replace(/\/+$/,'').replace(/\/api$/,'');
       if(new URL(base).protocol!=='https:')throw new Error();
       const r=await fetch(base+'/api/integrations/menuflow/ifood/sync',{
         method:'POST',redirect:'error',signal:AbortSignal.timeout(5000),
@@ -150,6 +161,8 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     if(input.action!=='assignDriver'&&(a.admin||t.driverId!==actor.sub))throw new ForbiddenException('Use o painel do motoboy de teste.');
     if(input.action==='verifyDeliveryCode'&&!/^\d{1,10}$/.test(input.code||''))throw new BadRequestException('Informe o código oficial recebido do cliente.');
     const o=await this.detailsChecked(a.scope,t.orderId);
+    if(t.step<4&&['DISPATCHED','DSP'].includes(String(o.orderStatus??o.status??'').toUpperCase()))
+      throw new ConflictException('Pedido já despachado. Confira a responsabilidade logística no iFood.');
     if(input.action==='dispatch'&&o.orderTiming==='SCHEDULED'){
       const start=new Date(o.schedule?.deliveryDateTimeStart);
       if(!Number.isFinite(start.getTime())||start>new Date())throw new ConflictException('Aguarde a janela agendada.');
@@ -160,14 +173,18 @@ export class IfoodLogisticsTrial implements OnModuleInit {
        _id:{$in:await this.db.db!.collection('ifoodorders').distinct('_id',{restaurantId:a.restaurantId,merchantId:t.merchantId,orderId:t.orderId})},
        stage:{$nin:['CANCELLED','TRANSFERRED','DONE']}}))throw new ConflictException('Entrega existente: confira a responsabilidade.');
     const driver=await this.users.findOne({_id:a.scope.driverId,restaurantId:a.restaurantId,role:Role.EMPLOYEE,
-      employeePosition:'COURIER',active:true,deletedAt:null}).select('name phone +courier').lean();
+      employeePosition:'COURIER',active:true,deletedAt:null}).select('name phone +courier +courierJobs').lean();
     const phone=String(driver?.courier?.whatsapp||driver?.phone||'').replace(/\D/g,'');
-    if(!driver||!driver.name?.trim()||!/^\d{10,13}$/.test(phone))throw new ConflictException('Cadastre nome e telefone válidos no motoboy de teste.');
+    if(!driver||driver.courierJobs?.length||!driver.name?.trim()||!/^\d{10,13}$/.test(phone))throw new ConflictException('Cadastre nome e telefone válidos no motoboy de teste.');
     if(!await this.binding(a.scope,actor.restaurantId))throw new ForbiddenException();
     const nonce=randomUUID(),pending={nonce,action:input.action,at:new Date()};
     const cas={...filter,revision:t.revision,step:t.step,pending:{$exists:false},terminal:{$exists:false}};
-    const claim=await this.trials.updateOne(cas,{$set:{pending,detailsCheckedAt:new Date(),driverId:a.scope.driverId},$inc:{revision:1},$unset:{error:1,retryAt:1}});
-    if(!claim.modifiedCount)throw new ConflictException('Outra operação já está em andamento.');
+    await this.db.transaction(async session=>{
+      await this.sessions.lock(a.scope,session);
+      if(!await this.binding(a.scope,actor.restaurantId,session))throw new ForbiddenException();
+      const claim=await this.trials.updateOne(cas,{$set:{pending,detailsCheckedAt:new Date(),driverId:a.scope.driverId},$inc:{revision:1},$unset:{error:1,retryAt:1}},{session});
+      if(!claim.modifiedCount)throw new ConflictException('Outra operação já está em andamento.');
+    });
     const lock={...filter,'pending.nonce':nonce};
     // Keep ambiguous requests locked for event reconciliation. No blind replay.
     if(!await this.trials.findOne({...lock,terminal:{$exists:false}}))throw new ConflictException('Pedido encerrado.');

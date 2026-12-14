@@ -51,3 +51,31 @@ test('signature uses raw bytes and isolated secret',()=>{
   assert.equal(p.signatureOk(raw,sig,'other',mac,timingSafeEqual),false);
   assert.equal(p.signatureOk(Buffer.from(' {}'),sig,'secret',mac,timingSafeEqual),false);
 });
+
+test('Logistics configuration only needs the three application variables',t=>{
+  const keys=['IFOOD_LOGISTICS_ENABLED','IFOOD_LOGISTICS_CLIENT_ID','IFOOD_LOGISTICS_CLIENT_SECRET',
+    'IFOOD_LOGISTICS_TEST_MERCHANT_ID','IFOOD_LOGISTICS_TEST_DRIVER_ID','IFOOD_LOGISTICS_TEST_SINCE'];
+  const old=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+  t.after(()=>{for(const k of keys){if(old[k]===undefined)delete process.env[k];else process.env[k]=old[k];}});
+  for(const k of keys)delete process.env[k];
+  assert.equal(p.logisticsConfigured(),false);
+  process.env.IFOOD_LOGISTICS_ENABLED='true';process.env.IFOOD_LOGISTICS_CLIENT_ID='test-client';
+  process.env.IFOOD_LOGISTICS_CLIENT_SECRET='test-secret';
+  assert.equal(p.logisticsConfigured(),true);
+  process.env.IFOOD_LOGISTICS_ENABLED='false';
+  assert.equal(p.logisticsConfigured(),false);
+});
+test('session windows keep previous and future orders out of a closed session',()=>{
+  const start=new Date(now.getTime()),end=new Date(now.getTime()+10000);
+  assert.equal(p.inTrialWindow(new Date(start.getTime()-1),{since:start,active:true}),false);
+  assert.equal(p.inTrialWindow(start,{since:start,active:true}),true);
+  assert.equal(p.inTrialWindow(end,{since:start,active:false,endedAt:end}),true);
+  assert.equal(p.inTrialWindow(new Date(end.getTime()+1),{since:start,active:false,endedAt:end}),false);
+  assert.equal(p.inTrialWindow(start,{since:start,active:false}),false);
+});
+test('only unresolved initiated or pending trials block ending the session',()=>{
+  assert.equal(p.trialHasUnfinishedWork({step:0}),false);
+  assert.equal(p.trialHasUnfinishedWork({step:1}),true);
+  assert.equal(p.trialHasUnfinishedWork({step:0,pending:{nonce:'a',action:'assignDriver',at:now}}),true);
+  assert.equal(p.trialHasUnfinishedWork({step:3,terminal:'CANCELLED'}),false);
+});

@@ -35,3 +35,8 @@ test('routing never assigns iFood carriers or pickup to local couriers',()=>{
   assert.equal(logisticsOwner({...ready,rappidexNoLink:true},'MANUAL'),'MANUAL');
   assert.equal(logisticsOwner(ready,'OWN'),'UNRESOLVED');
 });
+
+test('PDV dispatch is blocked for an order reserved to a Logistics session',()=>{
+  assert.deepEqual(allowedActions({...ready,logisticsTrial:true,rappidexStatus:'DESVINCULADO'}),['requestCancellation']);
+  assert.deepEqual(allowedActions({...ready,logisticsTrial:false,rappidexStatus:'DESVINCULADO'}),['dispatch','requestCancellation']);
+});

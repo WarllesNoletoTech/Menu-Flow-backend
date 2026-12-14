@@ -16,7 +16,8 @@ import { RestaurantsController } from './restaurants.controller';
 import { RestaurantsService } from './restaurants.service';
 import { IfoodLogisticsClient } from './ifood-logistics-client';
 import { IfoodLogisticsTrial } from './ifood-logistics-trial';
-import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController } from './ifood-logistics-trial.controller';
+import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
+import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodLogisticsSessionController } from './ifood-logistics-trial.controller';
 
 @Module({
   imports: [OrdersRealtimeModule, AuthModule, LocationsModule, DevelopmentFeeModule, MongooseModule.forFeature([
@@ -35,8 +36,8 @@ import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController } from '.
     { name: RestaurantTable.name, schema: RestaurantTableSchema },
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
+  controllers: [IfoodLogisticsSessionController,IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [IfoodLogisticsSessions,IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService,IfoodOrders],
 })
 export class RestaurantsModule {}

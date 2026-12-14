@@ -7,6 +7,8 @@ import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from '.
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
 import { isHomologationOrder, standaloneIntake, logisticsOwner } from './ifood-logistics-policy';
+import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
+import { inTrialWindow } from './ifood-logistics-trial-policy';
 
 type Selection = { name: string; quantity?: number };
 type Component = Selection & { customizations?: Selection[] };
@@ -150,6 +152,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     private readonly gateway: OrdersGateway,
     @InjectModel(Restaurant.name) private readonly stores: Model<Restaurant>,
     @InjectModel(IfoodOrder.name) private readonly orders: Model<IfoodOrder>,
+    private readonly logisticsSessions: IfoodLogisticsSessions,
   ) {}
 
   onModuleInit() {
@@ -222,13 +225,17 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       this.orders.countDocuments(filter('pending')), this.orders.countDocuments(filter('in_progress')),
       this.orders.countDocuments(filter('completed')), this.orders.countDocuments(filter('cancelled')),
     ]);
+    const windows=owner?.ifoodWidgetMerchantId&&rows.length&&this.logisticsSessions
+      ? await this.logisticsSessions.windows(owner._id,owner.ifoodWidgetMerchantId,
+        new Date(Math.min(...rows.map(r=>r.placedAt.getTime()))),new Date(Math.max(...rows.map(r=>r.placedAt.getTime())))) : [];
     const items = rows.map(({ actionUntil, restaurantId, acceptedInMenuFlow, merchantId, rappidexDeliveryId, rappidexSyncAfter, ...order }) => {
       const homologation = isHomologationOrder({ ...order, merchantId });
       if (!owner) return { ...order, homologation, restaurantName: names.get(String(restaurantId)), manageable: false, waiting: false, actions: [] };
       const waiting = !!actionUntil && actionUntil.getTime() > Date.now();
       const manageable = canManage(order, owner);
-      return { ...order, homologation, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
-        ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter })
+      const logisticsTrial=order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w));
+      return { ...order, homologation, logisticsTrial, logisticsOwner:logisticsOwner({...order,merchantId,rappidexDeliveryId,rappidexSyncAfter},owner.logisticsMode), manageable, waiting, actions: manageable && !waiting
+        ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter,logisticsTrial })
           .filter(action=>action!=='dispatch'||homologation||owner.logisticsMode!=='OWN') : [] };
     });
     const counts = { pending, inProgress, completed, cancelled };
@@ -328,6 +335,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   async submit(actor: { sub: string; restaurantId: string }, orderId: string, input: IfoodActionDto, pickup=false) {
     const { store, order, path } = await this.managedOrder(actor.restaurantId, orderId);
     const { action, eventId } = input;
+    if(action==='dispatch'&&this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order))
+      throw new ConflictException('Pedido reservado à sessão de homologação Logistics. Use o painel Logistics.');
     if(action==='dispatch' && !isHomologationOrder(order) &&
        (pickup ? order.courierStage!=='PICKED' : !!order.courierStage || store.logisticsMode==='OWN'))
       throw new ConflictException('O despacho é registrado na retirada pelo entregador.');
@@ -363,7 +372,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
         action: order.test === true ? 'IFOOD_TEST_ACTION_REQUESTED' : 'IFOOD_ACTION_REQUESTED',
         metadata: { restaurantId: actor.restaurantId, action, eventId } });
       // The projection includes the exact merchant grant. Recheck it after remote reason lookup and claim.
-      if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, ...logisticsSnapshot, actionUntil })) {
+      if (!await this.stores.exists({ ...store, blocked: false }) || !await this.orders.exists({ ...key, ...logisticsSnapshot, actionUntil }) ||
+          (action==='dispatch'&&this.logisticsSessions&&await this.logisticsSessions.blocksDispatch(order))) {
         throw new ConflictException('O vínculo ou o pedido mudou. Atualize os pedidos.');
       }
     } catch (error) { await release(); throw error; }

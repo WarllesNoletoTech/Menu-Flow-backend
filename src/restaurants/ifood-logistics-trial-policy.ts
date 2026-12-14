@@ -11,21 +11,18 @@ export const acceptedEvents=new Set(['PLACED','CONFIRMED','PREPARATION_STARTED',
   'DELIVERY_DROP_CODE_REQUESTED',...Object.values(confirmations)]);
 export type TrialEvent={id:string;code:string;at:Date};
 export type Pending={nonce:string;action:LogisticsAction;at:Date;http?:number};
-export function trialMerchant(id?:string) {
-  const configured=process.env.IFOOD_LOGISTICS_TEST_MERCHANT_ID?.trim().toLowerCase();
-  return process.env.IFOOD_LOGISTICS_ENABLED==='true' && !!configured && uuid.test(configured) &&
-    id?.toLowerCase()===configured &&
-    String(process.env.IFOOD_HOMOLOGATION_MERCHANT_IDS||'').split(',').some(x=>x.trim().toLowerCase()===configured);
+export function logisticsConfigured() {
+  return process.env.IFOOD_LOGISTICS_ENABLED==='true' &&
+    !!process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim() && !!process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim();
 }
-export function trialScope() {
-  const merchantId=process.env.IFOOD_LOGISTICS_TEST_MERCHANT_ID?.trim().toLowerCase();
-  const driverId=process.env.IFOOD_LOGISTICS_TEST_DRIVER_ID?.trim().toLowerCase();
-  const since=new Date(process.env.IFOOD_LOGISTICS_TEST_SINCE||'');
-  if (!merchantId||!trialMerchant(merchantId)||!driverId||!/^[0-9a-f]{24}$/.test(driverId)||
-      !Number.isFinite(since.getTime())||since.getTime()>Date.now()||
-      !process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim()||!process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim()||
-      !process.env.RAPPIDEX_API_URL?.trim()||!process.env.RAPPIDEX_INTEGRATION_SECRET?.trim()) return;
-  return {merchantId,driverId,since};
+export type TrialWindow={since:Date;endedAt?:Date;active:boolean};
+export function inTrialWindow(placedAt:Date,window:TrialWindow) {
+  const time=placedAt.getTime();
+  return Number.isFinite(time)&&time>=window.since.getTime()&&
+    (window.active||!!window.endedAt&&time<=window.endedAt.getTime());
+}
+export function trialHasUnfinishedWork(order:{step:number;pending?:Pending;terminal?:string}) {
+  return !order.terminal&&(order.step>0||!!order.pending);
 }
 export function validTrialDetails(o:any,orderId:string,merchantId:string,since:Date) {
   const placed=new Date(o?.createdAt);

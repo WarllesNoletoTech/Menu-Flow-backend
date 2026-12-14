@@ -1,6 +1,5 @@
 import { IsIn, IsOptional, IsString, Matches } from 'class-validator';
 import { IFOOD_UUID } from '../common/schemas';
-import { trialMerchant } from './ifood-logistics-trial-policy';
 import { hasRappidexResponsibility } from './ifood-logistics-policy';
 
 const commands = ['confirm', 'startPreparation', 'readyToPickup', 'dispatch', 'requestCancellation'] as const;
@@ -17,7 +16,7 @@ export const statuses: Record<string, string> = {
   CONCLUDED: 'Concluído', CANCELLED: 'Cancelado',
 };
 
-type State = { courierStage?:string; status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string;
+type State = { logisticsTrial?:boolean; courierStage?:string; status: string; orderType?: string; deliveredBy?: string; acceptedInMenuFlow?: boolean; rappidexStatus?: string;
   rappidexDeliveryId?: string; rappidexSyncAfter?: Date; merchantId?: string; test?: boolean };
 // The caller must first authorize the order against the active merchant binding.
 export function allowedActions(order: State): Command[] {
@@ -33,7 +32,7 @@ export function allowedActions(order: State): Command[] {
   }
   // Marking food ready never implies that a courier has picked it up.
   if (order.status === statuses.READY_TO_PICKUP) {
-    if (!trialMerchant(order.merchantId) && !logistics && !order.courierStage && order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
+    if (!order.logisticsTrial && !logistics && !order.courierStage && order.orderType === 'DELIVERY' && order.deliveredBy === 'MERCHANT') return ['dispatch', 'requestCancellation'];
     return ['requestCancellation'];
   }
   return [];

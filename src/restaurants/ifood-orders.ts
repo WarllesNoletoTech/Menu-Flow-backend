@@ -453,8 +453,15 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     } finally { this.running = false; }
   }
 
-  async receive(store: Store, event: OrderEvent) {
+  // Logistics uses its own authorized details endpoint and binding date.
+  // The shared order projection and unique order identity prevent a second
+  // order when both PDV and Logistics receive the same official event.
+  async receive(store: Store, event: OrderEvent, logistics?: {details: Details; mode: OperationalMode}) {
     if (!isOrderEvent(event) || event.merchantId.toLowerCase() !== store.ifoodWidgetMerchantId) return false;
+    const scope = logistics
+      ? {_id:store._id,ifoodWidgetMerchantId:store.ifoodWidgetMerchantId,ifoodLogisticsMerchantId:store.ifoodWidgetMerchantId,
+          ifoodLogisticsMode:logistics.mode,ifoodLogisticsSince:store.ifoodPdvSince,blocked:false}
+      : {...store,blocked:false};
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
@@ -463,24 +470,29 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     if (current && (current.eventId === event.id || current.eventAt > eventAt)) return true;
     const allowed = predecessors(statuses[event.fullCode]);
     if (current && !allowed.includes(current.status)) return true;
-    const response = await this.call('/order/v1.0/orders/' + key.orderId);
-    const order = await response.json() as Details;
+    // Terminal events are meaningful for an existing order, not a new delivery.
+    if(logistics&&!current&&['CANCELLED','CONCLUDED','DISPATCHED'].includes(event.fullCode))return true;
+    const order = logistics?.details ?? await (await this.call('/order/v1.0/orders/' + key.orderId)).json() as Details;
     const placedAt = new Date(order.createdAt);
     const amount = cents(order.total?.orderAmount);
     if (order.id?.toLowerCase() !== key.orderId || order.merchant?.id?.toLowerCase() !== key.merchantId ||
         !Number.isFinite(placedAt.getTime()) || placedAt < store.ifoodPdvSince ||
         amount == null || !Array.isArray(order.items) || !order.items.length ||
         order.items.some(item => !item.name?.trim() || !Number.isFinite(item.quantity) || item.quantity <= 0)) return false;
-    if (!await this.stores.exists({ ...store, blocked: false })) return false;
+    if (!await this.stores.exists(scope)) return false;
     // Decide once, on first intake. Losing the transport configuration
     // later must never clear a prior lease or authorize a transfer.
     const ownIntake=current?current.ownIntake===true:
-      event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test===true||order.isTest===true }) &&
+      !logistics && event.fullCode === 'PLACED' && standaloneIntake({ ...key, test: order.test===true||order.isTest===true }) &&
       !!await this.stores.exists({ ...store, logisticsMode: 'OWN' });
-    const binding=current?null:await this.stores.findOne({...store,blocked:false})
+    const binding=current?null:await this.stores.findOne(scope)
       .select('+ifoodWidgetMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').lean();
     const officialTest=order.test===true||order.isTest===true;
     const logisticsChannel=current?.logisticsChannel??(binding&&['PLACED','CONFIRMED','PREPARATION_STARTED','READY_TO_PICKUP'].includes(event.fullCode)?channelFor(binding,{...key,test:officialTest,orderType:order.orderType,deliveredBy:order.delivery?.deliveredBy,placedAt},isHomologationOrder({test:officialTest,merchantId:key.merchantId})):undefined);
+    // Never import a carrier delivery, a real order into TEST, or take over
+    // a pre-existing order that was not explicitly routed to this channel.
+    if(logistics&&(logisticsChannel!==logistics.mode || order.orderType!=='DELIVERY'||order.delivery?.deliveredBy!=='MERCHANT' ||
+      (logistics.mode==='TEST'? !officialTest : isHomologationOrder({test:officialTest,merchantId:key.merchantId}))))return true;
     const values = {
       ...(logisticsChannel&&{logisticsChannel}),
       ownIntake,eventId: event.id, eventAt, status: statuses[event.fullCode], placedAt, test: order.test === true||order.isTest===true,

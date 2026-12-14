@@ -377,11 +377,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   }
   private validExternal(order: IfoodOrder, shop: Shop) {
     return (
-      pdvConfigured() &&
-      shop.ifoodPdvSince &&
-      order.placedAt >= shop.ifoodPdvSince &&
-      shop.ifoodWidgetMerchantId === order.merchantId &&
-      canManage(order, shop) &&
+      (order.logisticsChannel?this.operationalBinding(order,shop):
+        pdvConfigured() && !!shop.ifoodPdvSince && order.placedAt >= shop.ifoodPdvSince &&
+        shop.ifoodWidgetMerchantId === order.merchantId && canManage(order, shop)) &&
       (order.logisticsChannel==='TEST'?order.test===true&&order.rappidexTestIsolated===true&&order.rappidexStatus===DETACHED:!isHomologationOrder(order)) &&
       order.orderType === 'DELIVERY' &&
       order.deliveredBy === 'MERCHANT' &&
@@ -461,7 +459,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         return;
       }
       if (local && !['ACCEPTED', 'PREPARING', 'READY', 'OUT_FOR_DELIVERY'].includes(local.status)) return;
-      if (!job && ext && ext.status !== statuses.READY_TO_PICKUP) return;
+      if (!job && ext && !(ext.logisticsChannel
+        ? [statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status)
+        : ext.status===statuses.READY_TO_PICKUP)) return;
       const shop = await this.shop(restaurantId, session);
       if (job && active(job)) {
         if (ext && this.validExternal(ext, shop)) {
@@ -571,9 +571,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if (
         ext &&
         (!this.validExternal(ext, shop) ||
-          ext.status !== statuses.READY_TO_PICKUP ||
-          !ext.acceptedInMenuFlow ||
-          !ext.readyInMenuFlow)
+          (ext.logisticsChannel
+            ? ![statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status)
+            : ext.status !== statuses.READY_TO_PICKUP || !ext.acceptedInMenuFlow || !ext.readyInMenuFlow))
       )
         return;
       if(ext?.logisticsChannel&&!job){
@@ -609,7 +609,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         return;
       }
       if (job && (job.stage === 'FREE' || (job.stage === 'WAITING' && !cfg.autoRelease))) return;
-      const stage = cfg.autoRelease ? 'FREE' : 'WAITING';
+      const stage = cfg.autoRelease&&(!ext?.logisticsChannel||ext.status===statuses.READY_TO_PICKUP) ? 'FREE' : 'WAITING';
       const j: Job = {
         ...filter,
         stage,
@@ -709,13 +709,14 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !this.validExternal(ext, store) ||
           (ext.destination?.requiresExternalCode&&!j.logistics) ||
           !ext.destination?.address ||
-          ![statuses.READY_TO_PICKUP, statuses.DISPATCHED, statuses.CONCLUDED].includes(ext.status) ||
+          !(j.logistics?[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP,statuses.DISPATCHED,statuses.CONCLUDED]:
+            [statuses.READY_TO_PICKUP,statuses.DISPATCHED,statuses.CONCLUDED]).includes(ext.status) ||
           (ext.actionUntil && ext.actionUntil > new Date() && action !== 'ISSUE')
         )
           throw conflict();
         if(j.logistics&&(!this.operationalBinding(ext,store)||ext.logisticsChannel!==j.logistics.mode))throw conflict();
         if(j.logistics&&ext.status===statuses.CONCLUDED&&action!=='ISSUE')throw conflict();
-        if (!active(j) && ext.status !== statuses.READY_TO_PICKUP) throw conflict();
+        if (!active(j) && !(j.logistics?[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status):ext.status===statuses.READY_TO_PICKUP)) throw conflict();
       } else if (
         !local ||
         local.rappidexSyncStatus !== 'OWN' ||
@@ -789,6 +790,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         if(j.logistics){
           const operation=nextOperation(j.logistics,action);
           if(!operation||!ext)throw new ConflictException('Aguarde a confirmação oficial ou atualize a entrega.');
+          if(operation==='dispatch'&&ext.status!==statuses.READY_TO_PICKUP)throw new ConflictException('Aguarde o pedido ficar pronto no iFood.');
           const events=await this.logistics.events(ext,session);
           if(officialTerminal(events)||events.some(e=>e.code===confirmations[operation]))throw conflict();
           if(operation==='verifyDeliveryCode'&&!/^\d{1,10}$/.test(input.code||''))throw new BadRequestException('Informe o código recebido do cliente iFood.');
@@ -930,6 +932,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if(officialTerminal(evidence)||evidence.some(e=>e.code===confirmations[action]))throw new ConflictException('O iFood já registrou movimentação ou encerramento. Confira os eventos.');
       const details=await this.logisticsApi.details(current.orderId);
       if(!exactDetails(details,{...current,mode:job.logistics.mode}))throw new ConflictException('Detalhes oficiais incompatíveis com este pedido.');
+      if(action==='dispatch'&&current.status!==statuses.READY_TO_PICKUP)throw new ConflictException('Aguarde o pedido ficar pronto no iFood.');
       if(action==='dispatch'&&details.orderTiming==='SCHEDULED'){
         const start=new Date(details.schedule?.deliveryDateTimeStart);
         if(!Number.isFinite(start.getTime())||start>new Date())throw new ConflictException('Aguarde a janela agendada do iFood.');

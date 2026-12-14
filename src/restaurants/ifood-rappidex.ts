@@ -6,6 +6,7 @@ import { IFOOD_UUID, Restaurant } from '../common/schemas';
 import { RappidexIntegrationGuard } from '../integrations/rappidex.guard';
 import { OrdersGateway } from '../orders/orders.gateway';
 import { statuses } from './ifood-actions';
+import { logisticsConfigured } from './ifood-logistics-trial-policy';
 import { canManage, IfoodOrder, pdvConfigured } from './ifood-orders';
 import { DETACHED, homologationMerchants, isHomologationOrder } from './ifood-logistics-policy';
 import { automaticRouting,localIfoodReceipt } from '../integrations/rappidex-binding';
@@ -35,13 +36,14 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
 
   private store(restaurantId: string, merchantId: string) {
     return this.stores.findOne({ _id: restaurantId, blocked: false, ifoodWidgetMerchantId: merchantId,
-      ifoodPdvSince: { $type: 'date' } }).select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId logisticsMode').lean();
+      $or:[{ifoodPdvSince:{$type:'date'}},{ifoodLogisticsMerchantId:merchantId,ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$type:'date'}}] })
+      .select('ifoodWidgetMerchantId ifoodPdvSince ifoodManagedMerchantId logisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsMode +ifoodLogisticsSince').lean();
   }
 
   async origin(data: OriginDto) {
     if (!pdvConfigured()) return false;
     const store = await this.store(data.restaurantId, data.merchantId);
-    if (!store) return false;
+    if (!store?.ifoodPdvSince) return false;
     const key = { ...data, restaurantId: store._id, ...ownDelivery, placedAt: { $gte: store.ifoodPdvSince } };
     const read = () => this.orders.findOne(key).select('test merchantId acceptedInMenuFlow actionUntil status rappidexStatus courierStage ownIntake rappidexNoLink').lean();
     let order = await read();
@@ -55,7 +57,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit() {
-    if (!pdvConfigured() || !process.env.RAPPIDEX_API_URL || !process.env.RAPPIDEX_INTEGRATION_SECRET) return;
+    if ((!pdvConfigured()&&!logisticsConfigured()) || !process.env.RAPPIDEX_API_URL || !process.env.RAPPIDEX_INTEGRATION_SECRET) return;
     this.timer = setInterval(() => void this.tick().catch(() => this.log.warn('Falha ao consultar a fila iFood da Rappidex.')), 3000);
     this.timer.unref();
   }
@@ -64,7 +66,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
   async tick() {
     const base = process.env.RAPPIDEX_API_URL?.trim().replace(/\/+$/, '').replace(/\/api$/, '');
     const secret = process.env.RAPPIDEX_INTEGRATION_SECRET?.trim();
-    if (this.running || !pdvConfigured() || !base || !secret) return;
+    if (this.running || (!pdvConfigured()&&!logisticsConfigured()) || !base || !secret) return;
     this.running = true;
     try {
       // Reserve work before network I/O. A new event invalidates the lease,
@@ -106,7 +108,9 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
       await this.orders.updateOne(key, { $unset: { rappidexSyncAfter: 1 } }, { timestamps: false });
       return;
     }
-    if (!store?.ifoodPdvSince || order.placedAt < store.ifoodPdvSince) {
+    const operational=!!order.logisticsChannel&&store?.ifoodLogisticsMerchantId===merchantId&&
+      store.ifoodLogisticsMode===order.logisticsChannel&&!!store.ifoodLogisticsSince&&order.placedAt>=store.ifoodLogisticsSince;
+    if (!store || (!operational&&(!pdvConfigured()||!store.ifoodPdvSince||order.placedAt<store.ifoodPdvSince))) {
       // Park an inaccessible historical link instead of selecting it again
       // every three seconds and starving currently active stores.
       await this.orders.updateOne(key, knownDelivery || test
@@ -114,7 +118,7 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         : { $unset: { rappidexSyncAfter:1 } }, { timestamps:false });
       return;
     }
-    const ready = !test && !order.courierStage && !order.ownIntake && !order.rappidexNoLink && (automaticRouting()||!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
+    const ready = !!store.ifoodPdvSince && pdvConfigured() && !test && !order.courierStage && !order.ownIntake && !order.rappidexNoLink && (automaticRouting()||!store.logisticsMode || store.logisticsMode==='RAPPIDEX') && order.acceptedInMenuFlow && order.readyInMenuFlow && canManage(order, store) &&
       order.status === statuses.READY_TO_PICKUP && (!order.actionUntil || order.actionUntil <= new Date()) &&
       (!order.rappidexStatus || order.rappidexStatus === 'AGUARDANDO_LIBERACAO');
     if (ready && !await this.orders.exists({ ...key, status: statuses.READY_TO_PICKUP,
@@ -124,7 +128,8 @@ export class IfoodRappidexSync implements OnModuleInit, OnModuleDestroy {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
         body: JSON.stringify({ restaurantId, merchantId, orderId, deliveryId, action: test ? 'ISOLATE_TEST' : ready ? 'READY' : 'STATUS',
-          reserveLocal:!test&&!closed&&order.acceptedInMenuFlow===true&&canManage(order,store) }),
+          reserveLocal:!test&&!closed&&(operational&&[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(order.status)||
+            order.acceptedInMenuFlow===true&&canManage(order,store)) }),
       });
       if (!response.ok) throw new Error();
       const result = await response.json();

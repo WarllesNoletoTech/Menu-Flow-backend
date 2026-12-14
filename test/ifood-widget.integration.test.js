@@ -599,7 +599,7 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     assert.deepEqual(await (await origin({ ...key, restaurantId: a.id })).json(), { accepted: false });
     await receive('CONFIRMED');
     await Promise.all([sync.tick(), new IfoodRappidexSync(sync.stores, orders, sync.gateway).tick()]);
-    assert.deepEqual(calls, [{ ...key, action: 'STATUS', path: 'https://logistics.invalid/api/integrations/menuflow/ifood/sync',
+    assert.deepEqual(calls, [{ ...key, action: 'STATUS', reserveLocal: true, path: 'https://logistics.invalid/api/integrations/menuflow/ifood/sync',
       authorization: 'Bearer ' + env.RAPPIDEX_INTEGRATION_SECRET }]);
     stage = 'AGUARDANDO_LIBERACAO';
     await command('startPreparation');

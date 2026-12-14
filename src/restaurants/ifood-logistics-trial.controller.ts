@@ -1,9 +1,10 @@
 import { Body, Controller, ConflictException, Get, Header, Patch, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
-import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, MaxLength, Min } from 'class-validator';
 import { SkipThrottle } from '@nestjs/throttler';
 import { createHmac,timingSafeEqual } from 'node:crypto';
 import { CourierAccess,JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
+import { IFOOD_UUID } from '../common/schemas';
 import { Roles,RolesGuard } from '../common/roles.guard';
 import { IfoodLogisticsTrial } from './ifood-logistics-trial';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
@@ -22,14 +23,15 @@ export class IfoodLogisticsWebhookController {
   constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational){}
   @Get('webhook') @Header('Cache-Control','no-store')
   info(){return {message:'Webhook independente do Menu Flow Logistics'};}
-  @Post('webhook') @HttpCode(202) @SkipThrottle()
+  @Post('webhook') @HttpCode(200) @SkipThrottle()
   async receive(@Req() req:{rawBody?:Buffer;body:unknown},@Headers('x-ifood-signature') signature?:string){
     if(!logisticsConfigured())throw new ServiceUnavailableException();
     const secret=process.env.IFOOD_LOGISTICS_CLIENT_SECRET!.trim();
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
     const legacy=await this.sessions.active();
-    if(legacy)return this.trial.accept(req.body);
+    if(legacy&&req.body&&typeof req.body==='object'&&
+      String((req.body as Record<string,unknown>).merchantId||'').toLowerCase()===legacy.merchantId)return this.trial.accept(req.body);
     return this.operational.accept(req.body);
   }
 }
@@ -59,6 +61,8 @@ class LogisticsSessionDto {
 class OperationalConfigDto {
   @IsIn(['OFF','TEST','LIVE']) mode!:LogisticsMode;
   @IsOptional() @IsBoolean() productionApproved?:boolean;
+  @IsOptional() @IsString() @Matches(IFOOD_UUID) merchantId?:string;
+  @IsOptional() @IsString() @MaxLength(120) storeName?:string;
 }
 @Controller('admin/ifood-logistics')
 @UseGuards(JwtGuard,RolesGuard)
@@ -70,7 +74,7 @@ export class IfoodLogisticsSessionController {
   @Get('operational') @Header('Cache-Control','private, no-store')
   operationalConfig(){return this.operational.config();}
   @Patch('operational/:id')
-  configure(@Param('id') id:string,@Body() body:OperationalConfigDto){return this.operational.configure(id,body.mode,body.productionApproved===true);}
+  configure(@Param('id') id:string,@Body() body:OperationalConfigDto){return this.operational.configure(id,body.mode,body.productionApproved===true,body.merchantId,body.storeName);}
   @Get('operational/:id/diagnostic') @Header('Cache-Control','private, no-store')
   diagnostic(@Param('id') id:string){return this.operational.diagnostic(id);}
   @Get('drivers/:restaurantId') @Header('Cache-Control','private, no-store')

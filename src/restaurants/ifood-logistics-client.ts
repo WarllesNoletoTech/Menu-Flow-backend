@@ -46,17 +46,28 @@ export class IfoodLogisticsClient {
     })().finally(()=>{this.inflight=undefined;});
     return this.inflight;
   }
-  private async request(path:string,method:'GET'|'POST',payload?:object){
+  private async request(path:string,method:'GET'|'POST',payload?:object,extraHeaders:Record<string,string>={}){
     this.guardRate();
     for(let i=0;i<2;i++){
       const token=await this.accessToken();
       const res=await fetch(base+path,{method,redirect:'error',signal:AbortSignal.timeout(8000),
-        headers:{Authorization:'Bearer '+token,...(payload?{'Content-Type':'application/json'}:{})},
+        headers:{Authorization:'Bearer '+token,...(payload?{'Content-Type':'application/json'}:{}),...extraHeaders},
         ...(payload?{body:JSON.stringify(payload)}:{})});
       if(res.status===401&&i===0){if(this.token?.value===token)this.token=undefined;continue;}
       return this.checked(res);
     }
     throw new LogisticsHttpError(401);
+  }
+  async poll(merchants:string[]):Promise<any[]>{
+    if(!merchants.length)return [];
+    const res=await this.request('/events/v1.0/events:polling?excludeHeartbeat=true','GET',undefined,{'x-polling-merchants':merchants.join(',')});
+    if(res.status===204)return [];
+    const body=await res.json();
+    if(!Array.isArray(body))throw new Error('Invalid Logistics events reply');
+    return body;
+  }
+  async acknowledge(ids:string[]){
+    if(ids.length)await this.request('/events/v1.0/events/acknowledgment','POST',ids.map(id=>({id})));
   }
   async details(orderId:string){return (await this.request('/logistics/v1.0/orders/'+encodeURIComponent(orderId),'GET')).json();}
   async merchantStatus(merchantId:string){return (await this.request('/merchant/v1.0/merchants/'+encodeURIComponent(merchantId)+'/status','GET')).status;}

@@ -1,4 +1,7 @@
 import { ifoodSigningKey, sharedIfoodApplication } from './ifood-application-mode';
+import { IfoodLogisticsClient } from './ifood-logistics-client';
+import { IfoodLogisticsEvidence } from './ifood-logistics-evidence';
+import { runLogisticsEvidenceLab } from './ifood-logistics-evidence-lab';
 import { IfoodWebhook } from './ifood-webhook';
 import { eventMode } from './ifood-orders';
 import { consumeEnvelope } from './ifood-envelope';
@@ -24,18 +27,21 @@ class LogisticsCommandDto {
 type Actor={sub:string;role:string;restaurantId:string;employeePosition?:string};
 @Controller('integrations/ifood/logistics')
 export class IfoodLogisticsWebhookController {
-  constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational,private sharedWebhook:IfoodWebhook){}
+  constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational,private sharedWebhook:IfoodWebhook,private evidenceClient:IfoodLogisticsClient){}
   @Get('webhook') @Header('Cache-Control','no-store')
   info(){return {message:'Webhook independente do Menu Flow Logistics'};}
   @Post('webhook') @HttpCode(200) @SkipThrottle()
   async receive(@Req() req:{rawBody?:Buffer;body:unknown},@Headers('x-ifood-signature') signature?:string){
+    const started=Date.now();
     if(!logisticsConfigured())throw new ServiceUnavailableException();
     const secret=ifoodSigningKey('LOGISTICS');
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
     if(sharedIfoodApplication()){
       if(eventMode()!=='webhook')throw new ServiceUnavailableException();
-      return consumeEnvelope(req.body,event=>this.sharedWebhook.acceptShared(event));
+      const result=await consumeEnvelope(req.body,event=>this.sharedWebhook.acceptShared(event));
+      this.evidenceClient.recordWebhook('/integrations/ifood/logistics/webhook',started);
+      return result;
     }
     const legacy=await this.sessions.active();
     const accept=async(body:unknown)=>{
@@ -44,7 +50,9 @@ export class IfoodLogisticsWebhookController {
       const result=await this.operational.accept(body);
       if(result&&'merchantIds' in result)return result;
     };
-    return consumeEnvelope(req.body,accept);
+    const result=await consumeEnvelope(req.body,accept);
+    this.evidenceClient.recordWebhook('/integrations/ifood/logistics/webhook',started);
+    return result;
   }
 }
 @Controller('couriers/ifood-logistics')
@@ -80,7 +88,11 @@ class OperationalConfigDto {
 @UseGuards(JwtGuard,RolesGuard)
 @Roles(Role.SUPER_ADMIN)
 export class IfoodLogisticsSessionController {
-  constructor(private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational){}
+  constructor(private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational,private evidence:IfoodLogisticsEvidence){}
+  @Get('evidence') @Header('Cache-Control','private, no-store')
+  technicalEvidence(){return this.evidence.list();}
+  @Post('evidence/lab') @HttpCode(200) @Header('Cache-Control','private, no-store')
+  technicalLab(){return runLogisticsEvidenceLab();}
   @Get() @Header('Cache-Control','private, no-store')
   config(){return this.sessions.config();}
   @Get('operational') @Header('Cache-Control','private, no-store')

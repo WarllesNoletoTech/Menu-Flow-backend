@@ -11,7 +11,7 @@ import { IfoodLogisticsSessions, LogisticsSession } from './ifood-logistics-sess
 import { automaticRouting } from '../integrations/rappidex-binding';
 import { trialDriverFields,trialDriverEligibility } from './ifood-logistics-driver';
 import { acceptedEvents, confirmed, LogisticsAction, nextTrialAction, Pending, TrialEvent, logisticsConfigured,
-  validIsolation,validTrialDetails,verifiedCode } from './ifood-logistics-trial-policy';
+  validIsolation,validTrialDetails,verifiedCode,deliveryCodeError,verificationRejected } from './ifood-logistics-trial-policy';
 
 type Actor={sub:string;role:string;restaurantId:string;employeePosition?:string};
 type Trial={restaurantId:Types.ObjectId;merchantId:string;orderId:string;since:Date;events:TrialEvent[];
@@ -202,6 +202,11 @@ export class IfoodLogisticsTrial implements OnModuleInit {
       input.action==='verifyDeliveryCode'?{code:input.code}:undefined;
     try{
       const r=await this.api.action(t.orderId,input.action,payload);
+      if(input.action==='verifyDeliveryCode'){
+        const failure=deliveryCodeError(r.body);
+        if(failure==='already_verified')throw new LogisticsHttpError(409,0,false,true);
+        if(failure==='invalid'||verificationRejected(r.body))throw new LogisticsHttpError(422,0,failure==='invalid');
+      }
       if(input.action==='verifyDeliveryCode'&&r.status===200&&verifiedCode(r.body,t.orderId)){
         await this.trials.updateOne(lock,{$set:{lastHttp:r.status,verifiedAt:new Date()},
           $inc:{step:1,revision:1},$unset:{pending:1,error:1},$push:{operations:{action:input.action,at:pending.at,http:r.status,confirmedAt:new Date()}}});
@@ -210,12 +215,18 @@ export class IfoodLogisticsTrial implements OnModuleInit {
     }catch(e){
       const status=e instanceof LogisticsHttpError?e.status:undefined;
       // 409, timeouts and 5xx are ambiguous: wait for official confirmation.
-      const rejected=status!==undefined&&[400,401,403,404,412,422,429].includes(status);
-      const retryAt=new Date(Date.now()+(status===429&&e instanceof LogisticsHttpError?e.retryMs:status===422?30000:5000));
-      if(rejected)await this.trials.updateOne(lock,{$set:{lastHttp:status,error:'iFood recusou a operação (HTTP '+status+').',retryAt},
+      const invalid=e instanceof LogisticsHttpError&&e.invalidCode;
+      const verified=e instanceof LogisticsHttpError&&e.alreadyVerified;
+      const rejected=!verified&&(invalid||status!==undefined&&[400,401,403,404,412,422,429].includes(status));
+      const message=invalid?'Código incorreto! Confira com o cliente e tente novamente.':
+        verified?'Código já validado. Aguarde a confirmação do iFood.':
+        status===429?'Limite de tentativas atingido. Aguarde para tentar novamente.':
+        rejected?'O iFood não autorizou esta etapa. Confira o pedido.':'Sem confirmação do iFood. Não reenvie a operação.';
+      const retryAt=new Date(Date.now()+(status===429&&e instanceof LogisticsHttpError?e.retryMs:invalid||status===422?30000:5000));
+      if(rejected)await this.trials.updateOne(lock,{$set:{lastHttp:status,error:message,retryAt},
         $unset:{pending:1},$inc:{revision:1},$push:{operations:{action:input.action,at:pending.at,http:status}}});
-      else await this.trials.updateOne(lock,{$set:{...(status&&{lastHttp:status}),error:'Operação sem confirmação. Confira os eventos e o Gestor; não reenvie.'}});
-      throw new ConflictException(rejected?'Operação recusada pelo iFood (HTTP '+status+').':'Sem confirmação; aguarde a conciliação.');
+      else await this.trials.updateOne(lock,{$set:{...(status&&{lastHttp:status}),error:message}});
+      throw new ConflictException(message);
     }
   }
 }

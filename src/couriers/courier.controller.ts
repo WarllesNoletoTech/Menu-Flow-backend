@@ -52,6 +52,7 @@ export class CommandDto {
   @IsOptional() @IsInt() @Min(0) @Max(10000000) manual?: number;
 }
 export class FilterDto {
+  @IsOptional() @IsIn(['active','history','earnings','alerts','profile']) view?:string;
   @IsOptional() @IsIn(['DONE', 'CANCELLED']) stage?: 'DONE' | 'CANCELLED';
   @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) start?: string;
   @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) end?: string;

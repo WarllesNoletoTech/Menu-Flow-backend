@@ -86,6 +86,7 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     const actions=[];
     t.mock.method(client,'action',async(id,action,payload)=>{actions.push({id,action,payload});
       if(action==='verifyDeliveryCode'&&payload?.code==='654321')return {status:200,body:{orderId:id,status:'VERIFIED'}};
+      if(action==='verifyDeliveryCode'&&payload?.code==='222222')throw new (require('../dist/restaurants/ifood-logistics-client').LogisticsHttpError)(409,0,true);
       if(action==='verifyDeliveryCode'&&payload?.code==='111111')return {status:200,body:{valid:false}};
       return {status:202};});
     const original=global.fetch,remote=[];
@@ -158,6 +159,12 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     await command(courier.token,'ARRIVED',job.version);await confirm('ARRIVED_AT_DESTINATION',5);
     await confirm('DELIVERY_DROP_CODE_REQUESTED',5);
     await command(courier.token,'DONE',job.version,400);
+    await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'222222'},'POST',422);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(job.logistics.pending,undefined,'a confirmed wrong code on 409 must release the attempt');
+    assert.ok(+job.logistics.retryAt>Date.now()+20000);
+    assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
+    await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
     const rejected=await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'111111'},'POST',422);
     assert.match(rejected.message,/Código de entrega incorreto/);
     job=await jobs.findOne({_id:row._id});
@@ -185,7 +192,7 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'DONE');
     assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
-    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode','verifyDeliveryCode']);
+    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode','verifyDeliveryCode','verifyDeliveryCode']);
   });
   test('only persisted members of the polled batch qualify for acknowledgment',async t=>{
     const valid=event('ASSIGN_DRIVER',randomUUID());

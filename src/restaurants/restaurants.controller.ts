@@ -81,7 +81,7 @@ class BusinessHoursDto { @IsArray() @ArrayMinSize(7) @ArrayMaxSize(7) @ValidateN
 class EmployeeDto {
   @IsOptional() @IsBoolean() active?:boolean;
   @IsOptional() @ValidateNested() @Type(()=>CourierProfile) courier?:CourierProfile;
- @IsString() @MinLength(1) name!: string; @IsEmail() email!: string; @IsOptional() @IsString() phone?: string; @IsString() @MinLength(8) password!: string; @IsOptional() @IsIn(['WAITER','KITCHEN','BAR','CASHIER','MANAGER','COURIER','OTHER']) employeePosition?: string; @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) permissions?: string[]; }
+ @IsString() @MinLength(1) name!: string; @IsEmail() email!: string; @IsOptional() @IsString() phone?: string; @IsString() @MinLength(8) password!: string; @IsOptional() @IsIn(['WAITER','KITCHEN','BAR','CASHIER','MANAGER','COURIER','STOCK','ATTENDANT','OTHER']) employeePosition?: string; @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) permissions?: string[]; }
 class OwnerDto extends EmployeeDto { @IsString() @MinLength(10) reportWhatsapp!: string; }
 class UpdateStoreUserDto {
   @IsOptional() @ValidateNested() @Type(()=>CourierProfile) courier?:CourierProfile;
@@ -91,7 +91,7 @@ class UpdateStoreUserDto {
   @IsOptional() @IsString() reportWhatsapp?: string;
   @IsOptional() @IsBoolean() active?: boolean;
   @IsOptional() @IsString() @MinLength(8) password?: string;
-  @IsOptional() @IsIn(['WAITER','KITCHEN','BAR','CASHIER','MANAGER','COURIER','OTHER']) employeePosition?: string;
+  @IsOptional() @IsIn(['WAITER','KITCHEN','BAR','CASHIER','MANAGER','COURIER','STOCK','ATTENDANT','OTHER']) employeePosition?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) permissions?: string[];
 }
 class EstablishmentWithOwnerDto { @ValidateNested() @Type(() => CreateRestaurantDto) establishment!: CreateRestaurantDto; @ValidateNested() @Type(() => OwnerDto) owner!: OwnerDto; }
@@ -186,12 +186,14 @@ export class RestaurantsController {
   myBusinessHours(@Req() request: { user: { restaurantId: string } }) { return this.restaurants.businessHours(request.user.restaurantId); }
   @Patch('me/business-hours') @Header('Cache-Control', 'no-store, private') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   updateMyBusinessHours(@Req() request: { user: { sub: string; restaurantId: string } }, @Body() body: BusinessHoursDto) { return this.restaurants.updateBusinessHours(request.user.restaurantId, body.days, request.user.sub, false); }
+  @Get('me/permissions') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
+  myPermissions(@Req() request:{user:{restaurantId:string}}){return this.restaurants.accessOptions(request.user.restaurantId);}
   @Get('me/users') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   myUsers(@Req() request: { user: { restaurantId: string } }) { return this.restaurants.employeesForRestaurant(request.user.restaurantId); }
   @Post('me/users') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
-  addMyEmployee(@Req() request: { user: { restaurantId: string } }, @Body() body: EmployeeDto) { return this.restaurants.addEmployee(request.user.restaurantId, body); }
+  addMyEmployee(@Req() request: { user: { sub:string;restaurantId: string } }, @Body() body: EmployeeDto) { return this.restaurants.addEmployee(request.user.restaurantId, body, request.user.sub); }
   @Patch('me/users/:userId') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
-  updateMyEmployee(@Req() request: { user: { restaurantId: string } }, @Param('userId') userId: string, @Body() body: UpdateStoreUserDto) { return this.restaurants.updateEmployee(request.user.restaurantId, userId, body); }
+  updateMyEmployee(@Req() request: { user: { sub:string;restaurantId: string } }, @Param('userId') userId: string, @Body() body: UpdateStoreUserDto) { return this.restaurants.updateEmployee(request.user.restaurantId, userId, body, request.user.sub); }
   @Delete('me/users/:userId') @Roles(Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   deleteMyEmployee(@Req() request: { user: { restaurantId: string } }, @Param('userId') userId: string) { return this.restaurants.deleteEmployee(request.user.restaurantId, userId); }
   @Post() @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) create(@Body() body: CreateRestaurantDto) { return this.restaurants.create(body); }
@@ -203,11 +205,11 @@ export class RestaurantsController {
   saveDeliveryZone(@Param('restaurantId') id: string, @Body() body: DeliveryZoneDto) { return this.restaurants.saveDeliveryZone(id, body); }
   @Patch(':restaurantId/payment-methods') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard)
   savePaymentMethod(@Param('restaurantId') id: string, @Body() body: PaymentMethodDto) { return this.restaurants.savePaymentMethod(id, body); }
-  @Patch(':restaurantId/with-owner') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateWithOwner(@Param('restaurantId') id: string, @Body() body: UpdateWithOwnerDto) { return this.restaurants.updateWithOwner(id, body.establishment, body.owner); }
+  @Patch(':restaurantId/with-owner') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateWithOwner(@Req() req:{user:{sub:string}},@Param('restaurantId') id: string, @Body() body: UpdateWithOwnerDto) { return this.restaurants.updateWithOwner(id, body.establishment, body.owner,req.user.sub); }
   @Post(':restaurantId/owners') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) addOwner(@Param('restaurantId') id: string, @Body() body: OwnerDto) { return this.restaurants.addOwner(id, body); }
-  @Post(':restaurantId/employees') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) addEmployee(@Param('restaurantId') id: string, @Body() body: EmployeeDto) { return this.restaurants.addEmployee(id, body); }
+  @Post(':restaurantId/employees') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) addEmployee(@Req() req:{user:{sub:string}},@Param('restaurantId') id: string, @Body() body: EmployeeDto) { return this.restaurants.addEmployee(id, body,req.user.sub); }
   @Get(':restaurantId/users') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) users(@Param('restaurantId') id: string) { return this.restaurants.usersForRestaurant(id); }
-  @Patch(':restaurantId/users/:userId') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateUser(@Param('restaurantId') restaurantId: string, @Param('userId') userId: string, @Body() body: UpdateStoreUserDto) { return this.restaurants.updateStoreUser(restaurantId, userId, body); }
+  @Patch(':restaurantId/users/:userId') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateUser(@Req() req:{user:{sub:string}},@Param('restaurantId') restaurantId: string, @Param('userId') userId: string, @Body() body: UpdateStoreUserDto) { return this.restaurants.updateStoreUser(restaurantId, userId, body,req.user.sub); }
   @Delete(':restaurantId/employees/:userId') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) deleteEmployee(@Param('restaurantId') restaurantId: string, @Param('userId') userId: string) { return this.restaurants.deleteEmployee(restaurantId, userId); }
   @Patch(':restaurantId') @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN) @UseGuards(JwtGuard, TenantGuard, RolesGuard) update(@Param('restaurantId') id: string, @Body() body: UpdateRestaurantDto, @Req() request: { user: { role: Role } }) { return this.restaurants.update(id, body, request.user.role); }
   @Patch(':restaurantId/integrations/rappidex') @Roles(Role.SUPER_ADMIN) @UseGuards(JwtGuard, RolesGuard) updateRappidexIntegration(@Param('restaurantId') id: string, @Body() body: RappidexIntegrationDto) { return this.restaurants.updateRappidexIntegration(id, body.enabled); }

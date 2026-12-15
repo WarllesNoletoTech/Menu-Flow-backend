@@ -1,3 +1,4 @@
+import { employeeAccess } from '../auth/employee-access';
 import { ConflictException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
@@ -278,7 +279,7 @@ export class NotificationsService implements OnModuleInit {
       ],
     }).lean();
     const total = (Number(input.totalCents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-    await this.sendToUsers(users, 'orderStatus', (user) => ({
+    await this.sendToUsers(users.filter(u=>u.role===Role.RESTAURANT_ADMIN||employeeAccess(u).includes('TABLES_PAYMENT')), 'orderStatus', (user) => ({
       title: `🧾 Conta solicitada · ${input.tableName}`,
       body: `Total ${total}. A conta já está na fila do caixa para imprimir ou receber.`,
       tag: `table-bill-${input.restaurantId}-${input.tableName}`,
@@ -287,10 +288,10 @@ export class NotificationsService implements OnModuleInit {
     }), true, false);
   }
 
-  async notifyTableOrderReady(input: { waiterId: string; tableName: string; orderNumber?: string }) {
+  async notifyTableOrderReady(input: { restaurantId:string;waiterId: string; tableName: string; orderNumber?: string }) {
     if (!Types.ObjectId.isValid(input.waiterId)) return;
-    const waiter = await this.users.findOne({ _id: new Types.ObjectId(input.waiterId), role: Role.EMPLOYEE, active: true, deletedAt: null }).lean();
-    if (!waiter) return;
+    const waiter = await this.users.findOne({ _id: new Types.ObjectId(input.waiterId),restaurantId:this.objectId(input.restaurantId), role: Role.EMPLOYEE, active: true, deletedAt: null }).lean();
+    if (!waiter || !employeeAccess(waiter).includes('TABLES_VIEW')) return;
     const number = this.orderNumber(input.orderNumber);
     await this.sendToUsers([waiter], 'orderStatus', () => ({
       title: `🍽️ ${input.tableName} · pedido pronto`,

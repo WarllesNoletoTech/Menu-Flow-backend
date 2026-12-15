@@ -1,3 +1,4 @@
+import { employeeAccess } from '../auth/employee-access';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { createHash, randomBytes } from 'crypto';
@@ -33,7 +34,9 @@ export class TablesService {
   ) {}
 
   async context(actor: TableActor) {
-    await this.assertPermission(actor, 'TABLES_VIEW');
+    const member=await this.assertPermission(actor, 'TABLES_VIEW');
+    const sector=member?.employeePosition;
+    const prep=sector==='KITCHEN'||sector==='BAR';
     const rid = this.rid(actor);
     const [settings, tables, sessions] = await Promise.all([
       this.settings.findOne({ restaurantId: rid }).select('tableServiceEnabled waiterAppEnabled serviceFeePercent qrOrderingEnabled qrRequireWaiterApproval').lean(),
@@ -66,6 +69,7 @@ export class TablesService {
       tables,
       sessions: sessions.map((session) => {
         const orders = ordersBySession.get(session._id.toString()) ?? [];
+        if(prep)return this.preparationView(session,orders,sector);
         this.applyTotals(session, this.billableSubtotal(orders));
         return { ...session, orders };
       }),
@@ -157,8 +161,19 @@ export class TablesService {
     return table;
   }
 
+  private preparationView(session:Pick<TableSession,'tableIds'|'primaryTableId'> & {_id:Types.ObjectId}, orders:Order[], sector:string) {
+    return {_id:session._id,tableIds:session.tableIds,primaryTableId:session.primaryTableId,
+      orders:orders.flatMap(order=>{
+        const items=order.items.filter(item=>((item as {productionSector?:string}).productionSector??'KITCHEN')===sector)
+          .map(({productName,quantity,observation,addons})=>({productName,quantity,observation,productionSector:sector,
+            addons:addons?.map(({name})=>({name}))}));
+        return !items.length?[]:[{_id:(order as Order & {_id:Types.ObjectId})._id,orderNumber:order.orderNumber,
+          createdAt:(order as Order & {createdAt:Date}).createdAt,status:order.status,items,
+          productionStates:order.productionStates?.filter(state=>state.sector===sector).map(({status,sector})=>({status,sector}))}];
+      })};
+  }
   async session(actor: TableActor, sessionId: string) {
-    await this.assertPermission(actor, 'TABLES_VIEW');
+    const member=await this.assertPermission(actor, 'TABLES_VIEW');
     const rid = this.rid(actor);
     const sid = this.oid(sessionId, 'Comanda não encontrada.');
     const session = await this.sessions.findOne({ _id: sid, restaurantId: rid })
@@ -167,12 +182,14 @@ export class TablesService {
       .lean();
     if (!session) throw new NotFoundException('Comanda não encontrada.');
     const orders = await this.orders.find({ restaurantId: rid, tableSessionId: session._id }).sort({ createdAt: 1 }).lean();
+    if(member?.employeePosition==='KITCHEN'||member?.employeePosition==='BAR')return this.preparationView(session,orders,member.employeePosition);
     this.applyTotals(session, this.billableSubtotal(orders));
     return { ...session, orders };
   }
 
   async events(actor: TableActor, sessionId: string) {
-    await this.assertPermission(actor, 'TABLES_VIEW');
+    const member=await this.assertPermission(actor, 'TABLES_VIEW');
+    if(member?.employeePosition==='KITCHEN'||member?.employeePosition==='BAR')return [];
     const rid = this.rid(actor);
     const sid = this.oid(sessionId, 'Comanda não encontrada.');
     if (!(await this.sessions.exists({ _id: sid, restaurantId: rid }))) throw new NotFoundException('Comanda não encontrada.');
@@ -354,7 +371,9 @@ export class TablesService {
   }
 
   async markOrderReady(actor: TableActor, sessionId: string, orderId: string, sector?: 'KITCHEN' | 'BAR') {
-    await this.assertPermission(actor, 'TABLES_KITCHEN');
+    const member=await this.assertPermission(actor, 'TABLES_KITCHEN');
+    if(member && ['KITCHEN','BAR'].includes(member.employeePosition??'') && sector!==member.employeePosition)
+      throw new ForbiddenException('Escolha um pedido do seu setor.');
     const rid = this.rid(actor);
     const session = await this.activeSession(rid, sessionId);
     const order = await this.orders.findOne({ _id: this.oid(orderId, 'Pedido não encontrado.'), restaurantId: rid, tableSessionId: session._id, fulfillment: 'TABLE' });
@@ -722,13 +741,12 @@ export class TablesService {
     if (actor.role !== Role.EMPLOYEE) throw new ForbiddenException('Acesso não autorizado.');
     const rid = this.rid(actor);
     const [employee, settings] = await Promise.all([
-      this.users.findOne({ _id: this.oid(actor.sub, 'Funcionário inválido.'), restaurantId: rid, role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition').lean(),
+      this.users.findOne({ _id: this.oid(actor.sub, 'Funcionário inválido.'), restaurantId: rid, role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition permissionVersion').lean(),
       this.settings.findOne({ restaurantId: rid }).select('tableServiceEnabled waiterAppEnabled').lean(),
     ]);
     if (!settings?.tableServiceEnabled || !settings?.waiterAppEnabled) throw new ForbiddenException('O app do garçom não está habilitado para este estabelecimento.');
-    const implied = ['KITCHEN','BAR'].includes(employee?.employeePosition ?? '') && ['TABLES_VIEW','TABLES_KITCHEN','TABLES_PRINT'].includes(permission)
-      || employee?.employeePosition === 'CASHIER' && ['TABLES_VIEW','TABLES_PAYMENT','TABLES_PRINT','TABLES_CLOSE'].includes(permission);
-    if (!employee || (!(employee.permissions ?? []).includes(permission) && !implied)) throw new ForbiddenException('Seu usuário não possui permissão para esta ação no salão.');
+    if (!employee || !employeeAccess(employee).includes(permission)) throw new ForbiddenException('Seu usuário não possui permissão para esta ação no salão.');
+    return employee;
   }
 
   private assertOwner(actor: TableActor) {

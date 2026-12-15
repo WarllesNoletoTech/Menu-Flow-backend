@@ -2,6 +2,7 @@ import { ForbiddenException, SetMetadata, CanActivate, ExecutionContext, Injecta
 import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { employeeAccess } from './employee-access';
 import { Role } from '../common/roles';
 import { Restaurant, User, UserDocument } from '../common/schemas';
 
@@ -26,7 +27,7 @@ export class JwtGuard implements CanActivate {
     // Both indexed reads are independent after JWT verification. No cross-request cache:
     // user deactivation and store blocking continue to take effect immediately.
     const [user, restaurant] = await Promise.all([
-      this.users.findOne({ _id: payload.sub, active: true, role: payload.role, deletedAt: null }).select('restaurantId employeePosition +authVersion').lean(),
+      this.users.findOne({ _id: payload.sub, active: true, role: payload.role, deletedAt: null }).select('restaurantId employeePosition permissions permissionVersion +authVersion').lean(),
       membershipRole ? this.restaurants.exists({ _id: payload.restaurantId, blocked: false }) : Promise.resolve(true),
     ]).catch(() => { throw new ServiceUnavailableException('Não foi possível validar a sessão agora. Tente novamente.'); });
     if (!user || !restaurant || !matchesSessionVersion(payload.authVersion, user.authVersion)) throw new UnauthorizedException();
@@ -34,7 +35,7 @@ export class JwtGuard implements CanActivate {
     if (membershipRole ? databaseRestaurantId !== payload.restaurantId : databaseRestaurantId !== undefined) throw new UnauthorizedException();
     if (user.employeePosition === 'COURIER' && !Reflect.getMetadata('courierAccess',context.getHandler()) &&
       !Reflect.getMetadata('courierAccess',context.getClass())) throw new ForbiddenException('Acesso restrito ao painel do entregador.');
-    req.user = { ...(user.employeePosition ? {employeePosition:user.employeePosition}:{}), sub: payload.sub, role: payload.role, ...(databaseRestaurantId ? { restaurantId: databaseRestaurantId } : {}) };
+    req.user = { ...(payload.role===Role.EMPLOYEE?{permissions:employeeAccess(user)}:{}), ...(user.employeePosition ? {employeePosition:user.employeePosition}:{}), sub: payload.sub, role: payload.role, ...(databaseRestaurantId ? { restaurantId: databaseRestaurantId } : {}) };
     return true;
   }
 }

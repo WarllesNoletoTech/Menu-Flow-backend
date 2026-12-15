@@ -15,7 +15,7 @@ test('restaurant and customer listings query canonical ObjectIds', async () => {
   const orders = {
     find(filter) {
       filters.push(filter);
-      const query = { select: fields => {assert.equal(fields,'+deliveryCode');return query}, sort: () => query, limit: () => query, populate: () => query, lean: async () => [] };
+      const query = { select: fields => {assert.match(fields,/\+deliveryCode/);assert.doesNotMatch(fields,/idempotencyKey|phone|password|Fingerprint/);return query}, sort: () => query, limit: () => query, populate: () => query, lean: async () => [] };
       return query;
     },
   };

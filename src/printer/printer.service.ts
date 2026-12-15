@@ -1,3 +1,4 @@
+import { employeeAccess } from '../auth/employee-access';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { createHash, randomBytes } from 'crypto';
@@ -52,7 +53,9 @@ export class PrinterService {
   }
 
   async queueOrderForActor(actor: PrinterActor, orderId: string) {
-    await this.assertPrint(actor);
+    const member=await this.assertPrint(actor);
+    if(member?.employeePosition==='BAR'||member?.employeePosition==='KITCHEN')
+      return this.queueOrderSectorForActor(actor,orderId,member.employeePosition);
     return this.queueProductionOrder(actor.restaurantId, orderId, false);
   }
 
@@ -139,8 +142,10 @@ export class PrinterService {
   }
 
   async queueOrderSectorForActor(actor: PrinterActor, orderId: string, sectorValue: string) {
-    await this.assertPrint(actor);
+    const member=await this.assertPrint(actor);
     const sector = sectorValue.toUpperCase();
+    if(member && ['KITCHEN','BAR'].includes(member.employeePosition??'') && member.employeePosition!==sector)
+      throw new ForbiddenException('Imprima somente pedidos do seu setor.');
     if (sector !== 'KITCHEN' && sector !== 'BAR') throw new BadRequestException('Setor de impressão inválido.');
     const rid = this.rid(actor);
     const setting = await this.settings.findOne({ restaurantId: rid }).lean();
@@ -156,7 +161,8 @@ export class PrinterService {
   }
 
   async queueBillForActor(actor: PrinterActor, sessionId: string) {
-    await this.assertPrint(actor);
+    const member=await this.assertPrint(actor);
+    if(member && ['KITCHEN','BAR'].includes(member.employeePosition??''))throw new ForbiddenException('Acesso restrito ao salão.');
     return this.queueBill(actor.restaurantId, sessionId, false);
   }
 
@@ -511,8 +517,8 @@ export class PrinterService {
   private rid(actor: PrinterActor) { return this.oid(actor.restaurantId, 'Estabelecimento inválido.'); }
   private oid(value: string, message: string) { if (!Types.ObjectId.isValid(value)) throw new BadRequestException(message); return new Types.ObjectId(value); }
   private assertOwner(actor: PrinterActor) { if (actor.role !== Role.RESTAURANT_ADMIN) throw new ForbiddenException('Somente o lojista pode alterar as configurações do Menu Flow Printer.'); }
-  private async assertView(actor: PrinterActor) { if (actor.role === Role.RESTAURANT_ADMIN) return; const employee = await this.users.findOne({ _id: this.oid(actor.sub, 'Usuário inválido.'), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition').lean(); const implied = ['KITCHEN','BAR','CASHIER','MANAGER'].includes(employee?.employeePosition ?? ''); if (!employee || (!(employee.permissions ?? []).includes('TABLES_VIEW') && !implied)) throw new ForbiddenException('Sem acesso à operação do salão.'); }
-  private async assertPrint(actor: PrinterActor) { if (actor.role === Role.RESTAURANT_ADMIN) return; const employee = await this.users.findOne({ _id: this.oid(actor.sub, 'Usuário inválido.'), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition').lean(); const implied = ['KITCHEN','BAR','CASHIER','MANAGER'].includes(employee?.employeePosition ?? ''); if (!employee || (!(employee.permissions ?? []).includes('TABLES_PRINT') && !implied)) throw new ForbiddenException('Seu usuário não possui permissão para imprimir.'); }
+  private async assertView(actor: PrinterActor) { if (actor.role === Role.RESTAURANT_ADMIN) return; const employee = await this.users.findOne({ _id: this.oid(actor.sub, 'Usuário inválido.'), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition permissionVersion').lean(); if (!employee || !employeeAccess(employee).includes('TABLES_VIEW')) throw new ForbiddenException('Sem acesso à operação do salão.'); }
+  private async assertPrint(actor: PrinterActor) { if (actor.role === Role.RESTAURANT_ADMIN) return; const employee = await this.users.findOne({ _id: this.oid(actor.sub, 'Usuário inválido.'), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('permissions employeePosition permissionVersion').lean(); if (!employee || !employeeAccess(employee).includes('TABLES_PRINT')) throw new ForbiddenException('Seu usuário não possui permissão para imprimir.'); return employee; }
   private money(cents: number) { return `R$ ${(Number(cents || 0) / 100).toFixed(2).replace('.', ',')}`; }
   private hr(w: number) { return '-'.repeat(w); }
   private center(value: string, w: number) { return wrapPrintText(safePrintText(value), w).map(line => ' '.repeat(Math.max(0, Math.floor((w - Array.from(line).length) / 2))) + line).join('\n'); }

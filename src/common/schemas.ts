@@ -158,11 +158,12 @@ export class User {
   @Prop() phone?: string;
   @Prop({ match: /^55\d{10,11}$/ }) reportWhatsapp?: string;
   @Prop({ enum: Role, required: true }) role!: Role;
-  @Prop({ enum: ["WAITER", "KITCHEN", "BAR", "CASHIER", "MANAGER", "COURIER", "OTHER"] })
-  employeePosition?: "WAITER" | "KITCHEN" | "BAR" | "CASHIER" | "MANAGER" | "COURIER" | "OTHER";
+  @Prop({ enum: ["WAITER", "KITCHEN", "BAR", "CASHIER", "MANAGER", "COURIER", "STOCK", "ATTENDANT", "OTHER"] })
+  employeePosition?: "WAITER" | "KITCHEN" | "BAR" | "CASHIER" | "MANAGER" | "COURIER" | "STOCK" | "ATTENDANT" | "OTHER";
   @Prop({type:Object,select:false}) courier?:import('../couriers/policy').CourierProfile;
   @Prop() courierAvailable?:boolean;
   @Prop({type:[Types.ObjectId],default:undefined,select:false}) courierJobs?:Types.ObjectId[];
+  @Prop({ enum: [1] }) permissionVersion?: number;
   @Prop({ type: [String], default: [] }) permissions!: string[];
   @Prop({ type: Types.ObjectId, ref: "Restaurant" })
   restaurantId?: Types.ObjectId;

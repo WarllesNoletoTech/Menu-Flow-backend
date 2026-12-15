@@ -69,7 +69,7 @@ export function casualHuman(text:string):boolean {
  s=s.replace(/ (?:sobre|a respeito d[eo]|por causa d[eo]) (?:o |a |meu |minha |o meu |a minha )?(?:pedido|entrega|compra|pagamento|reembolso)\b.*$/,'');
  if(/^(?:atendente(?: humano)?|humano|atendimento humano|suporte|atendimento com (?:uma )?pessoa|pessoa real|(?:preciso de |quero )?ajuda humana|tem (?:algum |um )?atendente(?: disponivel)?|tem alguem(?: ai)? (?:pra|para) me atender)$/.test(s))return true;
  if(/^(?:eu )?(?:quero|queria|prefiro|preciso de|gostaria de) (?:um |uma )?(?:atendente(?: humano)?|atendimento humano|atendimento com (?:uma )?pessoa|humano|ser humano|pessoa real|pessoa de verdade)(?: de verdade)?$/.test(s))return true;
- const request=askToTalk.exec(s)||askToConnect.exec(s);
+ const request=askToTalk.exec(s)||askToConnect.exec(s)||/^(?:me )?(?:bota|coloca|poe) (?:pra|para) (?:falar|conversar) com /.exec(s);
  return !!request && person.test(s.slice(request[0].length));
 }
 // Product aliases are spelling/usage hints, not authorization to substitute products.

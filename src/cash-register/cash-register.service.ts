@@ -1,3 +1,4 @@
+import { employeeAccess } from '../auth/employee-access';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, HydratedDocument, Model, Types } from 'mongoose';
@@ -45,7 +46,7 @@ export class CashRegisterService {
   }
 
   async open(actor: CashActor, input: { openingAmountCents: number; note?: string }) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,'CASH_SHIFT');
     const rid = this.rid(actor);
     if (input.openingAmountCents < 0) throw new BadRequestException('O valor inicial do caixa não pode ser negativo.');
     if (await this.shifts.exists({ restaurantId: rid, status: 'OPEN' })) throw new ConflictException('Já existe um caixa aberto neste estabelecimento.');
@@ -98,7 +99,7 @@ export class CashRegisterService {
   private async recordManualMovement(
     actor: CashActor, type: 'SUPPLY' | 'WITHDRAWAL', input: { amountCents: number; note?: string }, key?: string,
   ) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,type==='SUPPLY'?'CASH_SUPPLY':'CASH_WITHDRAW');
     const isWithdrawal = type === 'WITHDRAWAL';
     if (input.amountCents <= 0)
       throw new BadRequestException(isWithdrawal ? 'Informe um valor de sangria maior que zero.' : 'Informe um valor de suprimento maior que zero.');
@@ -142,7 +143,7 @@ export class CashRegisterService {
   }
 
   async close(actor: CashActor, input: { declaredCashCents?: number; note?: string }) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,'CASH_SHIFT');
     const rid = this.rid(actor);
     const { shiftId, summary } = await this.withOpenShift(actor, async (shift, session) => {
       const summary = await this.summaryForShift(shift._id, session);
@@ -165,7 +166,7 @@ export class CashRegisterService {
   }
 
   async recordSale(actor: CashActor, input: { amountCents: number; method: string; sourceId?: string; sourceKey: string; note?: string }, session: ClientSession) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,'TABLES_PAYMENT');
     const method = input.method as PaymentMethod;
     if (!['PIX', 'CASH', 'CREDIT_CARD', 'DEBIT_CARD'].includes(method)) throw new BadRequestException('Forma de pagamento inválida para o caixa.');
     if (input.amountCents <= 0) return;
@@ -178,7 +179,7 @@ export class CashRegisterService {
   }
 
   async printCurrent(actor: CashActor) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,'CASH_PRINT');
     return this.printShift(actor);
   }
 
@@ -196,7 +197,7 @@ export class CashRegisterService {
   }
 
   async printMovement(actor: CashActor, movementId: string) {
-    await this.assertAccess(actor);
+    await this.assertAccess(actor,'CASH_PRINT');
     const rid = this.rid(actor);
     const movement = await this.movements.findOne({ _id: this.oid(movementId, 'Operação de caixa inválida.'), restaurantId: rid }).populate('recordedBy', 'name').lean();
     if (!movement) throw new NotFoundException('Operação de caixa não encontrada.');
@@ -280,13 +281,11 @@ export class CashRegisterService {
     return shift;
   }
 
-  private async assertAccess(actor: CashActor) {
+  private async assertAccess(actor: CashActor, required="CASH_VIEW") {
     if (actor.role === Role.RESTAURANT_ADMIN) return;
     if (actor.role !== Role.EMPLOYEE) throw new ForbiddenException('Sem acesso ao caixa.');
-    const employee = await this.users.findOne({ _id: this.uid(actor), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('employeePosition permissions').lean();
-    const implied = ['CASHIER', 'MANAGER'].includes(employee?.employeePosition ?? '');
-    const permitted = (employee?.permissions ?? []).some((permission) => ['TABLES_PAYMENT', 'TABLES_CLOSE', 'TABLES_DISCOUNT'].includes(permission));
-    if (!employee || (!implied && !permitted)) throw new ForbiddenException('Seu usuário não possui acesso às operações do caixa.');
+    const employee = await this.users.findOne({ _id: this.uid(actor), restaurantId: this.rid(actor), role: Role.EMPLOYEE, active: true, deletedAt: null }).select('employeePosition permissions permissionVersion').lean();
+    if (!employee || !employeeAccess(employee).includes(required)) throw new ForbiddenException('Sem permissão para esta operação de caixa.');
   }
 
   private async receiptContent(rid: Types.ObjectId, shift: any, summary: any, movements: any[], title: string, paper: 58 | 80) {

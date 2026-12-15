@@ -49,7 +49,7 @@ const active = (j: Job) => running.some((s) => s === j.stage);
 const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER', deletedAt: null };
 const conflict = () => new ConflictException('Entrega atualizada ou indisponível. Atualize a lista.');
 const shopFields =
-  'name tradeName address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince';
+  'name tradeName phone address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince';
 const runningStages = [...running];
 
 @Injectable()
@@ -883,7 +883,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       const sameScope=job.source==='IFOOD'&&ext.owner==='OWN'&&ext.logisticsChannel===state.mode&&
         (state.mode==='TEST'?job.test===true&&ext.test===true:!job.test&&!isHomologationOrder(ext));
       const recovered=!!concludedAt&&sameScope&&canReconcileFinalVerification(state,concludedAt,job.test===true);
-      if(job.driver&&(canFinishOfficially(state,!!ext.destination?.requiresExternalCode)||recovered)){
+      if(job.driver&&sameScope&&(canFinishOfficially(state,!!ext.destination?.requiresExternalCode)||recovered)){
         state.completionEvidence=recovered?'OFFICIAL_CONCLUSION':state.verified?'CODE_VERIFIED':'OFFICIAL_CONCLUSION';
         delete state.pending;delete state.retryAt;delete state.reconcileAfter;delete job.error;
         await this.finish(job,await this.shop(job.restaurantId,session),'ifood',session);return;
@@ -944,6 +944,8 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       const result=await this.logisticsApi.action(current.orderId,action,payload);
       // 202 is only acceptance, never evidence of completed movement.
       if(action==='verifyDeliveryCode'){
+        const identity=(result.body as {orderId?:unknown})?.orderId;
+        if(identity!=null&&identity!==current.orderId)throw new LogisticsHttpError(422);
         const failure=deliveryCodeError(result.body);
         if(failure==='already_verified')throw new LogisticsHttpError(409,0,false,true);
         if(failure==='invalid'||verificationRejected(result.body))
@@ -959,12 +961,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       const status=e instanceof LogisticsHttpError?e.status:undefined;
       const invalidCode=sent&&action==='verifyDeliveryCode'&&e instanceof LogisticsHttpError&&e.invalidCode;
       const alreadyVerified=sent&&action==='verifyDeliveryCode'&&e instanceof LogisticsHttpError&&e.alreadyVerified;
-      const rejected=!alreadyVerified&&(!sent||status!==undefined&&[400,401,403,404,412,422,429].includes(status));
-      const delay=status===429&&e instanceof LogisticsHttpError?e.retryMs:status===422?30000:5000;
+      const rejected=!alreadyVerified&&(invalidCode||!sent||status!==undefined&&[400,401,403,404,412,422,429].includes(status));
+      const delay=status===429&&e instanceof LogisticsHttpError?Math.max(e.retryMs,1000):invalidCode||status===422?30000:5000;
       const msg=invalidCode?'Código de entrega incorreto. Confira com o cliente e tente novamente.':
         alreadyVerified?'Código já validado pelo iFood. Aguardando confirmação da conclusão.':
-        rejected?(status?'iFood Logistics recusou a operação (HTTP '+status+').':e instanceof ConflictException?e.message:'Não foi possível consultar os detalhes Logistics.'):
-        'Operação sem confirmação oficial. Aguarde o evento; não reenvie.';
+        status===429?'Limite de tentativas atingido. Aguarde o prazo indicado.':
+        rejected?(status?'O iFood não autorizou esta etapa. Confira o pedido com a loja.':e instanceof ConflictException?e.message:'Falha de comunicação com o iFood. Tente novamente em instantes.'):
+        'Sem confirmação do iFood. Aguarde a atualização antes de tentar novamente.';
       if(rejected)await this.jobs.updateOne(sent?filter:unsent,{$set:{error:msg,'logistics.retryAt':new Date(Date.now()+delay)},
         $unset:{'logistics.pending':1},$inc:{version:1}});
       else await this.jobs.updateOne(filter,{$set:{error:msg},$inc:{version:1}});
@@ -1072,7 +1075,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const due={$or:[{'logistics.reconcileAfter':{$exists:false}},{'logistics.reconcileAfter':{$lte:now}}]};
     const filter={source:'IFOOD',stage:'ARRIVED' as const,closed:{$exists:false},
       'logistics.pending.action':'verifyDeliveryCode','logistics.pending.sentAt':{$exists:true},...due};
-    const rows=await this.jobs.find(filter).sort({'logistics.pending.at':1}).limit(20).toArray();
+    const rows=await this.jobs.find(filter,{projection:{restaurantId:1,'logistics.mode':1,'logistics.pending.nonce':1}}).sort({'logistics.pending.at':1}).limit(20).toArray();
     for(const job of rows){
       const nonce=job.logistics?.pending?.nonce;
       if(!nonce)continue;
@@ -1221,7 +1224,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const available = !!me?.courierAvailable && (me.courierJobs?.length ?? 0) < (me?.courier?.limit ?? 0);
     const offset = ((q.page ?? 1) - 1) * 50;
     const date = (key: string) => zonedDateRange(key, today, store.timezone).start;
+    // Preserve the combined response for older clients. Only load the requested driver tab.
+    const tab=self?q.view:undefined;
     const [open, closed, entries, alerts, stats, gains, daily] = await Promise.all([
+      tab && tab!=='active'?[]:
       this.jobs
         .find({
           restaurantId,
@@ -1236,19 +1242,19 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         })
         .sort({ ready: 1 })
         .toArray(),
-      this.jobs
+      tab && tab!=='history'?[]:this.jobs
         .find({ ...filter, stage: q.stage ?? { $in: ['DONE', 'CANCELLED'] }, closed: range })
         .sort({ closed: -1 })
         .skip(offset)
         .limit(51)
         .toArray(),
-      this.entries
+      tab && tab!=='earnings'?[]:this.entries
         .find({ ...filter, at: range })
         .sort({ at: -1 })
         .skip(offset)
         .limit(51)
         .toArray(),
-      this.events
+      tab && tab!=='alerts'?[]:this.events
         .find(
           { restaurantId, ...(self ? { users: actor.sub } : { merchant: true }) },
           { projection: { text: 1, at: 1 } },
@@ -1256,7 +1262,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .sort({ at: -1 })
         .limit(25)
         .toArray(),
-      this.jobs
+      self?null:this.jobs
         .aggregate([
           { $match: { ...filter, test:{$ne:true},stage: 'DONE', closed: range } },
           {
@@ -1269,7 +1275,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           },
         ])
         .next(),
-      this.entries
+      tab && !['earnings','active'].includes(tab)?null:this.entries
         .aggregate([
           { $match: { ...filter, $or: [{ at: range }, { at: { $gte: date(week < first ? week : first) } }] } },
           {
@@ -1307,7 +1313,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           },
         ])
         .next(),
-      this.jobs.countDocuments({ ...filter, test:{$ne:true},stage: 'DONE', closed: { $gte: date(today) } }),
+      tab && tab!=='active'?0:this.jobs.countDocuments({ ...filter, test:{$ne:true},stage: 'DONE', closed: { $gte: date(today) } }),
     ]);
     const visible = open.filter(
       (j) =>
@@ -1317,7 +1323,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     );
     const mine = visible.filter((j) => active(j) && (!self || String(j.driver) === actor.sub));
     const [local, ext] = await Promise.all([
-      this.orders
+      !mine.some(j=>j.source!=='IFOOD')?[]:this.orders
         .find({
           restaurantId,
           _id: { $in: mine.filter((j) => j.source !== 'IFOOD').map((j) => j._id) },
@@ -1326,7 +1332,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         })
         .select('phone address paymentMethod expectedChangeCents changeForCents totalCents needsChange')
         .lean(),
-      this.external
+      !mine.some(j=>j.source==='IFOOD')?[]:this.external
         .find({
           restaurantId,
           _id: { $in: mine.filter((j) => j.source === 'IFOOD').map((j) => j._id) },
@@ -1362,7 +1368,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       late: j.late,
       issue: j.issue,
       code: j.code,
-      error: j.error,
+      error: self && j.error?.includes('HTTP ') ? 'A loja precisa conferir esta etapa com o iFood.' : j.error,
       price: j.test?0:j.price ?? (me?.courier ? payout(me.courier, j.fee, j.neighborhood, j.manual) : j.manual),
       test:j.test===true,
       logistics:j.logistics?{step:j.logistics.step,pending:j.logistics.pending?.action,pendingAt:j.logistics.pending?.at,
@@ -1372,6 +1378,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     }));
     return {
       store: store.tradeName || store.name,
+      ...(self && {storePhone:store.phone?.replace(/\D/g,'')}),
       pickup: [store.address, store.city, store.state].filter(Boolean).join(', '),
       ...(!self ? { config: cfg, stats } : { available: me?.courierAvailable }),
       gains,
@@ -1390,7 +1397,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         amount: e.amount,
         paidAt: e.paidAt,
       })),
-      people: people.map((u) => ({
+      people: tab && tab!=='profile'?[]:people.map((u) => ({
         id: u._id,
         name: u.name,
         phone: u.phone,

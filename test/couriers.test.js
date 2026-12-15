@@ -613,4 +613,27 @@ describe('Courier API • MongoDB and actual JWT', { skip: !uri }, () => {
     assert.equal((await getPreview()).amount,1000);
   });
 
+
+  test('employee custom permissions, server projection, revocation, audit and owner isolation',async()=>{
+    const login={email:randomUUID()+'@example.test',password:randomUUID()};
+    const body={name:'Atendimento',employeePosition:'ATTENDANT',...login};
+    await call('/restaurants/me/users',owner,{...body,permissions:['SUPER_ADMIN']},'POST',403);
+    const created=await call('/restaurants/me/users',owner,{...body,permissions:['ORDERS_VIEW']});
+    const path='/restaurants/me/users/'+created.id;
+    const {accessToken:token,user}=await call('/auth/login',null,login);
+    assert.equal(user.home,'/funcionario/pedidos');
+    await call('/restaurants/'+a.id+'/orders',token,undefined,'GET',403);
+    const orders=await call('/employee/orders',token);
+    assert.ok(orders.every(o=>o.restaurantId===a.id&&!('totalCents' in o)&&!('phone' in o)&&!('publicToken' in o)));
+    await call('/employee/orders/'+a.id+'/status',token,{status:'CANCELLED'},'PATCH',403);
+    await call(path,other,{permissions:[]},'PATCH',404);
+    await call(path,owner,{permissions:[]},'PATCH');
+    await call('/auth/me',token,undefined,'GET',401);
+    const renewed=await call('/auth/login',null,login);
+    await call('/employee/orders',renewed.accessToken,undefined,'GET',403);
+    assert.equal(renewed.user.home,'/funcionario');
+    await call(path,owner,{employeePosition:'STOCK'},'PATCH');
+    await call('/auth/me',renewed.accessToken,undefined,'GET',401);
+    assert.equal(await db.model('AuditLog').countDocuments({targetId:new (require('mongoose').Types.ObjectId)(created.id),action:'STORE_ACCESS_CHANGED'}),2);
+  });
 });

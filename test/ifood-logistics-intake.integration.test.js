@@ -86,6 +86,7 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     const actions=[];
     t.mock.method(client,'action',async(id,action,payload)=>{actions.push({id,action,payload});
       if(action==='verifyDeliveryCode'&&payload?.code==='654321')return {status:200,body:{orderId:id,status:'VERIFIED'}};
+      if(action==='verifyDeliveryCode'&&payload?.code==='111111')return {status:200,body:{valid:false}};
       return {status:202};});
     const original=global.fetch,remote=[];
     t.mock.method(global,'fetch',async(input,init)=>{
@@ -157,6 +158,15 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     await command(courier.token,'ARRIVED',job.version);await confirm('ARRIVED_AT_DESTINATION',5);
     await confirm('DELIVERY_DROP_CODE_REQUESTED',5);
     await command(courier.token,'DONE',job.version,400);
+    const rejected=await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'111111'},'POST',422);
+    assert.match(rejected.message,/Código de entrega incorreto/);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(job.stage,'ARRIVED');assert.equal(job.logistics.step,5);
+    assert.equal(job.logistics.pending,undefined);assert.ok(job.logistics.retryAt);
+    assert.equal(JSON.stringify(job).includes('111111'),false);
+    assert.match(job.error,/Código de entrega incorreto/);
+    assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
+    await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
     await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'654321'},'POST',201);
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'VERIFYING');
@@ -175,7 +185,7 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'DONE');
     assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
-    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode']);
+    assert.deepEqual(actions.map(a=>a.action),['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode','verifyDeliveryCode']);
   });
   test('only persisted members of the polled batch qualify for acknowledgment',async t=>{
     const valid=event('ASSIGN_DRIVER',randomUUID());
@@ -410,6 +420,45 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     await request(path,admin,{mode:'MANUAL',revision:change.revision+1},'PATCH');
     assert.equal((await orders.findById(row._id)).owner,'OWN');
     assert.equal((await jobs.findOne({_id:row._id})).stage,'FREE');
+  });
+
+  test('recovers an already concluded iFood order with pending verifyDeliveryCode without another POST or payout',async t=>{
+    const orders=db.model('IfoodOrder'),jobs=db.collection('courier_jobs');
+    const binding=await db.model('Restaurant').findById(store.id).select('+ifoodLogisticsSince').lean();
+    const at=new Date(Math.max(Date.now(),+binding.ifoodLogisticsSince)),id=randomUUID();
+    const row=await orders.create({restaurantId:store._id,merchantId,orderId:id,eventId:randomUUID(),eventAt:at,placedAt:at,
+      displayId:'1367-recovery',status:statuses.DISPATCHED,orderType:'DELIVERY',deliveredBy:'MERCHANT',
+      items:[],owner:'OWN',requestedMode:'OWN',test:true,logisticsChannel:'TEST',courierStage:'ARRIVED',
+      rappidexStatus:'DESVINCULADO',rappidexTestIsolated:true,destination:{requiresExternalCode:true}});
+    const sentAt=new Date(),pending={nonce:randomUUID(),action:'verifyDeliveryCode',at:sentAt,sentAt,http:200};
+    await jobs.insertOne({_id:row._id,restaurantId:store._id,number:'1367-recovery',source:'IFOOD',stage:'ARRIVED',
+      version:1,neighborhood:'TESTE',fee:500,price:0,test:true,ready:at,assigned:at,picked:at,
+      driver:new (require('mongoose').Types.ObjectId)(courier.id),
+      logistics:{mode:'TEST',step:5,codeRequested:true,pending},
+      error:'Conclusão externa sem comprovação das etapas. Confira o iFood.'});
+    await db.model('User').updateOne({_id:courier.id},{$addToSet:{courierJobs:row._id}});
+    const action=t.mock.method(client,'action',async()=>{throw Error('must not resend verification');});
+    const final=event('CONCLUDED',id);
+    await send(final);
+    // Reproduce the old code's state: the terminal event is durable, but the
+    // due marker has been consumed while the job remains at destination.
+    await orders.updateOne({_id:row._id},{$set:{status:statuses.CONCLUDED,eventAt:new Date(final.createdAt),eventId:final.id},
+      $unset:{courierDue:1}});
+    await worker.recoverFinalVerifications();
+    await worker.tick();
+    const finished=await jobs.findOne({_id:row._id});
+    assert.equal(finished.stage,'DONE');assert.ok(finished.closed);
+    assert.equal(finished.logistics.pending,undefined);
+    assert.equal(finished.logistics.completionEvidence,'OFFICIAL_CONCLUSION');
+    assert.notEqual(finished.logistics.verified,true,'do not invent a verified code receipt');
+    assert.equal(finished.error,undefined);
+    assert.equal((await orders.findById(row._id)).courierStage,'DONE');
+    const user=await db.model('User').findById(courier.id).select('+courierJobs').lean();
+    assert.ok(!(user.courierJobs??[]).some(j=>String(j)===String(row._id)));
+    await send(final);await worker.recoverFinalVerifications();await worker.tick();
+    assert.equal((await jobs.findOne({_id:row._id})).version,finished.version);
+    assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
+    assert.equal(action.mock.callCount(),0);
   });
 
 });

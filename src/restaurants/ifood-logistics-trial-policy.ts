@@ -52,8 +52,32 @@ export function nextTrialAction(step:number,events:TrialEvent[],pending?:Pending
   if(action==='verifyDeliveryCode'&&!events.some(e=>e.code==='DELIVERY_DROP_CODE_REQUESTED'))return;
   return action;
 }
+// The successful response belongs to the exact POST URL. Some provider
+// responses use a boolean rather than a VERIFIED status; a supplied identity
+// must always match, and an explicit rejection takes precedence.
+// Provider 422 also covers other business failures and previously verified
+// codes. Classify only explicit code errors; never expose the raw payload.
+export function deliveryCodeError(body:any):'invalid'|'already_verified'|undefined{
+  if(!body||typeof body!=='object')return;
+  const status=typeof body.status==='string'?body.status.trim().toUpperCase():'';
+  const description=[body.message,body.description,body.error?.message,body.error?.description,
+    ...(Array.isArray(body.details)?body.details.map((d:any)=>d?.message):[])]
+    .filter(value=>typeof value==='string').join(' ').slice(0,2000);
+  if(['ALREADY_VERIFIED','ALREADY_VALIDATED','CODE_ALREADY_VERIFIED'].includes(status)||
+    /already (?:been )?(?:verified|validated)|j[aá] (?:foi )?(?:validado|verificado)/i.test(description))return 'already_verified';
+  if(body.valid===false||['INVALID','INCORRECT','INVALID_CODE','INVALID_DELIVERY_CODE','CODE_MISMATCH'].includes(status)||
+    /(?:invalid|incorrect) (?:delivery )?code|code (?:is )?(?:invalid|incorrect|does not match)|c[oó]digo.{0,35}(?:inv[aá]lido|incorret|n[aã]o confere|n[aã]o corresponde)/i.test(description))return 'invalid';
+}
+export function verificationRejected(body:any){
+  const status=typeof body?.status==='string'?body.status.trim().toUpperCase():'';
+  return body?.success===false||body?.accepted===false||body?.valid===false||body?.verified===false||
+    ['INVALID','REJECTED','INCORRECT','FAILED'].includes(status);
+}
 export function verifiedCode(body:any,id:string) {
-  return body?.orderId===id && body?.status==='VERIFIED';
+  if(!body||typeof body!=='object'||verificationRejected(body))return false;
+  if(body.orderId!=null&&body.orderId!==id)return false;
+  const status=typeof body.status==='string'?body.status.trim().toUpperCase():'';
+  return (!status||status==='VERIFIED')&&(status==='VERIFIED'||body.valid===true||body.verified===true);
 }
 export function signatureOk(raw:Buffer|undefined,signature:string|undefined,secret:string,
     mac:(secret:string,raw:Buffer)=>Buffer,compare:(a:Buffer,b:Buffer)=>boolean){

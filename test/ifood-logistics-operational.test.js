@@ -51,3 +51,28 @@ test('official contradictory terminal events require reconciliation',()=>{
   assert.equal(p.officialTerminal([e('CONCLUDED'),e('CANCELLED')]),'CONFLICT');
   assert.equal(p.officialTerminal([e('DISPATCHED')]),undefined);
 });
+
+test('final verification accepts explicit success only, with no contradictory result or identity',()=>{
+  const {verifiedCode,verificationRejected}=require('../dist/restaurants/ifood-logistics-trial-policy');
+  for(const body of [{orderId,status:'VERIFIED'},{valid:true},{verified:true,orderId}])
+    assert.equal(verifiedCode(body,orderId),true);
+  for(const body of [undefined,{}, {success:true},{orderId:'other',valid:true},{valid:true,verified:false},{status:'INVALID',valid:true},{status:'PENDING',valid:true}])
+    assert.equal(verifiedCode(body,orderId),false);
+  assert.equal(verificationRejected({valid:false}),true);
+  assert.equal(verificationRejected({status:'REJECTED'}),true);
+});
+test('official conclusion reconciles a sent final attempt, not skipped steps or old auto-conclusions',()=>{
+  const sentAt=new Date(+placedAt+1000),concluded=new Date(+sentAt+5000),now=new Date(+sentAt+60000);
+  const pending={nonce:'n',action:'verifyDeliveryCode',at:placedAt,sentAt,http:202};
+  const state={mode:'TEST',step:5,codeRequested:true,pending};
+  assert.equal(p.canReconcileFinalVerification(state,concluded,true,now),true);
+  for(const patch of [{step:4},{codeRequested:false},{pending:undefined},{pending:{...pending,sentAt:undefined}},{pending:{...pending,http:422}}])
+    assert.equal(p.canReconcileFinalVerification({...state,...patch},concluded,true,now),false);
+  assert.equal(p.canReconcileFinalVerification(state,new Date(+sentAt-2000),true,now),false);
+  assert.equal(p.canReconcileFinalVerification(state,new Date(+sentAt+3600000),true,now),false);
+  const lost={...state,pending:{...pending,http:undefined}};
+  assert.equal(p.canReconcileFinalVerification(lost,concluded,true,now),true);
+  assert.equal(p.canReconcileFinalVerification(lost,concluded,true,new Date(+sentAt+1000)),false);
+  assert.equal(p.canReconcileFinalVerification({...lost,mode:'LIVE'},concluded,false,now),false);
+  assert.equal(p.canReconcileFinalVerification({...state,mode:'LIVE'},concluded,false,now),true);
+});

@@ -59,3 +59,20 @@ test('pós-venda acolhe um problema na entrega sem prometer compensação nem co
   assert.equal(wantsHuman(text),false,text);
  assert.equal(botReply('Meu pedido veio errado',{...data,handoffText:'A equipe vai conferir.'}).text,'A equipe vai conferir.');
 });
+
+test('erros de digitação mantêm o formato do cardápio sem desviar outras perguntas', () => {
+  const {requestedMenuKind}=require('../dist/whatsapp/whatsapp.logic');
+  assert.equal(requestedMenuKind('Oi, manda o cardapoi em PDF pfv'), 'files');
+  assert.equal(requestedMenuKind('me envia o link do cardpio?'), 'digital');
+  assert.equal(requestedMenuKind('cardapiooo'), 'all');
+  assert.equal(requestedMenuKind('o cardpio está com preço errado'), undefined);
+});
+
+test('transferências coloquiais não capturam recusa nem pedidos de produtos', () => {
+  for (const text of ['me bota pra falar com uma pessoa de verdade', 'me coloca para conversar com um atendente pfv', 'tem como me passar pra um atendente?']) {
+    assert.equal(wantsHuman(text), true, text);
+  }
+  for (const text of ['não me bota pra falar com um atendente', 'me coloca mais duas pizzas', 'me põe pra falar com o entregador']) {
+    assert.equal(wantsHuman(text), false, text);
+  }
+});

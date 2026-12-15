@@ -1,3 +1,4 @@
+import { employeeAccess, permissionOptions, grants } from '../auth/employee-access';
 import { automaticRouting, readBindings } from '../integrations/rappidex-binding';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -108,7 +109,7 @@ export class RestaurantsService {
     const rid = new Types.ObjectId(restaurantId);
     const [establishment, users, settings, deliveryZones, paymentMethods, developmentSettings] = await Promise.all([
       this.restaurants.findById(rid).select('-__v').lean(),
-      this.users.find({ restaurantId: rid, role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions').sort({ createdAt: 1 }).lean(),
+      this.users.find({ restaurantId: rid, role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions permissionVersion').sort({ createdAt: 1 }).lean(),
       this.settings.findOne({ restaurantId: rid }).select('-__v').lean(),
       this.deliveryZones.find({ restaurantId: rid }).sort({ name: 1 }).lean(),
       this.payments.find({ restaurantId: rid }).sort({ method: 1 }).lean(),
@@ -294,7 +295,7 @@ export class RestaurantsService {
     return { establishment };
   }
 
-  async updateWithOwner(restaurantId: string, establishment: RestaurantInput, owner?: { userId: string; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string }) {
+  async updateWithOwner(restaurantId: string, establishment: RestaurantInput, owner: undefined | { userId: string; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string },actorId:string) {
     await this.ensureRestaurant(restaurantId);
     if (establishment.establishmentTypeId) {
       establishment.establishmentTypeId = this.normalizeEstablishmentTypeId(establishment.establishmentTypeId);
@@ -327,7 +328,7 @@ export class RestaurantsService {
       const updatedRestaurant = await this.restaurants.findByIdAndUpdate(restaurantId, restaurantChanges, { new: true, runValidators: true });
       if (!updatedRestaurant) throw new NotFoundException('Estabelecimento não encontrado.');
       let updatedOwner: ReturnType<typeof storeUserSummary> | null = null;
-      if (owner && currentOwner) updatedOwner = await this.applyStoreUserUpdate(currentOwner, restaurantId, owner);
+      if (owner && currentOwner) updatedOwner = await this.applyStoreUserUpdate(currentOwner, restaurantId, owner,actorId);
       const [resolvedRestaurant] = await this.resolveTypes([updatedRestaurant.toObject()]);
       return { establishment: withResolvedType(resolvedRestaurant), owner: updatedOwner };
     } catch (error) {
@@ -357,31 +358,49 @@ export class RestaurantsService {
     catch (error) { if (error instanceof ConflictException) throw new ConflictException('Já existe um usuário cadastrado com este e-mail.'); throw error; }
   }
 
-  async addEmployee(restaurantId: string, employee: { courier?:CourierProfile; active?:boolean; name: string; email: string; phone?: string; password: string; employeePosition?: string; permissions?: string[] }) {
+  private async tablesEnabled(id:string){
+    return !!await this.settings.exists({restaurantId:new Types.ObjectId(id),tableServiceEnabled:true,waiterAppEnabled:true});
+  }
+  async accessOptions(id:string){return permissionOptions(await this.tablesEnabled(id));}
+
+  async addEmployee(restaurantId: string, employee: { courier?:CourierProfile; active?:boolean; name: string; email: string; phone?: string; password: string; employeePosition?: string; permissions?: string[] }, actorId:string) {
     await this.ensureRestaurant(restaurantId);
-    try { return await this.auth.create(employee.name, employee.email, employee.password, Role.EMPLOYEE, restaurantId, employee.phone, undefined, employee.employeePosition, employee.permissions,
-      employee.employeePosition==='COURIER'?validateProfile(employee.courier):undefined, employee.active!==false); }
+    const permissions=grants(employee.employeePosition??'OTHER',employee.permissions,await this.tablesEnabled(restaurantId));
+    try { return await this.users.db.transaction(async session=>{
+      const created=await this.auth.create(employee.name, employee.email, employee.password, Role.EMPLOYEE, restaurantId, employee.phone, undefined, employee.employeePosition, permissions,
+      employee.employeePosition==='COURIER'?validateProfile(employee.courier):undefined, employee.active!==false,session);
+      await this.audits.create([{actorId:new Types.ObjectId(actorId),action:'EMPLOYEE_CREATED',targetType:'User',
+        targetId:new Types.ObjectId(created.id),metadata:{restaurantId,position:created.employeePosition,permissions}}],{session});
+      return created;
+    }); }
     catch (error) { if (error instanceof ConflictException) throw new ConflictException('Já existe um usuário cadastrado com este e-mail.'); throw error; }
   }
 
-  async updateStoreUser(restaurantId: string, userId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }) {
+  async updateStoreUser(restaurantId: string, userId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }, actorId:string) {
     await this.ensureRestaurant(restaurantId);
     if (!Types.ObjectId.isValid(userId)) throw new NotFoundException('Usuário não encontrado.');
     const user = await this.users.findOne({ _id: userId, restaurantId: new Types.ObjectId(restaurantId), role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null });
     if (!user) throw new NotFoundException('Usuário não encontrado neste estabelecimento.');
-    return this.applyStoreUserUpdate(user, restaurantId, input);
+    return this.applyStoreUserUpdate(user, restaurantId, input, actorId);
   }
 
-  private async applyStoreUserUpdate(user: UserDocument, restaurantId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }) {
+  private async applyStoreUserUpdate(user: UserDocument, restaurantId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }, actorId:string) {
     const changes: Record<string, unknown> = {};
     if (input.name !== undefined) changes.name = input.name.trim();
     if (input.phone !== undefined) changes.phone = input.phone.trim();
     if (input.reportWhatsapp !== undefined && user.role === Role.RESTAURANT_ADMIN) changes.reportWhatsapp = normalizeReportWhatsapp(input.reportWhatsapp);
     if (input.active !== undefined) changes.active = input.active;
     if (user.role === Role.EMPLOYEE && input.employeePosition !== undefined) changes.employeePosition = input.employeePosition;
-    if (user.role === Role.EMPLOYEE && input.permissions !== undefined) changes.permissions = input.permissions;
+
     if(input.employeePosition===null)throw new BadRequestException('Função inválida.');
     const positionChanged = user.role === Role.EMPLOYEE && !!input.employeePosition && input.employeePosition!==user.employeePosition;
+    const revise = user.role===Role.EMPLOYEE && (positionChanged || input.permissions!==undefined);
+    const previous=employeeAccess(user);
+    if(revise){
+      changes.permissions=grants(input.employeePosition??user.employeePosition??'OTHER',input.permissions,
+        await this.tablesEnabled(restaurantId),positionChanged?[]:previous);
+      changes.permissionVersion=1;
+    }
     const wasCourier = user.employeePosition==='COURIER';
     if(user.role===Role.EMPLOYEE && (input.employeePosition??user.employeePosition)==='COURIER'){
       changes.permissions=[];
@@ -394,29 +413,36 @@ export class RestaurantsService {
       changes.email = email;
     }
     if (input.password) changes.passwordHash = await bcrypt.hash(input.password, 12);
+    const write=async (session?:import('mongoose').ClientSession)=>{
     const updated = await this.users.findOneAndUpdate({ _id: user._id, restaurantId: new Types.ObjectId(restaurantId), role: user.role, deletedAt:null, employeePosition:user.employeePosition??null,
+      ...(revise?{$or:[{permissions:user.permissions??[]},...(!user.permissions?.length?[{permissions:{$exists:false}}]:[])],permissionVersion:user.permissionVersion??null}:{}),
       ...(wasCourier && (positionChanged || input.active===false) ? {'courierJobs.0':{$exists:false}}:{}) },
-      { $set: changes, ...(positionChanged && wasCourier?{$unset:{courier:1}}:{}), ...(input.password || positionChanged || input.active===false ? { $inc: { authVersion: 1 } } : {}) }, { new: true, runValidators: true }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions').lean();
+      { $set: changes, ...(positionChanged && wasCourier?{$unset:{courier:1}}:{}), ...(input.password || revise || input.active===false ? { $inc: { authVersion: 1 } } : {}) }, { session,new: true, runValidators: true }).select('name email phone reportWhatsapp role active restaurantId employeePosition permissions permissionVersion').lean();
     if (!updated) throw new ConflictException('Confira as entregas em andamento e atualize a lista.');
+    if(revise||input.active!==undefined)await this.audits.create([{actorId:new Types.ObjectId(actorId),action:'STORE_ACCESS_CHANGED',
+      targetType:'User',targetId:user._id,metadata:{restaurantId,previous,positionBefore:user.employeePosition,
+        position:updated.employeePosition,permissions:updated.role===Role.EMPLOYEE?employeeAccess(updated):[],active:updated.active}}],{session});
     return storeUserSummary(updated);
+    };
+    return revise||input.active!==undefined ? this.users.db.transaction(write) : write();
   }
 
   async usersForRestaurant(restaurantId: string) {
     if (!Types.ObjectId.isValid(restaurantId) || !(await this.restaurants.exists({ _id: restaurantId }))) throw new NotFoundException('Estabelecimento não encontrado.');
-    return (await this.users.find({ restaurantId, role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null }).select('name email phone reportWhatsapp role active employeePosition permissions').sort({ createdAt: 1 }).lean()).map((user) => ({ id: user._id.toString(), name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, active: user.active, employeePosition: user.employeePosition, permissions: user.permissions ?? [] }));
+    return (await this.users.find({ restaurantId, role: { $in: [Role.RESTAURANT_ADMIN, Role.EMPLOYEE] }, deletedAt: null }).select('name email phone reportWhatsapp role active employeePosition permissions permissionVersion').sort({ createdAt: 1 }).lean()).map((user) => ({ id: user._id.toString(), name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, active: user.active, employeePosition: user.employeePosition, permissions: user.role===Role.EMPLOYEE?employeeAccess(user):[] }));
   }
 
   async employeesForRestaurant(restaurantId: string) {
     await this.ensureRestaurant(restaurantId);
-    return (await this.users.find({ restaurantId: new Types.ObjectId(restaurantId), role: Role.EMPLOYEE, deletedAt: null }).select('name email phone reportWhatsapp role active employeePosition permissions +courier courierAvailable').sort({ createdAt: 1 }).lean()).map(storeUserSummary);
+    return (await this.users.find({ restaurantId: new Types.ObjectId(restaurantId), role: Role.EMPLOYEE, deletedAt: null }).select('name email phone reportWhatsapp role active employeePosition permissions permissionVersion +courier courierAvailable').sort({ createdAt: 1 }).lean()).map(storeUserSummary);
   }
 
-  async updateEmployee(restaurantId: string, userId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }) {
+  async updateEmployee(restaurantId: string, userId: string, input: { courier?:CourierProfile; name?: string; email?: string; phone?: string; reportWhatsapp?: string; active?: boolean; password?: string; employeePosition?: string; permissions?: string[] }, actorId:string) {
     await this.ensureRestaurant(restaurantId);
     if (!Types.ObjectId.isValid(userId)) throw new NotFoundException('Funcionário não encontrado.');
     const user = await this.users.findOne({ _id: userId, restaurantId: new Types.ObjectId(restaurantId), role: Role.EMPLOYEE, deletedAt: null });
     if (!user) throw new NotFoundException('Funcionário não encontrado neste estabelecimento.');
-    return this.applyStoreUserUpdate(user, restaurantId, input);
+    return this.applyStoreUserUpdate(user, restaurantId, input, actorId);
   }
 
   async deleteEmployee(restaurantId: string, userId: string) {
@@ -718,7 +744,7 @@ function withoutAdminIntegrationSettings<T extends Record<string, unknown>>(sett
   return ownerVisible;
 }
 
-function storeUserSummary(user: { courier?:CourierProfile; courierAvailable?:boolean; _id: Types.ObjectId; name: string; email: string; phone?: string; reportWhatsapp?: string; role: Role; active: boolean; employeePosition?: string; permissions?: string[] }) { return { courier:user.courier, courierAvailable:user.courierAvailable, id: user._id.toString(), name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, active: user.active, employeePosition: user.employeePosition, permissions: user.permissions ?? [] }; }
+function storeUserSummary(user: { courier?:CourierProfile; courierAvailable?:boolean; _id: Types.ObjectId; name: string; email: string; phone?: string; reportWhatsapp?: string; role: Role; active: boolean; employeePosition?: string; permissions?: string[];permissionVersion?:number }) { return { courier:user.courier, courierAvailable:user.courierAvailable, id: user._id.toString(), name: user.name, email: user.email, phone: user.phone, reportWhatsapp: user.reportWhatsapp, role: user.role, active: user.active, employeePosition: user.employeePosition, permissions: user.role===Role.EMPLOYEE?employeeAccess(user):[] }; }
 
 function escapeRegExp(value: string) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function withResolvedType<T extends Record<string, any>>(item: T): T & { establishmentTypeName?: string; establishmentTypeSlug?: string } { const related = item.establishmentTypeId && typeof item.establishmentTypeId === 'object' && 'name' in item.establishmentTypeId ? item.establishmentTypeId : undefined; return { ...withDefaultType(item), establishmentTypeId: related?._id?.toString(), establishmentTypeName: related?.name ?? legacyTypeName(item.establishmentType), establishmentTypeSlug: related?.slug ?? legacyTypeSlug(item.establishmentType) }; }

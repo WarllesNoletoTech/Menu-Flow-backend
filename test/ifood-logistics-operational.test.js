@@ -76,3 +76,8 @@ test('official conclusion reconciles a sent final attempt, not skipped steps or 
   assert.equal(p.canReconcileFinalVerification({...lost,mode:'LIVE'},concluded,false,now),false);
   assert.equal(p.canReconcileFinalVerification({...state,mode:'LIVE'},concluded,false,now),true);
 });
+test('an ambiguous invalid state is not a wrong code, contradictory receipts cannot verify',()=>{
+ const {verifiedCode,deliveryCodeError}=require('../dist/restaurants/ifood-logistics-trial-policy');
+ assert.equal(deliveryCodeError({status:'INVALID',message:'Invalid order state'}),undefined);
+ assert.equal(verifiedCode({valid:true,message:'Invalid delivery code'},orderId),false);
+});

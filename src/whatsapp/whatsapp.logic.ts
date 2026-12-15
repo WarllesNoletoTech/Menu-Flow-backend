@@ -56,6 +56,7 @@ export function requestedMenuKind(text:string):'all'|'files'|'digital'|undefined
   let v=normalize(text).replace(/[!?.,;:]+/g,' ').replace(/\s+/g,' ').trim();
   v=v.replace(/^(?:oi|ola|opa|bom dia|boa tarde|boa noite) /,'').replace(/(?: por favor| pfv| pfvr| pff| de novo| novamente)+$/,'').trim();
   v=v.replace(/^(?:eu )?(?:(?:quero|qro|kero|queria|gostaria de|posso|pode|podem|poderia) )?(?:(?:me )?(?:ver|receber|manda|mandar|mande|envia|enviar|envie|mostrar|mostra|mostre|passa|passar|passe) )?(?:(?:so|somente|apenas) )?(?:(?:o|a|os|as|seu|seus|sua|um|uma) )?/,'').trim();
+  v=v.replace(/\b(?:cardapoi|carpdapio|cardapioo+|cardpio)\b/g,'cardapio');
   if(/^(?:cardapio|cardapo|menu)$/.test(v))return 'all';
   if(/^(?:cardapio|cardapo|menu) (?:digital|online|on-line|em link)$/.test(v)||/^(?:link|site) (?:do |de )?(?:cardapio|menu)(?: digital)?$/.test(v))return 'digital';
   if(/^(?:cardapio|cardapo|menu) (?:fisico|em (?:foto|fotos|imagem|imagens|pdf|arquivo|arquivos)|pdf|foto|imagem|impresso)$/.test(v)||/^(?:foto|fotos|imagem|imagens|pdf|arquivo|arquivos) (?:do |de )?(?:cardapio|menu)$/.test(v))return 'files';

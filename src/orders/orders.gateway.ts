@@ -32,7 +32,9 @@ export class OrdersGateway implements OnGatewayConnection {
       await client.join(`user:${user.id}`);
       if (user.role === Role.RESTAURANT_ADMIN && user.restaurantId) await client.join(`merchant:${user.restaurantId}`);
       if (user.role === Role.SUPER_ADMIN) await client.join('role:SUPER_ADMIN');
-      if ((user.role === Role.RESTAURANT_ADMIN || (user.role === Role.EMPLOYEE && user.employeePosition!=='COURIER')) && user.restaurantId) await client.join(`restaurant:${user.restaurantId}`);
+      if(user.role===Role.RESTAURANT_ADMIN && user.restaurantId)await client.join(`restaurant:${user.restaurantId}`);
+      if(user.role===Role.EMPLOYEE&&user.restaurantId&&user.permissions?.includes('ORDERS_VIEW'))
+        await client.join('orders:'+user.restaurantId);
     } catch { client.disconnect(true); }
   }
 
@@ -51,10 +53,12 @@ export class OrdersGateway implements OnGatewayConnection {
   }
 
   publishNewOrder(restaurantId: string, order: unknown) {
+    this.server.to('orders:'+restaurantId).emit('order.created', {});
     this.server.to(`restaurant:${restaurantId}`).emit('order.created', order);
     this.server.to('role:SUPER_ADMIN').emit('order.created', order);
   }
   publishOrderUpdated(restaurantId: string, customerId: string | undefined, order: unknown) {
+    this.server.to('orders:'+restaurantId).emit('order.updated', {});
     this.server.to(`restaurant:${restaurantId}`).emit('order.updated', order);
     this.server.to('role:SUPER_ADMIN').emit('order.updated', order);
     // Customer screens reload via the scoped API; they need only an event signal.

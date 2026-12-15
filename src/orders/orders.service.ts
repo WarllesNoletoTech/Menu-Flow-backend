@@ -927,7 +927,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   forCustomer(customerId: string) {
     const uid = this.objectId(customerId, "Cliente inválido.");
     return this.orders
-      .find({ customerId: uid }).select("+deliveryCode")
+      .find({ customerId: uid }).select("restaurantId orderNumber publicToken status createdAt total totalCents fulfillment courierStage items.productId items.productName items.quantity items.addons.name +deliveryCode")
       .populate("restaurantId", "name tradeName slug address mapUrl")
       .sort({ createdAt: -1 })
       .limit(100)
@@ -935,7 +935,13 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   }
   async publicOrder(orderNumber: string, token: string) {
     const order = await this.orders
-      .findOne({ orderNumber, publicToken: token }).select("+deliveryCode")
+      .findOne({ orderNumber, publicToken: token }).select([
+        "restaurantId orderNumber createdAt fulfillment status statusHistory.status statusHistory.changedAt",
+        "cancellationReason rejectionReason address paymentMethod needsChange changeForCents expectedChangeCents",
+        "subtotalCents totalCents customerServiceFeeCents deliveryFeeCents developmentFeeCents discountCents",
+        "items.productName items.quantity items.observation items.unitPrice items.unitPriceCents items.addons.name items.addons.priceCents",
+        "rappidexStatus rappidexStatusLabel rappidexMotoboyName courierStage +deliveryCode",
+      ].join(" "))
       .populate("restaurantId", "name tradeName slug address mapUrl")
       .lean();
     if (!order) throw new NotFoundException("Pedido não encontrado.");
@@ -1138,6 +1144,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     if (order.fulfillment === "TABLE" && status === "READY" && order.waiterId) {
       const tableName = order.customerName || "Mesa";
       void this.notifications.notifyTableOrderReady({
+        restaurantId:order.restaurantId.toString(),
         waiterId: order.waiterId.toString(),
         tableName,
         orderNumber: order.orderNumber,

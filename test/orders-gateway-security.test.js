@@ -12,7 +12,8 @@ test('gateway não admite JWT sem expiração ou vínculo divergente',async()=>{
 test('gateway envia evento mínimo ao cliente e mantém conteúdo operacional',()=>{
  const events=[];const gateway=new OrdersGateway({},{});gateway.server={to:room=>({emit:(event,payload)=>events.push({room,event,payload})})};
  const order={_id:uid,status:'COMPLETED',internalFee:100};gateway.publishOrderUpdated(rid,uid,order);
- assert.deepEqual(events.map(e=>e.payload),[order,order,{}]);
+ assert.deepEqual(events.map(e=>e.payload),[{},order,order,{}]);
+ assert.deepEqual(events.map(e=>e.room),['orders:'+rid,'restaurant:'+rid,'role:SUPER_ADMIN','user:'+uid]);
 });
 test('gateway admite vínculo válido e remove monitor ao desconectar',async()=>{
  const c=client();const claim={sub:uid,role:Role.RESTAURANT_ADMIN,restaurantId:rid,exp:Date.now()/1000+60};
@@ -24,9 +25,9 @@ test('iFood avisa apenas o lojista vinculado e o superadmin sem enviar o pedido 
  const c = client(), events = [];
  const claim = { sub: uid, role: Role.EMPLOYEE, restaurantId: rid, exp: Date.now()/1000 + 60 };
  const gateway = new OrdersGateway({ verifyAsync: async () => claim },
-   { profile: async () => ({ id: uid, role: claim.role, restaurantId: rid }) });
+   { profile: async () => ({ id: uid, role: claim.role, restaurantId: rid, permissions:["ORDERS_VIEW"] }) });
  await gateway.handleConnection(c);
- assert.deepEqual(c.rooms, [`user:${uid}`, `restaurant:${rid}`]);
+ assert.deepEqual(c.rooms, [`user:${uid}`, `orders:${rid}`]);
  c.disconnect();
  gateway.server = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
  gateway.notifyIfoodChange(rid);

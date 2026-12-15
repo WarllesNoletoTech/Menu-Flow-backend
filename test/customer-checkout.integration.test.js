@@ -247,6 +247,7 @@ test('checkout do cardápio exige conta e confirma sem encaminhamento ao WhatsAp
     const tracked = (await expect(200, `/track/orders/${webOrder.orderNumber}/${webOrder.publicToken}`, undefined, undefined, undefined, 'GET')).body;
     assert.equal(tracked._id, webOrder._id);
     noHandoff(tracked);
+    for(const key of ['customerId','phone','publicToken','idempotencyKey','rappidexDeliveryId'])assert.equal(key in tracked,false,key);
   });
 
   let deliveryOrder, firstAddress;

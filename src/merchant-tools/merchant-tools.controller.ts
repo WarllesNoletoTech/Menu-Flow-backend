@@ -1,3 +1,4 @@
+import { requireAccess } from '../auth/employee-access';
 import { BadRequestException, Body, ConflictException, Controller, Get, Header, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Type } from 'class-transformer';
@@ -31,7 +32,7 @@ class RecipeDto { @IsMongoId() productId!:string; @IsArray() @ArrayMinSize(1) @A
 class ExpenseDto { @IsString() @MinLength(1) @MaxLength(150) description!:string; @IsInt() @Min(1) @Max(100000000) amountCents!:number; @Matches(/^\d{4}-\d{2}-\d{2}$/) dueDay!:string; @IsOptional() @IsIn(['OPERATING','INVENTORY','OTHER','UNCLASSIFIED']) category?:Expense['category']; }
 class ExpenseCategoryDto { @IsIn(['OPERATING','INVENTORY','OTHER','UNCLASSIFIED']) category!:NonNullable<Expense['category']>; }
 class RangeDto { @Matches(/^\d{4}-\d{2}-\d{2}$/) start!:string; @Matches(/^\d{4}-\d{2}-\d{2}$/) end!:string; }
-type MerchantReq={user:{restaurantId:string;sub:string}};
+type MerchantReq={user:{restaurantId:string;sub:string;role:Role;permissions?:string[]}};
 function oid(value:string){if(!/^[a-f0-9]{24}$/i.test(value||''))throw new BadRequestException('Identificador inválido.');return new Types.ObjectId(value);}
 function text(value:string){const v=value.trim();if(!v)throw new BadRequestException('Preencha o texto.');return v;}
 async function unique<T>(operation:Promise<T>){try{return await operation;}catch(e){if((e as {code?:number}).code===11000)throw new ConflictException('Registro já existente.');throw e;}}
@@ -44,6 +45,11 @@ export class MerchantToolsController {
  @Patch('coupons/:id') async toggleCoupon(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:ActiveDto){const row=await this.coupons.findOneAndUpdate({_id:oid(id),restaurantId:this.tenant(req)},{$set:{active:dto.active}},{new:true}).lean();if(!row)throw new NotFoundException();return row;}
  @Post('campaigns') createCampaign(@Req() req:MerchantReq,@Body() dto:CampaignDto){if(dto.scheduledDay&&(!validDay(dto.scheduledDay)||dto.scheduledDay<localDay(new Date())))throw new BadRequestException('Data de planejamento inválida.');return this.campaigns.create({restaurantId:this.tenant(req),name:text(dto.name),segment:dto.segment,message:text(dto.message),scheduledDay:dto.scheduledDay,archived:false});}
  @Patch('campaigns/:id/archive') async archive(@Req() req:MerchantReq,@Param('id') id:string){const result=await this.campaigns.updateOne({_id:oid(id),restaurantId:this.tenant(req)},{$set:{archived:true}});if(!result.matchedCount)throw new NotFoundException();return {ok:true};}
+ @Get('stock') @Roles(Role.EMPLOYEE) @Header('Cache-Control','private, no-store')
+ async stock(@Req() req:MerchantReq){
+   requireAccess(req.user,'STOCK_VIEW');
+   return this.ingredients.find({restaurantId:this.tenant(req)}).select('name quantity unit minimum').sort({name:1}).limit(500).lean();
+ }
  @Get('inventory') @Header('Cache-Control','private, no-store') async inventory(@Req() req:MerchantReq){const restaurantId=this.tenant(req);const [ingredients,products,recipes]=await Promise.all([this.ingredients.find({restaurantId}).select('-movements').sort({name:1}).limit(500).lean(),this.products.find({restaurantId,archivedAt:null}).select('name price priceCents promotionalPrice promotionalPriceCents').sort({name:1}).limit(500).lean(),this.recipes.find({restaurantId}).limit(500).lean()]);return {ingredients,products,recipes};}
  @Post('ingredients') async addIngredient(@Req() req:MerchantReq,@Body() dto:IngredientDto){return unique(this.ingredients.create({...dto,name:text(dto.name),restaurantId:this.tenant(req),quantity:0,movements:[]}));}
  @Patch('ingredients/:id/cost') async updateCost(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:IngredientCostDto){const row=await this.ingredients.findOneAndUpdate({_id:oid(id),restaurantId:this.tenant(req)},{$set:{minimum:dto.minimum,packageQuantity:dto.packageQuantity,packageCostCents:dto.packageCostCents}},{new:true,runValidators:true}).select('-movements').lean();if(!row)throw new NotFoundException();return row;}
@@ -53,7 +59,8 @@ export class MerchantToolsController {
   const recent=await stockLedger(this.ingredients).find({restaurantId,ingredientId}).sort({at:-1,_id:-1}).limit(100).select('operationId delta note actor at -_id').lean();
   return {rows:[...recent,...(row.movements??[]).reverse()].sort((a,b)=>+new Date(b.at)-+new Date(a.at)).slice(0,100)};
  }
- @Post('ingredients/:id/movements') async move(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:MovementDto){
+ @Post('ingredients/:id/movements') @Roles(Role.RESTAURANT_ADMIN,Role.EMPLOYEE) async move(@Req() req:MerchantReq,@Param('id') id:string,@Body() dto:MovementDto){
+  requireAccess(req.user,'STOCK_VIEW','STOCK_MOVE');
   if(/^(stock-(sale|return)-|purchase-)/i.test(dto.operationId))throw new BadRequestException('Identificador reservado.');if(!dto.delta)throw new BadRequestException('Informe uma quantidade diferente de zero.');
   const restaurantId=this.tenant(req),itemId=oid(id),note=text(dto.note);
   await stockLedger(this.ingredients).init();

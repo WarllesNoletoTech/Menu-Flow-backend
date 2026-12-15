@@ -1,3 +1,4 @@
+import { requireAccess } from '../auth/employee-access';
 import { BadRequestException, Body, Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import { ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsMongoId, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
@@ -64,10 +65,35 @@ export class OrdersController {
     return this.orders.create(id,body,undefined,'pos:'+id+':'+key,'POS');
   }
 
-  @Get() @UseGuards(JwtGuard,TenantGuard) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}
+  @Get() @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN,Role.SUPER_ADMIN) list(@Param('restaurantId') id:string,@Query() query:OrderListQueryDto){return query.group?this.orders.listGrouped(id,query.group,query.page,query.limit,query.start,query.end):this.orders.list(id)}
   @Patch(':orderId/status') @UseGuards(JwtGuard,RolesGuard,TenantGuard) @Roles(Role.RESTAURANT_ADMIN,Role.SUPER_ADMIN) update(@Param('restaurantId') rid:string,@Param('orderId') oid:string,@Body() body:UpdateOrderStatusDto,@Req() req:{user:{sub:string}}){return this.orders.updateStatus(rid,oid,body.status,req.user.sub,body.reason)}
 }
 @Controller('admin/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.SUPER_ADMIN) export class AdminOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Query() query:AdminOrderListQueryDto){return this.orders.listAdminGrouped(query.group??'pending',query.page,query.limit,query.start,query.end,query.city,query.state)} }
 @Controller('customer/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.CUSTOMER) export class CustomerOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{sub:string}}){return this.orders.forCustomer(req.user.sub)} @Patch(':orderId/cancel') cancel(@Req() req:{user:{sub:string}},@Param('orderId') id:string,@Body() body:CancelOrderDto){return this.orders.cancelByCustomer(req.user.sub,id,body.reason)} }
 @Controller('track/orders') export class PublicOrderController { constructor(private readonly orders:OrdersService){} @Get(':orderNumber/:token') @Header('Cache-Control', 'no-store') get(@Param('orderNumber') number:string,@Param('token') token:string){return this.orders.publicOrder(number,token)} }
-@Controller('employee/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.EMPLOYEE) export class EmployeeOrdersController { constructor(private readonly orders:OrdersService){} @Get() list(@Req() req:{user:{restaurantId:string}},@Query() query:OrderListQueryDto){return query.group ? this.orders.listEmployeeGrouped(req.user.restaurantId,query.group,query.page,query.limit) : this.orders.list(req.user.restaurantId)} @Patch(':orderId/status') update(@Req() req:{user:{sub:string;restaurantId:string}},@Param('orderId') id:string,@Body() body:UpdateOrderStatusDto){return this.orders.updateStatusAsEmployee(req.user.restaurantId,id,body.status,req.user.sub,body.reason)} }
+type EmployeeRequest={user:{restaurantId:string;sub:string;permissions:string[]}};
+@Controller('employee/orders') @UseGuards(JwtGuard,RolesGuard) @Roles(Role.EMPLOYEE)
+export class EmployeeOrdersController {
+  constructor(private readonly orders:OrdersService){}
+  @Get() @Header('Cache-Control','private, no-store')
+  async list(@Req() {user}:EmployeeRequest,@Query() query:OrderListQueryDto){
+    requireAccess(user,'ORDERS_VIEW');
+    const prices=user.permissions.includes('ORDERS_PRICES');
+    const view=(order:Awaited<ReturnType<OrdersService['list']>>[number])=>({
+      _id:order._id, restaurantId:order.restaurantId, orderNumber:order.orderNumber, status:order.status,
+      createdAt:(order as {createdAt?:Date}).createdAt, fulfillment:order.fulfillment, checkoutSource:order.checkoutSource,
+      items:order.items.map(({productName,quantity,observation,addons})=>({productName,quantity,observation,
+        addons:addons?.map(({name})=>({name}))??[]})),
+      ...(prices&&{totalCents:order.totalCents,total:order.total,paymentMethod:order.paymentMethod}),
+    });
+    if(!query.group)return (await this.orders.list(user.restaurantId)).map(view);
+    const result=await this.orders.listEmployeeGrouped(user.restaurantId,query.group,query.page,query.limit);
+    return {...result,items:result.items.map(view)};
+  }
+  @Patch(':orderId/status')
+  async update(@Req() {user}:EmployeeRequest,@Param('orderId') id:string,@Body() body:UpdateOrderStatusDto){
+    requireAccess(user,'ORDERS_VIEW',['CANCELLED','REJECTED'].includes(body.status)?'ORDERS_CANCEL':'ORDERS_UPDATE');
+    const order=await this.orders.updateStatusAsEmployee(user.restaurantId,id,body.status,user.sub,body.reason);
+    return {_id:order._id,status:order.status};
+  }
+}

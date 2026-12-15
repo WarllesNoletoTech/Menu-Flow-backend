@@ -92,3 +92,11 @@ test('CORS: closes access without origins in production and uses localhost in de
   assert.equal(corsOptions(undefined, 'production').origin, false);
   assert.equal(JSON.stringify(corsOptions(undefined, 'development').origin), JSON.stringify(['http://localhost:3000']));
 });
+
+test('MongoDB recusa OIDC inclusive em parâmetros codificados sem expor credenciais', () => {
+  for (const option of ['authMechanism=MONGODB-OIDC', 'tls=true&AUTH%4Dechanism=MONGODB%2DOIDC']) {
+    assert.throws(() => assertSafeMongoUri('mongodb://127.0.0.1/db?' + option), /OIDC indisponível/);
+  }
+  const local = 'mongodb://127.0.0.1/db?authMechanism=SCRAM-SHA-256';
+  assert.equal(assertSafeMongoUri(local), local);
+});

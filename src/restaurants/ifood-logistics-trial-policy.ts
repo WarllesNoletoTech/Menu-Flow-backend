@@ -65,8 +65,8 @@ export function deliveryCodeError(body:any):'invalid'|'already_verified'|undefin
     .filter(value=>typeof value==='string').join(' ').slice(0,2000);
   if(['ALREADY_VERIFIED','ALREADY_VALIDATED','CODE_ALREADY_VERIFIED'].includes(status)||
     /already (?:been )?(?:verified|validated)|j[aá] (?:foi )?(?:validado|verificado)/i.test(description))return 'already_verified';
-  if(body.valid===false||['INVALID','INCORRECT','INVALID_CODE','INVALID_DELIVERY_CODE','CODE_MISMATCH'].includes(status)||
-    /(?:invalid|incorrect) (?:delivery )?code|code (?:is )?(?:invalid|incorrect|does not match)|c[oó]digo.{0,35}(?:inv[aá]lido|incorret|n[aã]o confere|n[aã]o corresponde)/i.test(description))return 'invalid';
+  if(body.valid===false||['INVALID_CODE','INVALID_DELIVERY_CODE','CODE_MISMATCH','INCORRECT_CODE'].includes(status)||
+    /(?:invalid|incorrect) (?:delivery )?code|\bcode (?:is )?(?:invalid|incorrect|does not match)|c[oó]digo.{0,35}(?:inv[aá]lido|incorret|n[aã]o confere|n[aã]o corresponde)/i.test(description))return 'invalid';
 }
 export function verificationRejected(body:any){
   const status=typeof body?.status==='string'?body.status.trim().toUpperCase():'';
@@ -74,7 +74,7 @@ export function verificationRejected(body:any){
     ['INVALID','REJECTED','INCORRECT','FAILED'].includes(status);
 }
 export function verifiedCode(body:any,id:string) {
-  if(!body||typeof body!=='object'||verificationRejected(body))return false;
+  if(!body||typeof body!=='object'||deliveryCodeError(body)||verificationRejected(body))return false;
   if(body.orderId!=null&&body.orderId!==id)return false;
   const status=typeof body.status==='string'?body.status.trim().toUpperCase():'';
   return (!status||status==='VERIFIED')&&(status==='VERIFIED'||body.valid===true||body.verified===true);

@@ -34,7 +34,7 @@ export function canReconcileFinalVerification(state:OperationalState,concludedAt
   const pending=state.pending;
   if(state.step!==5||!state.codeRequested||pending?.action!=='verifyDeliveryCode'||!pending.sentAt)return false;
   const sent=+pending.sentAt,at=+concludedAt;
-  if(!Number.isFinite(sent)||!Number.isFinite(at)||sent<+pending.at||
+  if(!Number.isFinite(+pending.at)||!Number.isFinite(sent)||!Number.isFinite(at)||sent<+pending.at||
     Math.floor(at/1000)<Math.floor(sent/1000)||at-sent>300000||at>+now+60000)return false;
   if(pending.http!=null)return [200,202,204].includes(pending.http);
   // A lost response is recoverable in the isolated environment only, after

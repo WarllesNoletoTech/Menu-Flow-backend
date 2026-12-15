@@ -79,3 +79,21 @@ export function initialRoute(order:{merchantId:string;restaurantId:string;placed
   }
   return {owner,requestedMode,ownIntake:false};
 }
+
+// Safe to apply an administrator's new preference only before any ownership,
+// courier or remote reservation has been established. The worker's lease is
+// invalidated when this filter is used to re-arm an unresolved order.
+export const unclaimedIfoodRoute={
+  owner:{$in:[null,'UNRESOLVED']},courierStage:null,rappidexDeliveryId:null,rappidexStatus:null,
+  ownIntake:{$ne:true},rappidexLocalReserved:{$ne:true},rappidexNoLink:{$ne:true},
+  rappidexTestIsolated:{$ne:true},exclusiveUntil:null,
+};
+export function canAttachLogistics(order:{
+  owner?:LogisticsOwner;courierStage?:string;rappidexDeliveryId?:string;rappidexStatus?:string;
+  ownIntake?:boolean;rappidexLocalReserved?:boolean;rappidexNoLink?:boolean;
+  rappidexTestIsolated?:boolean;exclusiveUntil?:Date;logisticsChannel?:string;
+}){
+  return !order.logisticsChannel&&(!order.owner||order.owner==='UNRESOLVED')&&
+    !order.courierStage&&!order.rappidexDeliveryId&&!order.rappidexStatus&&!order.ownIntake&&
+    !order.rappidexLocalReserved&&!order.rappidexNoLink&&!order.rappidexTestIsolated&&!order.exclusiveUntil;
+}

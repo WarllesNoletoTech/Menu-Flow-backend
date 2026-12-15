@@ -339,4 +339,77 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.equal(await db.collection('courier_earnings').countDocuments({job:linked._id}),0);
     assert.equal(action.mock.callCount(),0);
   });
+  test('only admin selects the delivery app, recovers an unclaimed PDV order, and releases automatically at ready',async t=>{
+    const restaurant=await db.model('Restaurant').create({name:'Seleção administrativa',slug:randomUUID(),
+      ownAllowed:true,logisticsMode:'MANUAL',autoRelease:false});
+    const merchant=randomUUID(),id=randomUUID(),eventId=randomUUID(),knownId=randomUUID();
+    await configure(restaurant.id,{mode:'TEST',merchantId:merchant});
+    const binding=await db.model('Restaurant').findById(restaurant.id)
+      .select('+ifoodLogisticsSince +courierConfigRevision').lean();
+    const placedAt=new Date(Math.max(Date.now(),+binding.ifoodLogisticsSince));
+    const orders=db.model('IfoodOrder'),jobs=db.collection('courier_jobs');
+    const key={restaurantId:restaurant._id,merchantId:merchant,orderId:id};
+    const row=await orders.create({...key,eventId,eventAt:placedAt,placedAt,displayId:'ADMIN-1',status:statuses.CONFIRMED,
+      orderType:'DELIVERY',deliveredBy:'MERCHANT',test:true,items:[],owner:'UNRESOLVED',requestedMode:'MANUAL',
+      rappidexSyncAfter:new Date(Date.now()+60000),logisticsError:'Sem confirmação da Rappidex',pdvImportedAt:placedAt});
+    const known=await orders.create({...key,orderId:knownId,eventId:randomUUID(),eventAt:placedAt,placedAt,displayId:'KEEP',
+      status:statuses.CONFIRMED,orderType:'DELIVERY',deliveredBy:'MERCHANT',items:[],owner:'RAPPIDEX',requestedMode:'RAPPIDEX',
+      rappidexDeliveryId:randomUUID(),rappidexStatus:'ACAMINHO',rappidexSyncAfter:new Date(Date.now()+600000)});
+    const details=(orderId)=>({id:orderId,merchant:{id:merchant},createdAt:placedAt.toISOString(),displayId:'ADMIN-1',test:true,
+      orderType:'DELIVERY',delivery:{deliveredBy:'MERCHANT',deliveryAddress:{formattedAddress:'Rua de teste 1',neighborhood:'Centro'}},
+      items:[{name:'Pizza',quantity:1}],total:{orderAmount:30,deliveryFee:5}});
+    t.mock.method(client,'details',async orderId=>details(orderId));
+    const original=global.fetch,requests=[];
+    t.mock.method(global,'fetch',async(input,init)=>{
+      if(String(input).startsWith(url))return original(input,init);
+      const body=JSON.parse(init.body);
+      if(body.orderId!==id)return Response.json({found:false,linked:true});
+      requests.push(body);
+      if(body.action==='ISOLATE_TEST')return new Response(null,{status:403});
+      assert.equal(body.action,'STATUS');assert.equal(body.reserveLocal,true);
+      return Response.json({found:false,linked:false,localOwner:true,restaurantId:restaurant.id,merchantId:merchant,orderId:id});
+    });
+    const jwt=app.get(JwtService);
+    const account=async(role,extra={})=>{
+      const person=await db.model('User').create({name:role,email:randomUUID()+'@example.test',role,
+        restaurantId:restaurant._id,passwordHash:'test',...extra});
+      return jwt.sign({sub:person.id,role,restaurantId:restaurant.id,...(extra.employeePosition&&{employeePosition:extra.employeePosition})});
+    };
+    const merchantToken=await account('RESTAURANT_ADMIN');
+    const driverToken=await account('EMPLOYEE',{employeePosition:'COURIER',courierAvailable:true,courier:profile});
+    const path='/couriers/admin/'+restaurant.id+'/mode';
+    const change={mode:'OWN',revision:binding.courierConfigRevision??0};
+    await request(path,merchantToken,change,'PATCH',403);
+    await request(path,admin,change,'PATCH');
+    await request(path,admin,change,'PATCH',409);
+    assert.equal((await db.model('Restaurant').findById(restaurant.id)).logisticsMode,'OWN');
+    assert.equal((await db.model('Restaurant').findById(restaurant.id)).autoRelease,true);
+    assert.equal((await orders.findById(row._id)).requestedMode,'OWN');
+    assert.equal((await orders.findById(known._id)).requestedMode,'RAPPIDEX');
+    assert.equal((await orders.findById(known._id)).owner,'RAPPIDEX');
+    await sync.tick();
+    assert.deepEqual(requests,[],'a PDV-only row must first recover its Logistics channel');
+    await operational.drainIntake();
+    assert.equal((await orders.findById(row._id)).logisticsChannel,'TEST');
+    await sync.tick();await worker.tick();
+    assert.deepEqual(requests.map(r=>r.action),['ISOLATE_TEST','STATUS']);
+    const owned=await orders.findById(row._id).lean();
+    assert.equal(owned.owner,'OWN');assert.equal(owned.rappidexLocalReserved,true);
+    assert.equal(owned.rappidexTestIsolated,true);
+    assert.equal(owned.logisticsError,undefined);
+    assert.equal((await jobs.findOne({_id:row._id})).stage,'WAITING');
+    assert.ok((await request('/couriers',merchantToken)).jobs.some(j=>j.id===String(row._id)&&j.stage==='WAITING'));
+    assert.ok(!(await request('/couriers',driverToken)).jobs.some(j=>j.id===String(row._id)));
+    await send(event('READY_TO_PICKUP',id,merchant));
+    await operational.drainIntake();await worker.tick();
+    assert.equal((await jobs.findOne({_id:row._id})).stage,'FREE');
+    assert.ok((await request('/couriers',driverToken)).jobs.some(j=>j.id===String(row._id)&&j.stage==='FREE'));
+    assert.equal(await jobs.countDocuments({_id:row._id}),1);
+    assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
+    // Manual mode does not transfer a confirmed reservation or an existing job.
+    await request(path,admin,{mode:'MANUAL',revision:change.revision+1},'PATCH');
+    assert.equal((await orders.findById(row._id)).owner,'OWN');
+    assert.equal((await jobs.findOne({_id:row._id})).stage,'FREE');
+  });
+
 });

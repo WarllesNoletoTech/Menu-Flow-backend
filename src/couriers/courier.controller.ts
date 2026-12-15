@@ -39,6 +39,10 @@ export class ConfigDto {
   @IsBoolean() requireCode!: boolean;
   @IsInt() @Min(1) @Max(1440) delayMinutes!: number;
 }
+export class SelectModeDto {
+  @IsInt() @Min(0) revision!:number;
+  @IsIn(modes) mode!:Mode;
+}
 export class CommandDto {
   @IsIn(['RELEASE', 'ASSIGN', 'ACCEPT', 'PICKED', 'OUT', 'ARRIVED', 'DONE', 'ISSUE', 'LOGISTICS_ASSIGN', 'GOING_ORIGIN', 'AT_ORIGIN']) action!: string;
   @IsInt() @Min(1) version!: number;
@@ -118,6 +122,10 @@ export class CourierController {
   @Get('admin/:id/config') @Roles(Role.SUPER_ADMIN) @Header('Cache-Control','private, no-store')
   adminConfiguration(@Req() r: Request, @Param('id') key: string) {
     return this.service.adminConfiguration(r.user,key);
+  }
+  @Patch('admin/:id/mode') @Roles(Role.SUPER_ADMIN)
+  adminMode(@Req() r:Request,@Param('id') key:string,@Body() body:SelectModeDto){
+    return this.service.selectMode(r.user,key,body.mode,body.revision);
   }
   @Patch('admin/:id/config') @Roles(Role.SUPER_ADMIN)
   adminConfigure(@Req() r: Request, @Param('id') key: string, @Body() data: ConfigDto) {

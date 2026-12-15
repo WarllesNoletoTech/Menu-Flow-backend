@@ -26,12 +26,12 @@ import { IfoodLogisticsOperational } from '../restaurants/ifood-logistics-operat
 import { IfoodLogisticsClient,LogisticsHttpError } from '../restaurants/ifood-logistics-client';
 import { confirmed,confirmations,logisticsConfigured,verifiedCode } from '../restaurants/ifood-logistics-trial-policy';
 import { channelFor,nextOperation,stageAfter,canFinishOfficially,exactDetails,officialTerminal } from '../restaurants/ifood-logistics-operational-policy';
-import { DETACHED, exclusiveWindow, hasRappidexTransport, isHomologationOrder } from '../restaurants/ifood-logistics-policy';
+import { DETACHED, exclusiveWindow, hasRappidexTransport, isHomologationOrder, unclaimedIfoodRoute } from '../restaurants/ifood-logistics-policy';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RappidexIntegrationService } from '../integrations/rappidex.service';
 import { readBindings } from '../integrations/rappidex-binding';
 import { RappidexArrivalNoticeService } from '../integrations/rappidex-arrival-notice.service';
-import { dayKey, payout, remoteLocal, requirePrice, running, Stage, titles } from './policy';
+import { dayKey, payout, remoteLocal, requirePrice, running, Stage, titles, Mode } from './policy';
 import { Actor, Job, Entry, Event } from './records';
 import type { CommandDto, ConfigDto, FilterDto } from './courier.controller';
 
@@ -282,6 +282,13 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     this.requirePlatformAdmin(actor);
     return this.configurationFor(id(key));
   }
+  async selectMode(actor:Actor,key:string,mode:Mode,revision:number){
+    this.requirePlatformAdmin(actor);
+    const cfg=await this.config(await this.shop(id(key)));
+    if(cfg.revision!==revision)throw new ConflictException('Configuração alterada. Atualize a lista.');
+    return this.configure(actor,key,{revision,mode,autoRelease:mode==='OWN'?true:cfg.autoRelease,
+      requireCode:cfg.requireCode,delayMinutes:cfg.delayMinutes});
+  }
   async configure(actor:Actor,key:string,data:ConfigDto) {
     this.requirePlatformAdmin(actor);
     const rid=id(key);
@@ -292,9 +299,11 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       autoRelease:data.autoRelease,requireCode:data.requireCode,delayMinutes:data.delayMinutes,
       courierConfigUpdatedBy:actor.sub,courierConfigUpdatedAt:due,courierConfigRevision:data.revision+1,
     };
-    // A change applies to future orders. Existing claims are immutable.
+    // Apply to future orders and still-unclaimed orders only. Existing
+    // responsibility, remote reservations and courier assignments are immutable.
     await this.db.transaction(async session=>{
-      const cfg=await this.config(await this.shop(rid,session),session);
+      const store=await this.shop(rid,session);
+      const cfg=await this.config(store,session);
       if(data.mode==='OWN'&&!cfg.enabled)throw new ForbiddenException('Habilite entregadores próprios para esta loja antes de selecionar a modalidade.');
       if(data.mode==='RAPPIDEX'&&!hasRappidexTransport()&&cfg.mode!=='RAPPIDEX')
         throw new ConflictException('Configure a integração Rappidex antes de ativar.');
@@ -311,6 +320,19 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       else await this.settings.updateOne({restaurantId:rid},
         {$set:{rappidexEnabled:data.mode==='RAPPIDEX'},$setOnInsert:{restaurantId:rid}},
         {upsert:true,session,setDefaultsOnInsert:true});
+      const scopes=[
+        ...(store.ifoodPdvSince?[{placedAt:{$gte:store.ifoodPdvSince}}]:[]),
+        ...(store.ifoodLogisticsSince&&store.ifoodLogisticsMode!=='OFF'&&store.ifoodLogisticsMerchantId===store.ifoodWidgetMerchantId?
+          [{placedAt:{$gte:store.ifoodLogisticsSince}}]:[]),
+      ];
+      if(store.ifoodWidgetMerchantId&&scopes.length){
+        const pending={restaurantId:rid,merchantId:store.ifoodWidgetMerchantId,...unclaimedIfoodRoute,
+          orderType:'DELIVERY',deliveredBy:'MERCHANT',$or:scopes};
+        await this.external.updateMany({...pending,status:statuses.PLACED},
+          {$set:{requestedMode:data.mode}},{session,timestamps:false});
+        await this.external.updateMany({...pending,status:{$in:[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP]}},
+          {$set:{requestedMode:data.mode,rappidexSyncAfter:due,courierDue:due,logisticsError:'Verificando modalidade de entrega'}},{session,timestamps:false});
+      }
       await this.audit(rid,rid,actor.sub,'MODE',cfg.mode,data.mode,session);
     });
     // The committed preference marker guarantees retry if the worker or
@@ -371,7 +393,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       (order.logisticsChannel?this.operationalBinding(order,shop):
         pdvConfigured() && !!shop.ifoodPdvSince && order.placedAt >= shop.ifoodPdvSince &&
         shop.ifoodWidgetMerchantId === order.merchantId && canManage(order, shop)) &&
-      (order.logisticsChannel==='TEST'?order.test===true&&order.rappidexTestIsolated===true&&order.rappidexStatus===DETACHED:!isHomologationOrder(order)) &&
+      (order.logisticsChannel==='TEST'?order.test===true&&order.rappidexTestIsolated===true&&
+        (order.rappidexStatus===DETACHED||(order.rappidexLocalReserved===true&&order.rappidexNoLink===true&&
+          !order.rappidexDeliveryId&&!order.rappidexStatus&&!order.rappidexSyncAfter)):!isHomologationOrder(order)) &&
       order.orderType === 'DELIVERY' &&
       order.deliveredBy === 'MERCHANT' &&
       (order.rappidexStatus === DETACHED ||
@@ -584,7 +608,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           },
           options,
         );
-      if (ext) await this.external.updateOne(filter, { $set: { courierStage: stage } }, options);
+      if (ext) await this.external.updateOne(filter, { $set: { courierStage: stage },$unset:{logisticsError:1} }, options);
       await this.save(j, job?.stage ?? 'READY', 'system', session);
     });
   }
@@ -982,8 +1006,21 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
   private async rearmPreferences(restaurantId:Id,due:Date){
     await this.orders.updateMany({restaurantId,fulfillment:'DELIVERY',status:{$in:['ACCEPTED','PREPARING','READY']}},
       {$set:{courierDue:new Date()}},{timestamps:false});
-    await this.external.updateMany({restaurantId,orderType:'DELIVERY',deliveredBy:'MERCHANT',status:statuses.READY_TO_PICKUP},
+    const inPreparation=[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP];
+    await this.external.updateMany({restaurantId,orderType:'DELIVERY',deliveredBy:'MERCHANT',status:{$in:inPreparation}},
       {$set:{courierDue:new Date()}},{timestamps:false});
+    // A PDV import from before Logistics was available can lack its channel.
+    // Replay only previously verified lifecycle events against the active
+    // binding; the Logistics worker fetches the official details again.
+    if(logisticsConfigured()){
+      const store=await this.shop(restaurantId);
+      if(store.ifoodLogisticsSince&&store.ifoodLogisticsMerchantId===store.ifoodWidgetMerchantId&&store.ifoodLogisticsMode!=='OFF'){
+        const rows=await this.external.find({restaurantId,...unclaimedIfoodRoute,logisticsChannel:null,
+          merchantId:store.ifoodLogisticsMerchantId,placedAt:{$gte:store.ifoodLogisticsSince},
+          orderType:'DELIVERY',deliveredBy:'MERCHANT',status:{$in:inPreparation}}).limit(100).lean();
+        for(const row of rows)await this.logistics.requeuePdv(row);
+      }
+    }
     await this.shops.updateOne({_id:restaurantId,courierPreferencesDue:due},{$unset:{courierPreferencesDue:1}},{timestamps:false});
   }
   async drain(restaurantId?: Id) {
@@ -1366,7 +1403,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     const [shops, plans, drivers, counts, local, external, linked] = await Promise.all([
       this.shops
         .find()
-        .select('name tradeName billingPlanMode billingPlanId logisticsMode ownAllowed')
+        .select('name tradeName billingPlanMode billingPlanId logisticsMode ownAllowed +courierConfigRevision')
         .sort({ name: 1 })
         .lean(),
       this.plans.find({ active: true }).select('name isDefault ownAllowed active tiers').lean(),
@@ -1394,7 +1431,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .limit(100)
         .lean(),
       this.external
-        .find({ logisticsError: { $gt: '' } })
+        .find({ logisticsError: { $gt: '' },status:{$nin:[statuses.CONCLUDED,statuses.CANCELLED]} })
         .select('restaurantId displayId logisticsError')
         .limit(100)
         .lean(),
@@ -1414,6 +1451,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           planId: '_id' in plan ? String(plan._id) : null,
           enabled,
           override: s.ownAllowed,
+          revision:s.courierConfigRevision??0,
           mode:
             s.logisticsMode === 'OWN' && !enabled
               ? 'MANUAL'
@@ -1432,7 +1470,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
               ),
             ...external
               .filter((o) => s._id.equals(o.restaurantId))
-              .map((o) => 'iFood #' + o.displayId + ' • ' + o.logisticsError),
+              .map((o) => 'iFood #' + o.displayId + ' • ' + o.logisticsError?.replaceAll('da Rappidex','do Rappidex')),
           ],
         };
       });

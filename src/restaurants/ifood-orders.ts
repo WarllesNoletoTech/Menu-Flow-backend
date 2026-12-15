@@ -10,7 +10,7 @@ import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
 import { AuditLog, IFOOD_UUID, Restaurant } from '../common/schemas';
 import { decodeMerchantStatus, type MerchantStatus } from './ifood-merchant-status';
-import { isHomologationOrder, initialRoute, logisticsOwner, exclusiveWindow, type LogisticsOwner } from './ifood-logistics-policy';
+import { isHomologationOrder, initialRoute, logisticsOwner, exclusiveWindow, canAttachLogistics, unclaimedIfoodRoute, type LogisticsOwner } from './ifood-logistics-policy';
 import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
 import { inTrialWindow } from './ifood-logistics-trial-policy';
 import { channelFor,OperationalMode } from './ifood-logistics-operational-policy';
@@ -540,11 +540,12 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     const key = { restaurantId: store._id, merchantId: store.ifoodWidgetMerchantId, orderId: event.orderId.toLowerCase() };
     const eventAt = new Date(event.createdAt);
     if (eventAt < store.ifoodPdvSince) return false;
-    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status test ownIntake owner requestedMode courierStage rappidexStatus rappidexNoLink rappidexLocalReserved logisticsChannel pdvImportedAt logisticsImportedAt').lean();
+    const current = await this.orders.findOne(key).select('eventId eventAt placedAt status test ownIntake owner requestedMode courierStage rappidexStatus rappidexDeliveryId rappidexTestIsolated rappidexNoLink rappidexLocalReserved exclusiveUntil logisticsChannel pdvImportedAt logisticsImportedAt').lean();
     if (current && current.placedAt < store.ifoodPdvSince) return false;
     const allowed = predecessors(statuses[event.fullCode]);
     const duplicate = current && (current.eventId === event.id || current.eventAt > eventAt || !allowed.includes(current.status));
-    if(duplicate && (logistics ? current.logisticsImportedAt : current.pdvImportedAt))
+    const recoverChannel=!!(current&&logistics&&canAttachLogistics(current));
+    if(duplicate && !recoverChannel && (logistics ? current.logisticsImportedAt : current.pdvImportedAt))
       return !!await this.stores.exists(scope);
     // Persist an early terminal event so a delayed PLACED cannot reopen it.
 
@@ -558,7 +559,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     if (!await this.stores.exists(scope)) return false;
     // Decide once, on first intake. Losing the transport configuration
     // later must never clear a prior lease or authorize a transfer.
-    const binding=current?null:await this.stores.findOne(scope)
+    const binding=current&&!recoverChannel?null:await this.stores.findOne(scope)
       .select('logisticsMode +ifoodWidgetMerchantId +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince').lean();
     if(!current&&!binding)return false;
     const officialTest=order.test===true||order.isTest===true;
@@ -579,6 +580,17 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       preparation:!isHomologationOrder({test:officialTest||current?.test,merchantId:key.merchantId})?preparation(order):undefined,
     };
     const target=destination(order,logisticsChannel==='TEST');
+    if(recoverChannel&&logistics&&logisticsChannel===logistics.mode&&current){
+      // Recover a channel on an unclaimed order, not its status or an
+      // established courier assignment. Use the exact official event identity.
+      const attached=await this.orders.updateOne({...key,placedAt,eventId:current.eventId,
+        ...unclaimedIfoodRoute,logisticsChannel:null,
+        status:{$in:[statuses.PLACED,statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP]}},
+        {$set:{logisticsChannel,...source,...(target&&{destination:target}),
+          ...(officialTest&&{test:true}),courierDue:now,...(current.status!==statuses.PLACED&&{rappidexSyncAfter:now})}});
+      if(!attached.matchedCount)return !!await this.orders.exists({...key,placedAt});
+      this.gateway.notifyIfoodChange(String(store._id));
+    }
     // A PDV copy may supply commercial fields absent from the Logistics response.
     // Enrich without changing lifecycle, courier ownership or pending actions.
     const enrich=async()=>{

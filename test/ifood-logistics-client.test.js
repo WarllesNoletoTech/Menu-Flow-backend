@@ -91,3 +91,27 @@ test('rejects overlapping PDV and Logistics app or signature credentials',t=>{
   Object.assign(process.env,env,{IFOOD_LOGISTICS_CLIENT_ID:'pdv'});
   assert.equal(logisticsConfigured(),false);
 });
+
+test('delivery code errors distinguish explicit invalid codes from already verified and unrelated 422',async t=>{
+  const env={IFOOD_LOGISTICS_CLIENT_ID:'id',IFOOD_LOGISTICS_CLIENT_SECRET:'secret'};
+  const restore=Object.keys(env).map(k=>[k,process.env[k]]);
+  Object.assign(process.env,env);
+  t.after(()=>{for(const [k,v] of restore)if(v===undefined)delete process.env[k];else process.env[k]=v;});
+  const replies=[
+    [{message:'Invalid delivery code'},400,true,false],
+    [{message:'Verification failed - code does not match'},422,true,false],
+    [{message:'Code has already been verified'},422,false,true],
+    [{message:'Order in invalid state'},422,false,false],
+  ];
+  let index=0;
+  t.mock.method(global,'fetch',async url=>{
+    if(url.endsWith('/oauth/token'))return response({accessToken:'token',expiresIn:3600});
+    const [body,status]=replies[index++];
+    return response(body,status);
+  });
+  const client=new IfoodLogisticsClient();
+  for(const [,status,invalid,already] of replies)
+    await assert.rejects(client.action(id,'verifyDeliveryCode',{code:'1234'}),e=>e instanceof LogisticsHttpError&&
+      e.status===status&&e.invalidCode===invalid&&e.alreadyVerified===already);
+  assert.equal(index,replies.length);
+});

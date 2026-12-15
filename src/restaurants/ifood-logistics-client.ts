@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { LogisticsAction } from './ifood-logistics-trial-policy';
+import { LogisticsAction, deliveryCodeError } from './ifood-logistics-trial-policy';
 
 const base='https://merchant-api.ifood.com.br';
 export class LogisticsHttpError extends Error {
-  constructor(readonly status:number,readonly retryMs=0){super('iFood Logistics HTTP '+status);}
+  constructor(readonly status:number,readonly retryMs=0,readonly invalidCode=false,readonly alreadyVerified=false){super('iFood Logistics HTTP '+status);}
 }
 export function retryMs(value:string|null){
   if(!value)return 30000;
@@ -58,6 +58,11 @@ export class IfoodLogisticsClient {
         headers:{Authorization:'Bearer '+token,...(payload?{'Content-Type':'application/json'}:{}),...extraHeaders},
         ...(payload?{body:JSON.stringify(payload)}:{})});
       if(res.status===401&&i===0){if(this.token?.value===token)this.token=undefined;continue;}
+      if(path.endsWith('/verifyDeliveryCode')&&[400,409,422].includes(res.status)){
+        const body=await res.json().catch(()=>undefined);
+        const failure=deliveryCodeError(body);
+        throw new LogisticsHttpError(res.status,0,failure==='invalid',failure==='already_verified');
+      }
       return this.checked(res);
     }
     throw new LogisticsHttpError(401);

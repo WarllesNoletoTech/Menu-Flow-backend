@@ -1,3 +1,4 @@
+import { ifoodApplicationMode, sharedIfoodApplication } from './ifood-application-mode';
 import {BadRequestException,ConflictException,Injectable,Logger,NotFoundException,OnModuleDestroy,OnModuleInit,ServiceUnavailableException} from '@nestjs/common';
 import {InjectConnection,InjectModel} from '@nestjs/mongoose';
 import {ClientSession,Connection,Model,Types} from 'mongoose';
@@ -34,7 +35,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     this.timer=setInterval(()=>void this.drainIntake().catch(()=>this.log.warn('Entrada Logistics adiada.')),2000);
     this.timer.unref();
     // Reconciliation only; webhook remains the primary real-time channel.
-    if(process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false'){
+    if(!sharedIfoodApplication()&&process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false'){
       this.pollTimer=setInterval(()=>void this.poll().catch(()=>this.log.warn('Polling Logistics adiado.')),300000);
       this.pollTimer.unref();
     }
@@ -66,7 +67,8 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     const stats=index(orders),events=index(logistics),queue=index(pdv);
     const fleet=new Map(drivers.map(row=>[row._id,row.count]));
     return {configured:logisticsConfigured(),pdvConfigured:pdvConfigured(),rappidexAvailable:hasRappidexTransport(),
-      eventMode:eventMode(),polling:process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false',
+      applicationMode:ifoodApplicationMode(),sharedApplication:sharedIfoodApplication(),
+      eventMode:eventMode(),polling:sharedIfoodApplication()?eventMode()==='polling':process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false',
       stores:rows.map(r=>{
         const id=String(r._id),merchantId=r.ifoodWidgetMerchantId||'',k=id+':'+merchantId;
         const stat=stats.get(k),event=events.get(k),inbox=queue.get(k);
@@ -84,6 +86,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
       throw new ServiceUnavailableException('Configure as credenciais do aplicativo Logistics.');
     const requested=merchantId?.trim().toLowerCase();
     if(requested!==undefined&&!IFOOD_UUID.test(requested))throw new BadRequestException('Merchant ID inválido.');
+    if(mode==='LIVE'&&ifoodApplicationMode()==='shared')throw new ConflictException('Para produção, configure aplicativos PDV e Logistics independentes.');
     if(mode==='LIVE'&&!productionApproved)throw new BadRequestException('Confirme que o aplicativo Logistics de produção está homologado e autorizado.');
     if(mode!=='OFF')await this.requireIndexes();
     const legacy=await this.legacy.active();
@@ -164,7 +167,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     const merchantId=b.merchantId.toLowerCase(),orderId=b.orderId.toLowerCase();
     return this.db.transaction(async session=>{
       const store=await this.stores.findOne({blocked:false,ifoodWidgetMerchantId:merchantId,ifoodLogisticsMerchantId:merchantId,
-        ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$lte:at}})
+        ifoodLogisticsMode:{$in:sharedIfoodApplication()?['TEST']:['TEST','LIVE']},ifoodLogisticsSince:{$lte:at}})
         .select('_id').session(session).lean();
       if(!store)return;
       const row:Evidence={source,receivedAt:new Date(),restaurantId:store._id,merchantId,orderId,id:b.id.toLowerCase(),code:b.fullCode as string,at,
@@ -197,6 +200,11 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
           const store=await this.stores.findOne({_id:claimed.restaurantId,blocked:false,ifoodWidgetMerchantId:claimed.merchantId,
             ifoodLogisticsMerchantId:claimed.merchantId,ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$lte:claimed.at}})
             .select('+ifoodLogisticsMode +ifoodLogisticsSince').lean();
+          if(sharedIfoodApplication()&&store?.ifoodLogisticsMode==='LIVE'){
+            // Do not discard an old production event when switching credentials.
+            await this.journal.updateOne(match,{$set:{intakeDue:new Date(Date.now()+300000),intakeError:'Aguardando credenciais de produção independentes.'}});
+            return;
+          }
           if(store?.ifoodLogisticsSince&&(store.ifoodLogisticsMode==='TEST'||store.ifoodLogisticsMode==='LIVE')){
             const details=await this.client.details(claimed.orderId);
             if(details?.id?.toLowerCase()!==claimed.orderId||details?.merchant?.id?.toLowerCase()!==claimed.merchantId)
@@ -228,7 +236,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     }finally{this.draining=false;}
   }
   async poll(){
-    if(this.polling||!logisticsConfigured()||!this.readyForRecovery())return;
+    if(this.polling||sharedIfoodApplication()||!logisticsConfigured()||!this.readyForRecovery())return;
     this.polling=true;
     try{
       const stores=await this.stores.find({blocked:false,ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsMerchantId:{$type:'string'}})

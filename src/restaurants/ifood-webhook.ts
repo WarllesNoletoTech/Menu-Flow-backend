@@ -1,7 +1,13 @@
+import { ifoodSigningKey, sharedIfoodApplication } from './ifood-application-mode';
+import { IfoodLogisticsOperational } from './ifood-logistics-operational';
+import { IfoodLogisticsClient } from './ifood-logistics-client';
+import { IfoodLogisticsSessions } from './ifood-logistics-sessions';
+import { IfoodLogisticsTrial } from './ifood-logistics-trial';
+import { acceptedEvents, logisticsConfigured } from './ifood-logistics-trial-policy';
 import { consumeEnvelope } from './ifood-envelope';
 import {
   BadRequestException, Controller, Get, Header, Headers, HttpCode, Injectable, Logger, OnModuleDestroy, OnModuleInit,
-  Post, Req, ServiceUnavailableException, UnauthorizedException,
+  Post, Req, Res, ServiceUnavailableException, UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { SkipThrottle } from '@nestjs/throttler';
@@ -37,24 +43,34 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(IfoodWebhook.name);
   private timer?: NodeJS.Timeout;
   private running = false;
+  private sharedTimer?:NodeJS.Timeout;
+  private sharedPolling=false;
 
   constructor(
     @InjectModel(Restaurant.name) private readonly stores: Model<Restaurant>,
     @InjectModel(IfoodWebhookEvent.name) private readonly events: Model<IfoodWebhookEvent>,
     private readonly orders: IfoodOrders,
+    private readonly operational:IfoodLogisticsOperational,
+    private readonly logisticsClient:IfoodLogisticsClient,
+    private readonly sessions:IfoodLogisticsSessions,
+    private readonly trial:IfoodLogisticsTrial,
   ) {}
 
   onModuleInit() {
     if (!pdvConfigured()) return;
     // Drain already acknowledged work even if the installation returns to polling.
     const tick = () => void this.drain().catch(() => this.log.warn('Falha ao processar a fila do webhook iFood.'));
-    this.timer = setInterval(tick, eventMode() === 'webhook' ? 2000 : 60000);
+    this.timer = setInterval(tick, eventMode() === 'webhook'||sharedIfoodApplication() ? 2000 : 60000);
     this.timer.unref();
     tick();
+    if(sharedIfoodApplication()&&eventMode()==='polling'){
+      this.sharedTimer=setInterval(()=>void this.pollShared().catch(()=>this.log.warn('Polling iFood compartilhado adiado.')),30000);
+      this.sharedTimer.unref();
+    }
   }
-  onModuleDestroy() { clearInterval(this.timer); }
+  onModuleDestroy() { clearInterval(this.timer);clearInterval(this.sharedTimer); }
 
-  async accept(body: unknown) {
+  async accept(body: unknown,reportPersistence=false) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException();
     const event = body as Record<string, unknown>;
     if (event.code === 'KEEPALIVE' || event.fullCode === 'KEEPALIVE') {
@@ -91,6 +107,77 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
     }
     if(!await this.events.exists({...key,restaurantId:store._id,since:store.ifoodPdvSince,eventAt,
       fullCode:event.fullCode,orderId:event.orderId.toLowerCase()}))throw new BadRequestException('Evento divergente.');
+    if(reportPersistence)return {persisted:true as const};
+  }
+
+  // Both module inboxes must be persisted before returning success or ACK.
+  // The projection keeps its existing unique merchant/order identity.
+  async acceptShared(body:unknown,source:'WEBHOOK'|'POLLING'='WEBHOOK'){
+    if(!sharedIfoodApplication()||!pdvConfigured()||!logisticsConfigured())throw new ServiceUnavailableException();
+    if(!body||typeof body!=='object'||Array.isArray(body))throw new BadRequestException();
+    const event=body as Record<string,unknown>;
+    if(event.code==='KEEPALIVE'||event.fullCode==='KEEPALIVE')return this.accept(body);
+    if(typeof event.fullCode!=='string'||!event.fullCode)throw new BadRequestException();
+    let persisted=false;
+    if(supportedOrderCode(event.fullCode)){
+      const pdv=await this.accept(body,true);
+      persisted=!!(pdv&&'persisted' in pdv&&pdv.persisted);
+    }
+    if(acceptedEvents.has(event.fullCode)){
+      const legacy=await this.sessions.active();
+      if(legacy&&typeof event.merchantId==='string'&&event.merchantId.toLowerCase()===legacy.merchantId){
+        // Historical sessions are webhook-only; do not ACK a polling event
+        // unless a durable receipt can be proven.
+        if(source==='POLLING')return;
+        await this.trial.accept(body);
+      }else{
+        const logistics=await this.operational.accept(body,source);
+        persisted=persisted||!!(logistics&&'persisted' in logistics&&logistics.persisted);
+      }
+    }
+    if(source==='POLLING'&&persisted)return {persisted:true as const};
+  }
+
+  // Single consumer per shared application, partitioned by merchant. The
+  // same merchant is never polled by separate PDV and Logistics workers.
+  // PDV presence is enabled only for explicitly PDV-bound merchants.
+  async pollShared(){
+    if(this.sharedPolling||!sharedIfoodApplication()||!pdvConfigured()||!logisticsConfigured()||eventMode()!=='polling')return;
+    this.sharedPolling=true;
+    try{
+      const candidates=await this.stores.find({blocked:false,ifoodWidgetMerchantId:{$type:'string'},
+        $or:[{ifoodPdvSince:{$type:'date'}},{ifoodLogisticsMode:'TEST',ifoodLogisticsSince:{$type:'date'}}]})
+        .select('+ifoodWidgetMerchantId +ifoodPdvSince +ifoodLogisticsMode +ifoodLogisticsSince +ifoodLogisticsMerchantId').lean();
+      const pdv:string[]=[],logistics:string[]=[];
+      for(const store of candidates){
+        const merchant=store.ifoodWidgetMerchantId;
+        if(!merchant||!IFOOD_UUID.test(merchant))continue;
+        const hasPdv=!!store.ifoodPdvSince;
+        const hasLogistics=store.ifoodLogisticsMode==='TEST'&&store.ifoodLogisticsMerchantId===merchant&&!!store.ifoodLogisticsSince;
+        if(!hasPdv&&!hasLogistics)continue;
+        const now=new Date();
+        const claimed=await this.stores.updateOne({_id:store._id,blocked:false,ifoodWidgetMerchantId:merchant,
+          ...(hasPdv?{ifoodPdvSince:store.ifoodPdvSince}:{ifoodPdvSince:null,ifoodLogisticsMode:'TEST',ifoodLogisticsMerchantId:merchant,ifoodLogisticsSince:store.ifoodLogisticsSince}),
+          $or:[{ifoodPollAfter:null},{ifoodPollAfter:{$lte:now}}]},
+          {$set:{ifoodPollAfter:new Date(+now+30000)}},{timestamps:false});
+        if(claimed.modifiedCount)(hasPdv?pdv:logistics).push(merchant);
+      }
+      for(const [merchants,excludeHeartbeat] of [[pdv,false],[logistics,true]] as const){
+        for(let i=0;i<merchants.length;i+=100){
+          const batch=merchants.slice(i,i+100);
+          const events=await this.logisticsClient.poll(batch,excludeHeartbeat);
+          const ack=new Set<string>();
+          for(const event of events){
+            if(typeof event?.id!=='string'||!IFOOD_UUID.test(event.id)||typeof event?.merchantId!=='string'||!batch.includes(event.merchantId.toLowerCase()))continue;
+            try{
+              const result=await this.acceptShared(event,'POLLING');
+              if(result&&'persisted' in result&&result.persisted)ack.add(event.id);
+            }catch{this.log.warn('Evento compartilhado não persistido. ACK retido.');}
+          }
+          if(ack.size)await this.logisticsClient.acknowledge([...ack]);
+        }
+      }
+    }finally{this.sharedPolling=false;}
   }
 
   async drain() {
@@ -141,15 +228,21 @@ export class IfoodWebhookController {
   @Post('webhook')
   @HttpCode(202)
   @SkipThrottle()
-  async receive(@Req() req: { rawBody?: Buffer; body: unknown }, @Headers('x-ifood-signature') signature?: string) {
+  async receive(@Req() req: { rawBody?: Buffer; body: unknown }, @Headers('x-ifood-signature') signature: string|undefined,
+    @Res() response:{status:(code:number)=>{end:()=>unknown;json:(value:unknown)=>unknown}}) {
     if (!pdvConfigured() || eventMode() !== 'webhook') throw new ServiceUnavailableException();
     if (!req.rawBody || !signature || !/^[a-f0-9]{64}$/i.test(signature)) throw new UnauthorizedException();
     // If a dedicated signing key is set, never also accept the OAuth secret.
-    const signingKey = process.env.IFOOD_WEBHOOK_SECRET?.trim() || process.env.IFOOD_CLIENT_SECRET!.trim();
+    const signingKey = ifoodSigningKey('PDV');
     const mac = createHmac('sha256', signingKey).update(req.rawBody).digest();
     if (!timingSafeEqual(mac, Buffer.from(signature, 'hex'))) throw new UnauthorizedException();
     try {
-      return await consumeEnvelope(req.body,event=>this.webhook.accept(event));
+      const shared=sharedIfoodApplication();
+      const result=await consumeEnvelope(req.body,event=>shared?this.webhook.acceptShared(event):this.webhook.accept(event));
+      // Set the actual transport status after durable writes. Standalone
+      // PDV retains its established 202 contract; shared Logistics uses 200.
+      const reply=response.status(shared?200:202);
+      return result===undefined?reply.end():reply.json(result);
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
       throw new ServiceUnavailableException();

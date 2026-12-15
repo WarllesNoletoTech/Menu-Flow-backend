@@ -16,10 +16,14 @@ export class IfoodLogisticsClient {
   private token?:{value:string;expires:number};
   private inflight?:Promise<string>;
   private pausedUntil=0;
+  observeRateLimit(response:Response){
+    if(response.status===429)this.pausedUntil=Math.max(this.pausedUntil,Date.now()+retryMs(response.headers.get('retry-after')));
+  }
+  invalidateToken(value:string){if(this.token?.value===value)this.token=undefined;}
   private async checked(response:Response){
     if(response.status===429){
       const delay=retryMs(response.headers.get('retry-after'));
-      this.pausedUntil=Math.max(this.pausedUntil,Date.now()+delay);
+      this.observeRateLimit(response);
       throw new LogisticsHttpError(429,delay);
     }
     if(!response.ok)throw new LogisticsHttpError(response.status);
@@ -58,13 +62,14 @@ export class IfoodLogisticsClient {
     }
     throw new LogisticsHttpError(401);
   }
-  async poll(merchants:string[]):Promise<any[]>{
+  async poll(merchants:string[],excludeHeartbeat=true):Promise<any[]>{
     if(!merchants.length)return [];
-    const res=await this.request('/events/v1.0/events:polling?excludeHeartbeat=true','GET',undefined,{'x-polling-merchants':merchants.join(',')});
+    const res=await this.request('/events/v1.0/events:polling'+(excludeHeartbeat?'?excludeHeartbeat=true':''),'GET',undefined,{'x-polling-merchants':merchants.join(',')});
     if(res.status===204)return [];
     const body=await res.json();
-    if(!Array.isArray(body))throw new Error('Invalid Logistics events reply');
-    return body;
+    const events=Array.isArray(body)?body:body?.events;
+    if(!Array.isArray(events))throw new Error('Invalid Logistics events reply');
+    return events;
   }
   async acknowledge(ids:string[]){
     if(ids.length)await this.request('/events/v1.0/events/acknowledgment','POST',ids.map(id=>({id})));

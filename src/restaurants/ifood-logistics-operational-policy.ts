@@ -1,3 +1,4 @@
+import { sharedIfoodApplication } from './ifood-application-mode';
 import type { LogisticsAction,Pending,TrialEvent } from './ifood-logistics-trial-policy';
 export type LogisticsMode='OFF'|'TEST'|'LIVE';
 export type OperationalMode=Exclude<LogisticsMode,'OFF'>;
@@ -8,7 +9,7 @@ export function channelFor(store:Binding,order:{merchantId:string;test?:boolean;
     !store.ifoodLogisticsSince||order.placedAt<store.ifoodLogisticsSince||
     order.orderType!=='DELIVERY'||order.deliveredBy!=='MERCHANT')return;
   if(store.ifoodLogisticsMode==='TEST'&&order.test===true)return 'TEST';
-  if(store.ifoodLogisticsMode==='LIVE'&&order.test!==true&&!isTestMerchant)return 'LIVE';
+  if(store.ifoodLogisticsMode==='LIVE'&&!sharedIfoodApplication()&&order.test!==true&&!isTestMerchant)return 'LIVE';
 }
 export const operationByStep:LogisticsAction[]=['assignDriver','goingToOrigin','arrivedAtOrigin','dispatch','arrivedAtDestination','verifyDeliveryCode'];
 export const commandByStep=['LOGISTICS_ASSIGN','GOING_ORIGIN','AT_ORIGIN','PICKED','ARRIVED','DONE'];

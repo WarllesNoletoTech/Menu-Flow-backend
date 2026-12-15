@@ -1,3 +1,6 @@
+import { ifoodSigningKey, sharedIfoodApplication } from './ifood-application-mode';
+import { IfoodWebhook } from './ifood-webhook';
+import { eventMode } from './ifood-orders';
 import { consumeEnvelope } from './ifood-envelope';
 import { Body, Controller, ConflictException, Get, Header, Patch, Headers, HttpCode, Param, Post, Req, UnauthorizedException, UseGuards, ServiceUnavailableException } from '@nestjs/common';
 import { IsBoolean, IsIn, IsInt, IsMongoId, IsOptional, IsString, Matches, MaxLength, Min } from 'class-validator';
@@ -21,15 +24,19 @@ class LogisticsCommandDto {
 type Actor={sub:string;role:string;restaurantId:string;employeePosition?:string};
 @Controller('integrations/ifood/logistics')
 export class IfoodLogisticsWebhookController {
-  constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational){}
+  constructor(private trial:IfoodLogisticsTrial,private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational,private sharedWebhook:IfoodWebhook){}
   @Get('webhook') @Header('Cache-Control','no-store')
   info(){return {message:'Webhook independente do Menu Flow Logistics'};}
   @Post('webhook') @HttpCode(200) @SkipThrottle()
   async receive(@Req() req:{rawBody?:Buffer;body:unknown},@Headers('x-ifood-signature') signature?:string){
     if(!logisticsConfigured())throw new ServiceUnavailableException();
-    const secret=process.env.IFOOD_LOGISTICS_CLIENT_SECRET!.trim();
+    const secret=ifoodSigningKey('LOGISTICS');
     if(!signatureOk(req.rawBody,signature,secret,(s,b)=>createHmac('sha256',s).update(b).digest(),timingSafeEqual))
       throw new UnauthorizedException();
+    if(sharedIfoodApplication()){
+      if(eventMode()!=='webhook')throw new ServiceUnavailableException();
+      return consumeEnvelope(req.body,event=>this.sharedWebhook.acceptShared(event));
+    }
     const legacy=await this.sessions.active();
     const accept=async(body:unknown)=>{
       if(legacy&&body&&typeof body==='object'&&

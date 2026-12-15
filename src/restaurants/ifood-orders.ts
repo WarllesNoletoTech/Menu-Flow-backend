@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { retryMs } from './ifood-logistics-client';
+import { IfoodLogisticsClient, LogisticsHttpError, retryMs } from './ifood-logistics-client';
+import { sharedIfoodApplication } from './ifood-application-mode';
 import { coordinatesMap } from '../common/delivery-map';
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
@@ -173,7 +174,7 @@ function destination(order:Details,allowTest=false):Destination|undefined {
   };
 }
 export function canManage(order: { test?: boolean }, store: Pick<Restaurant, 'ifoodWidgetMerchantId' | 'ifoodManagedMerchantId'>) {
-  return order.test === true || (!!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId);
+  return order.test === true || (!sharedIfoodApplication() && !!store.ifoodWidgetMerchantId && store.ifoodManagedMerchantId === store.ifoodWidgetMerchantId);
 }
 
 type Store = { _id: Types.ObjectId; ifoodWidgetMerchantId: string; ifoodPdvSince: Date };
@@ -199,10 +200,11 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     @InjectModel(Restaurant.name) private readonly stores: Model<Restaurant>,
     @InjectModel(IfoodOrder.name) private readonly orders: Model<IfoodOrder>,
     private readonly logisticsSessions: IfoodLogisticsSessions,
+    private readonly sharedClient: IfoodLogisticsClient,
   ) {}
 
   onModuleInit() {
-    if (!pdvConfigured() || eventMode() !== 'polling') return;
+    if (!pdvConfigured() || sharedIfoodApplication() || eventMode() !== 'polling') return;
     const tick = () => void this.poll().catch(() => this.log.warn('Falha na consulta do PDV iFood. Confira as credenciais e a autorização.'));
     this.timer = setInterval(tick, 30000);
     this.timer.unref();
@@ -301,9 +303,14 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   private inflight?:Promise<string>;
   private pausedUntil=0;
   private rateLimit(response:Response){
+    if(sharedIfoodApplication())this.sharedClient.observeRateLimit(response);
     if(response.status===429)this.pausedUntil=Math.max(this.pausedUntil,Date.now()+retryMs(response.headers.get('retry-after')));
   }
   private accessToken() {
+    if(sharedIfoodApplication())return this.sharedClient.accessToken().catch(error=>{
+      if(error instanceof LogisticsHttpError)throw new IfoodHttpError(error.status);
+      throw error;
+    });
     if(Date.now()<this.pausedUntil)return Promise.reject(new IfoodHttpError(429));
     return this.inflight??=this.loadToken().finally(()=>{this.inflight=undefined;});
   }
@@ -331,7 +338,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     });
     this.rateLimit(result);
     if (result.status === 401) {
-      if(this.token?.value===token)this.token=undefined;
+      if(sharedIfoodApplication())this.sharedClient.invalidateToken(token);
+      else if(this.token?.value===token)this.token=undefined;
       if(refresh&&(!init.method||init.method==='GET'))return this.call(path,init,false);
     }
     if (!result.ok) throw new IfoodHttpError(result.status);
@@ -358,7 +366,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       });
       if (response.status === 401) {
         // Do not clear a newer token obtained concurrently by an order worker.
-        if (this.token?.value === token) this.token = undefined;
+        if(sharedIfoodApplication())this.sharedClient.invalidateToken(token);
+        else if (this.token?.value === token) this.token = undefined;
         return { oauth: 'failed', access: 'denied', operations: [], error: 'unauthorized', httpStatus: 401 };
       }
       if (response.status === 403) {
@@ -474,7 +483,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
   }
 
   async poll() {
-    if (this.running || !pdvConfigured() || eventMode() !== 'polling') return;
+    if (this.running || !pdvConfigured() || sharedIfoodApplication() || eventMode() !== 'polling') return;
     this.running = true;
     try {
       const now = new Date();

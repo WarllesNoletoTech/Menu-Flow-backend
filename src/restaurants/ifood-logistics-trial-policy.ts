@@ -1,3 +1,4 @@
+import { ifoodApplicationMode } from './ifood-application-mode';
 // Separate, fail-closed scope for official Logistics certification.
 // Do not infer test orders from product/customer names.
 const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -13,10 +14,7 @@ export type TrialEvent={id:string;code:string;at:Date};
 export type Pending={nonce:string;action:LogisticsAction;at:Date;http?:number;sentAt?:Date};
 export function logisticsConfigured() {
   return process.env.IFOOD_LOGISTICS_ENABLED==='true' &&
-    !(process.env.IFOOD_PDV_ENABLED==='true'&&(
-      process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim()===process.env.IFOOD_CLIENT_ID?.trim()||
-      process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim()===process.env.IFOOD_CLIENT_SECRET?.trim()||
-      process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim()===process.env.IFOOD_WEBHOOK_SECRET?.trim())) &&
+    !(process.env.IFOOD_PDV_ENABLED==='true'&&ifoodApplicationMode()==='conflict') &&
     !!process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim() && !!process.env.IFOOD_LOGISTICS_CLIENT_SECRET?.trim();
 }
 export type TrialWindow={since:Date;endedAt?:Date;active:boolean};

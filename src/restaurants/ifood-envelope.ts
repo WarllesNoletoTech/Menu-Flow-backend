@@ -6,5 +6,14 @@ export async function consumeEnvelope(body:unknown,accept:(item:unknown)=>Promis
   const events=Array.isArray(body)?body:(body as {events?:unknown}|null)?.events;
   if(events===undefined)return accept(body);
   if(!Array.isArray(events)||!events.length)throw new BadRequestException();
-  for(const event of events)await accept(event);
+  const merchantIds=new Set<string>();
+  let presence=false;
+  for(const event of events){
+    const result=await accept(event);
+    if(result&&typeof result==='object'&&'merchantIds' in result&&Array.isArray(result.merchantIds)){
+      presence=true;
+      for(const id of result.merchantIds)if(typeof id==='string')merchantIds.add(id);
+    }
+  }
+  if(presence)return {merchantIds:[...merchantIds]};
 }

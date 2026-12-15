@@ -191,7 +191,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
       fullCode:code,createdAt:order.eventAt.toISOString()},'PDV_REPLAY');
     if(result&&'persisted' in result&&result.persisted)
       await this.journal.updateOne({restaurantId:order.restaurantId,merchantId:order.merchantId,orderId:order.orderId,
-        id:order.eventId,intakeDue:null},{$set:{intakeDue:new Date()},$unset:{intakeDoneAt:1,intakeError:1}});
+        id:order.eventId,intakeDue:{$exists:false}},{$set:{intakeDue:new Date()},$unset:{intakeDoneAt:1,intakeError:1}});
   }
   /** Import independently of PDV using durable event claims and the Logistics token.
    * Network work never happens in the webhook or MongoDB transaction. */

@@ -723,7 +723,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           j.stage = 'FREE';
         } else {
           if (!['WAITING', 'FREE', 'ASSIGNED'].includes(j.stage)) throw conflict();
-          if(j.logistics&&j.driver)throw new ConflictException('Atribuição Logistics registrada; não reatribua no iFood.');
+          if(j.logistics&&j.driver){
+            if(ext)this.logisticsApi.recordDuplicateBlocked?.(ext.orderId);
+            throw new ConflictException('Atribuição Logistics registrada; não reatribua no iFood.');
+          }
           const driver = id(merchant ? (input.driver ?? '') : actor.sub);
           if (j.driver?.equals(driver)) throw conflict();
           const member = { _id: driver, ...memberOf(restaurantId), ...courier, active: true, courierAvailable: true };

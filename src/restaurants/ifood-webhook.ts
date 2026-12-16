@@ -217,7 +217,7 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
 
 @Controller('integrations/ifood')
 export class IfoodWebhookController {
-  constructor(private readonly webhook: IfoodWebhook) {}
+  constructor(private readonly webhook: IfoodWebhook,private readonly evidenceClient:IfoodLogisticsClient) {}
 
   @Get('webhook')
   @Header('Cache-Control', 'no-store')
@@ -230,6 +230,7 @@ export class IfoodWebhookController {
   @SkipThrottle()
   async receive(@Req() req: { rawBody?: Buffer; body: unknown }, @Headers('x-ifood-signature') signature: string|undefined,
     @Res() response:{status:(code:number)=>{end:()=>unknown;json:(value:unknown)=>unknown}}) {
+    const started=Date.now();
     if (!pdvConfigured() || eventMode() !== 'webhook') throw new ServiceUnavailableException();
     if (!req.rawBody || !signature || !/^[a-f0-9]{64}$/i.test(signature)) throw new UnauthorizedException();
     // If a dedicated signing key is set, never also accept the OAuth secret.
@@ -242,7 +243,9 @@ export class IfoodWebhookController {
       // Set the actual transport status after durable writes. Standalone
       // PDV retains its established 202 contract; shared Logistics uses 200.
       const reply=response.status(shared?200:202);
-      return result===undefined?reply.end():reply.json(result);
+      const sent=result===undefined?reply.end():reply.json(result);
+      if(shared)this.evidenceClient.recordWebhook('/integrations/ifood/webhook',started);
+      return sent;
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
       throw new ServiceUnavailableException();

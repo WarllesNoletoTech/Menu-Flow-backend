@@ -330,6 +330,11 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     return this.token.value;
   }
 
+  managementRequest(path: string, init: RequestInit) {
+    if (!/^\/(merchant\/v1\.0|catalog\/v2\.0)\/merchants(\/|\?|$)/.test(path)) throw new Error("Escopo iFood inválido");
+    return this.call(path, init);
+  }
+
   private async call(path: string, init: RequestInit = {}, refresh=true):Promise<Response> {
     const token = await this.accessToken().catch(() => { throw new Error('OAuth iFood'); });
     const result = await fetch(api + path, {

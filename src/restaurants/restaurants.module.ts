@@ -1,3 +1,6 @@
+import {ManagementAccess} from '../ifood-management/access';
+import {MerchantController} from '../ifood-management/merchant.controller';
+import {IfoodCatalogController} from '../ifood-management/catalog.controller';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuthModule } from '../auth/auth.module';
@@ -38,8 +41,8 @@ import { IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodLogi
     { name: RestaurantTable.name, schema: RestaurantTableSchema },
     { name: TableSession.name, schema: TableSessionSchema },
   ])],
-  controllers: [IfoodLogisticsSessionController,IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
-  providers: [IfoodLogisticsEvidence,IfoodLogisticsOperational,IfoodLogisticsSessions,IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
+  controllers: [MerchantController, IfoodCatalogController, IfoodLogisticsSessionController,IfoodLogisticsWebhookController,IfoodLogisticsTrialController,IfoodRappidexController, IfoodWebhookController, RestaurantsController, PublicRestaurantsController, MerchantOverviewController],
+  providers: [ManagementAccess, IfoodLogisticsEvidence,IfoodLogisticsOperational,IfoodLogisticsSessions,IfoodLogisticsClient,IfoodLogisticsTrial,RappidexIntegrationGuard, IfoodRappidexSync, IfoodWebhook, IfoodOrders, IfoodConnectivity, RestaurantsService, MerchantOverviewService],
   exports: [RestaurantsService,IfoodOrders,IfoodLogisticsClient,IfoodLogisticsOperational],
 })
 export class RestaurantsModule {}

@@ -1,0 +1,131 @@
+import {
+  BadGatewayException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  Get,
+  Header,
+  Param,
+  Post,
+  Put,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import { JwtGuard } from '../auth/jwt.guard';
+import { Role } from '../common/roles';
+import { Roles, RolesGuard } from '../common/roles.guard';
+import { decodeMerchantStatus } from '../restaurants/ifood-merchant-status';
+import { Actor, ManagementAccess, Target, check, label, key } from './access';
+export const days = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'];
+type Shift = { dayOfWeek: string; start: string; duration: number };
+export function shifts(input: Shift[]) {
+  check(Array.isArray(input) && input.length <= 200, 'Horários inválidos.');
+  const slots = input.map((row) => {
+    check(
+      row &&
+        days.includes(row.dayOfWeek) &&
+        typeof row.start === 'string' &&
+        /^([01]\d|2[0-3]):[0-5]\d(:00)?$/.test(row.start) &&
+        Number.isInteger(row.duration) &&
+        row.duration > 0 &&
+        row.duration <= 1440,
+      'Confira o dia, início e duração de cada turno.',
+    );
+    return { dayOfWeek: row.dayOfWeek, start: row.start.slice(0, 5) + ':00', duration: row.duration };
+  });
+  const times = slots
+    .map((s) => ({
+      minute:
+        days.indexOf(s.dayOfWeek) * 1440 + Number(s.start.slice(0, 2)) * 60 + Number(s.start.slice(3, 5)),
+      duration: s.duration,
+    }))
+    .sort((a, b) => a.minute - b.minute);
+  times.forEach((s, i) =>
+    check(
+      s.minute + s.duration <= (times[i + 1]?.minute ?? times[0].minute + 10080),
+      'Há turnos sobrepostos.',
+    ),
+  );
+  return slots;
+}
+export function schedule(raw: unknown) {
+  const rows = Array.isArray(raw) ? raw : [raw];
+  if (rows.length > 1 && rows.some((r) => r?.shifts))
+    throw new BadGatewayException('Várias agendas no iFood. Edite pelo Portal do Parceiro.');
+  const list = shifts(rows[0]?.shifts ?? rows);
+  return { shifts: list, version: createHash('sha256').update(JSON.stringify(list)).digest('hex') };
+}
+@Controller('ifood-management/:app')
+@UseGuards(JwtGuard, RolesGuard)
+@Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN)
+export class MerchantController {
+  constructor(private readonly access: ManagementAccess) {}
+  @Get('stores')
+  @Header('Cache-Control', 'private, no-store')
+  list(@Req() req: Actor, @Param('app') app: string) {
+    return this.access.list(req, app);
+  }
+  @Get(':restaurantId/:merchantId/merchant/:section')
+  @Header('Cache-Control', 'private, no-store')
+  async read(@Req() req: Actor, @Param() target: Target, @Param('section') section: string) {
+    const send = this.access.scope(req, target);
+    switch (section) {
+      case 'details':
+        return send('');
+      case 'status': {
+        const rows = decodeMerchantStatus(await send('/status'));
+        if (!rows) throw new BadGatewayException('Resposta de disponibilidade inválida.');
+        return rows;
+      }
+      case 'interruptions': {
+        const rows = (await send('/interruptions')) ?? [];
+        if (!Array.isArray(rows)) throw new BadGatewayException('Lista de pausas inválida.');
+        return rows;
+      }
+      case 'opening-hours':
+        return schedule(await send('/opening-hours'));
+      default:
+        throw new ConflictException('Seção desconhecida.');
+    }
+  }
+  @Post(':restaurantId/:merchantId/merchant/interruptions')
+  async pause(
+    @Req() req: Actor,
+    @Param() target: Target,
+    @Body() data: { description: string; start: string; end: string },
+  ) {
+    const start = Date.parse(data?.start),
+      end = Date.parse(data?.end);
+    check(
+      typeof data?.start === 'string' &&
+        typeof data?.end === 'string' &&
+        end - start >= 60000 &&
+        end > Date.now(),
+      'Confira as datas da pausa e a duração mínima de um minuto.',
+    );
+    const result = await this.access.scope(req, target)('/interruptions', 'POST', {
+      description: label(data.description, 255),
+      start: new Date(start).toISOString(),
+      end: new Date(end).toISOString(),
+    });
+    return { result };
+  }
+  @Delete(':restaurantId/:merchantId/merchant/interruptions/:id')
+  async remove(@Req() req: Actor, @Param() target: Target, @Param('id') id: string) {
+    await this.access.scope(req, target)('/interruptions/' + key(id), 'DELETE');
+    return { removed: true };
+  }
+  @Put(':restaurantId/:merchantId/merchant/opening-hours')
+  async save(@Req() req: Actor, @Param() target: Target, @Body() data: { version: string; shifts: Shift[] }) {
+    const send = this.access.scope(req, target);
+    const next = shifts(data?.shifts);
+    check(next.length, 'Informe ao menos um turno.');
+    const current = schedule(await send('/opening-hours'));
+    if (current.version !== data.version)
+      throw new ConflictException('A agenda mudou no iFood. Consulte os horários novamente.');
+    await send('/opening-hours', 'PUT', { storeId: target.merchantId, shifts: next });
+    return { saved: true };
+  }
+}

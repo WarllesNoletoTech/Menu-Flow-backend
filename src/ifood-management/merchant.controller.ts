@@ -97,9 +97,11 @@ export class MerchantController {
     return this.access.list(req, app);
   }
   @Get(':restaurantId/:merchantId/merchant/:section')
+  @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN, Role.EMPLOYEE)
   @Header('Cache-Control', 'private, no-store')
   async read(@Req() req: Actor, @Param() target: Target, @Param('section') section: string) {
-    const send = this.access.scope(req, target);
+    const send =
+      section === 'interruptions' ? this.access.pauseScope(req, target) : this.access.scope(req, target);
     switch (section) {
       case 'details':
         return send('');
@@ -120,6 +122,7 @@ export class MerchantController {
     }
   }
   @Post(':restaurantId/:merchantId/merchant/interruptions')
+  @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN, Role.EMPLOYEE)
   async pause(
     @Req() req: Actor,
     @Param() target: Target,
@@ -131,10 +134,11 @@ export class MerchantController {
       typeof data?.start === 'string' &&
         typeof data?.end === 'string' &&
         end - start >= 60000 &&
+        end - start <= 7 * 86400000 &&
         end > Date.now(),
-      'Confira as datas da pausa e a duração mínima de um minuto.',
+      'Escolha uma pausa de 1 minuto a 7 dias com término no futuro.',
     );
-    const result = await this.access.scope(req, target)('/interruptions', 'POST', {
+    const result = await this.access.pauseScope(req, target)('/interruptions', 'POST', {
       description: label(data.description, 255),
       start: interruptionTime(start),
       end: interruptionTime(end),
@@ -142,8 +146,9 @@ export class MerchantController {
     return { result };
   }
   @Delete(':restaurantId/:merchantId/merchant/interruptions/:id')
+  @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN, Role.EMPLOYEE)
   async remove(@Req() req: Actor, @Param() target: Target, @Param('id') id: string) {
-    await this.access.scope(req, target)('/interruptions/' + key(id), 'DELETE');
+    await this.access.pauseScope(req, target)('/interruptions/' + key(id), 'DELETE');
     return { removed: true };
   }
   @Put(':restaurantId/:merchantId/merchant/opening-hours')

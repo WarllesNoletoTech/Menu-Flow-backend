@@ -15,7 +15,21 @@ import { IfoodLogisticsClient } from '../restaurants/ifood-logistics-client';
 import { logisticsConfigured } from '../restaurants/ifood-logistics-trial-policy';
 import { ifoodApplicationMode } from '../restaurants/ifood-application-mode';
 
-export type Actor = { user: { restaurantId?: string; role: Role } };
+export type Actor = { user: { restaurantId?: string; role: Role; permissions?: string[] } };
+
+export function receptionStore(req: Actor) {
+  const { role, restaurantId, permissions } = req.user;
+  if (
+    !restaurantId ||
+    !/^[a-f0-9]{24}$/i.test(restaurantId) ||
+    !(
+      role === Role.RESTAURANT_ADMIN ||
+      (role === Role.EMPLOYEE && permissions?.includes('ORDERS_VIEW') && permissions.includes('STORE_PAUSE'))
+    )
+  )
+    throw new ForbiddenException('Peça ao lojista acesso às pausas da loja.');
+  return restaurantId;
+}
 export type Target = { app: string; restaurantId: string; merchantId: string };
 export type Send = <T = unknown>(
   suffix: string,
@@ -95,11 +109,13 @@ export class ManagementAccess {
     } catch (error) {
       const status = Number((error as { status?: number })?.status);
       const message =
-        status === 403
-          ? 'Confira as permissões do aplicativo para esta loja.'
-          : status === 429
-            ? 'Aguarde antes de consultar novamente.'
-            : 'Confira o resultado no iFood antes de repetir a operação.';
+        status === 409 && path.endsWith('/interruptions')
+          ? 'Já há uma pausa nesse período. Atualize as pausas e escolha outro horário.'
+          : status === 403
+            ? 'Confira as permissões do aplicativo para esta loja.'
+            : status === 429
+              ? 'Aguarde antes de consultar novamente.'
+              : 'Confira o resultado no iFood antes de repetir a operação.';
       throw new BadGatewayException(
         'iFood ' + (status ? 'HTTP ' + status : 'sem resposta válida') + '. ' + message,
       );
@@ -144,9 +160,27 @@ export class ManagementAccess {
     };
   }
   scope(req: Actor, target: Target, catalog = false): Send {
-    const { app, restaurantId, merchantId } = target;
+    const { app, restaurantId } = target;
     configured(app, catalog);
     tenant(req, restaurantId);
+    return this.bound(target, catalog);
+  }
+  // Employees with the explicit grant can only manage interruptions of their own store.
+  pauseScope(req: Actor, target: Target): Send {
+    if (req.user.role !== Role.EMPLOYEE) return this.scope(req, target);
+    if (receptionStore(req) !== target.restaurantId) throw new ForbiddenException();
+    configured(target.app);
+    const send = this.bound(target, false);
+    return (path, method = 'GET', body) => {
+      if (!(
+        (path === '/interruptions' && ['GET', 'POST'].includes(method)) ||
+        (method === 'DELETE' && /^\/interruptions\/[a-zA-Z0-9_-]+$/.test(path))
+      ))
+        throw new ForbiddenException();
+      return send(path, method, body);
+    };
+  }
+  private bound({ app, restaurantId, merchantId }: Target, catalog: boolean): Send {
     check(/^[a-f0-9]{24}$/i.test(restaurantId) && IFOOD_UUID.test(merchantId));
     const verify = async () => {
       if (

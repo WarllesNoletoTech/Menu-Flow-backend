@@ -299,3 +299,115 @@ test('Catalog recusa preços inválidos, identificadores duplicados, foto disfar
   assert.throws(() => encodedPhoto({ buffer: Buffer.from('texto qualquer'), mimetype: 'image/png' }));
   assert.throws(() => editItem(newItem(data), { name: 'Outro', productId: 'other' }), /pertence/);
 });
+
+const { OrderReceptionController } = require('../dist/ifood-management/reception.controller');
+const { employeeAccess, grants, presets } = require('../dist/auth/employee-access');
+const operator = { user: { role: 'EMPLOYEE', restaurantId, permissions: ['ORDERS_VIEW', 'STORE_PAUSE'] } };
+
+test('Pausas exigem autorização específica e não dão acesso ao restante da integração', async () => {
+  assert.ok(Object.values(presets).every((p) => !p.includes('STORE_PAUSE')));
+  assert.ok(!employeeAccess({ permissions: ['STORE_PAUSE'] }).includes('STORE_PAUSE'));
+  assert.throws(() => grants('ATTENDANT', ['STORE_PAUSE'], false), { status: 400 });
+  assert.deepEqual(grants('ATTENDANT', operator.user.permissions, false), operator.user.permissions);
+  const calls = [];
+  const access = new ManagementAccess(
+    stores,
+    {
+      managementRequest: async (path, init) => {
+        calls.push([init.method, path]);
+        return Response.json([]);
+      },
+    },
+    {},
+  );
+  for (const permissions of [[], ['ORDERS_VIEW'], ['STORE_PAUSE']])
+    assert.throws(() => access.pauseScope({ user: { ...operator.user, permissions } }, pdv), { status: 403 });
+  assert.throws(() => access.pauseScope(operator, { ...pdv, restaurantId: 'b'.repeat(24) }), { status: 403 });
+  assert.throws(() => access.scope(operator, pdv, true), { status: 403 });
+  const send = access.pauseScope(operator, pdv);
+  assert.throws(() => send('/opening-hours', 'PUT'), { status: 403 });
+  assert.throws(() => send('/status'), { status: 403 });
+  await assert.rejects(access.pauseScope(operator, { ...pdv, merchantId: randomUUID() })('/interruptions'), {
+    status: 409,
+  });
+  const api = new MerchantController(access);
+  await assert.rejects(api.read(operator, pdv, 'details'), { status: 403 });
+  await api.read(operator, pdv, 'interruptions');
+  await api.pause(operator, pdv, {
+    start: new Date().toISOString(),
+    end: new Date(Date.now() + 900000).toISOString(),
+    description: 'Intervalo',
+  });
+  await api.remove(operator, pdv, 'active');
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ['GET', 'POST', 'DELETE'],
+  );
+});
+
+test('Pedidos confere horários e altera somente o recebimento da própria loja', async () => {
+  const store = {
+    ...bindings[0],
+    open: true,
+    ifoodPdvSince: new Date(),
+    ifoodLogisticsMode: 'LIVE',
+    ifoodLogisticsMerchantId: merchantId,
+  };
+  const query = (data) => ({ select: () => ({ lean: async () => data }) });
+  const controller = new OrderReceptionController(
+    {
+      findOne: (q) => {
+        assert.deepEqual(q, { _id: restaurantId, blocked: false });
+        return query(store);
+      },
+      updateOne: async (q, update) => {
+        assert.equal(q._id, restaurantId);
+        assert.equal(q.blocked, false);
+        if (q.open !== store.open) return { matchedCount: 0 };
+        assert.deepEqual(update, { $set: { open: !store.open } });
+        store.open = !store.open;
+        return { matchedCount: 1 };
+      },
+    },
+    { findOne: () => query({ openingHours: [] }) },
+  );
+  await assert.rejects(controller.read({ user: { ...operator.user, permissions: ['ORDERS_VIEW'] } }), {
+    status: 403,
+  });
+  await assert.rejects(controller.change(owner, { restaurantId: 'b'.repeat(24), open: false }), {
+    status: 400,
+  });
+  await assert.rejects(controller.change(owner, { restaurantId, open: 'false' }), { status: 400 });
+  const paused = await controller.change(operator, { restaurantId, open: false });
+  assert.equal(paused.open, false);
+  assert.equal(paused.receiving, false);
+  assert.deepEqual(paused.apps, ['pdv', 'logistics']);
+  await assert.rejects(controller.change(owner, { restaurantId, open: false }), { status: 409 });
+  store.ifoodLogisticsMerchantId = randomUUID();
+  const enabled = await controller.change(owner, { restaurantId, open: true });
+  assert.equal(enabled.open, true);
+  assert.equal(enabled.receiving, false);
+  assert.equal(enabled.hours, 'UNCONFIGURED');
+  assert.deepEqual(enabled.apps, ['pdv']);
+});
+
+test('Descrição do cardápio é opcional e editar dados não muda preço ou disponibilidade', () => {
+  const item = newItem({
+    categoryId: 'cat',
+    name: 'Torta',
+    description: '  Chocolate  ',
+    status: 'AVAILABLE',
+    price: 12.5,
+  });
+  const productId = item.item.productId;
+  assert.equal(item.products[0].description, 'Chocolate');
+  editItem(item, { productId, name: 'Torta de chocolate', price: 1, status: 'UNAVAILABLE' });
+  assert.equal(item.products[0].description, 'Chocolate');
+  assert.equal(item.item.price.value, 12.5);
+  assert.equal(item.item.status, 'AVAILABLE');
+  editItem(item, { productId, name: 'Torta', description: '' });
+  assert.equal(item.products[0].description, '');
+  assert.throws(() => editItem(item, { productId, name: 'Torta', description: 'x'.repeat(1001) }), {
+    status: 400,
+  });
+});

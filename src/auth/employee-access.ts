@@ -18,7 +18,7 @@ const order = ['ORDERS_VIEW', 'ORDERS_UPDATE', 'ORDERS_CANCEL', 'ORDERS_PRICES']
 const cash = ['CASH_VIEW', 'CASH_SHIFT', 'CASH_SUPPLY', 'CASH_WITHDRAW', 'CASH_PRINT'];
 const inventory = ['STOCK_VIEW', 'STOCK_MOVE'];
 const table = [...TABLE_PERMISSIONS, ...cash];
-export const delegable = [...table, ...order, ...inventory];
+export const delegable = [...table, ...order, ...inventory, 'STORE_PAUSE'];
 export const presets: Record<Position, string[]> = {
   WAITER: WAITER_PERMISSIONS,
   BAR: KITCHEN_PERMISSIONS,
@@ -86,6 +86,8 @@ export function grants(
   const result = [...new Set(requested ?? defaults[position])];
   if (result.some((p) => !delegable.includes(p) || (!allowed.includes(p) && !existing.includes(p))))
     throw new ForbiddenException('Acesso indisponível para esta loja.');
+  if (result.includes('STORE_PAUSE') && !result.includes('ORDERS_VIEW'))
+    throw new BadRequestException('Para pausar a loja, libere a consulta de pedidos.');
   return result;
 }
 export function homeFor(role: Role, position: string | undefined, access: string[]) {

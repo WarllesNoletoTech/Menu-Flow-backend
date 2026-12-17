@@ -5,6 +5,7 @@ import { check, key, label } from './access';
 type Product = {
   id: string;
   name: string;
+  description?: string;
   imagePath?: string;
   optionGroups?: Array<{ id: string; min: number; max: number }>;
 };
@@ -21,7 +22,13 @@ export type Flat = {
     optionIds: string[];
   }>;
 };
-export type NewProduct = { name: string; imagePath?: string; price: number; status: string };
+export type NewProduct = {
+  name: string;
+  description?: string;
+  imagePath?: string;
+  price: number;
+  status: string;
+};
 export type Change = { id: string; productId?: string; price?: number; status?: string };
 function money(price: unknown, allowZero = false) {
   check(
@@ -48,10 +55,15 @@ function image(path: unknown) {
   );
   return path;
 }
+function description(value: unknown) {
+  check(typeof value === 'string' && value.length <= 1000, 'A descrição deve ter até 1.000 caracteres.');
+  return value.trim();
+}
 function product(input: NewProduct) {
   return {
     id: randomUUID(),
     name: label(input?.name),
+    ...(input.description !== undefined ? { description: description(input.description) } : {}),
     ...(input.imagePath ? { imagePath: image(input.imagePath) } : {}),
   };
 }
@@ -93,7 +105,13 @@ export function normalize(raw: Flat, id: string) {
 // Only allow structural edits. Existing prices, status, IDs and channel overrides come from the remote snapshot.
 export function editItem(
   flat: Flat,
-  change: { productId?: string; name: string; imagePath?: string; options?: NewProduct[] },
+  change: {
+    productId?: string;
+    name: string;
+    description?: string;
+    imagePath?: string;
+    options?: NewProduct[];
+  },
 ): Flat {
   check(flat.item.type === 'DEFAULT', 'Nesta tela edite somente itens padrão.');
   if (change?.options !== undefined) {
@@ -131,6 +149,7 @@ export function editItem(
       'Produto não pertence ao item.',
     );
     current.name = label(change.name);
+    if (change.description !== undefined) current.description = description(change.description);
     if (change.imagePath !== undefined) current.imagePath = image(change.imagePath);
   }
   return flat;

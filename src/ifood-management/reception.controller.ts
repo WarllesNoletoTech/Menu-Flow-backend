@@ -1,6 +1,6 @@
 import { Body, ConflictException, Controller, Get, Header, Patch, Req, UseGuards } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
@@ -31,7 +31,7 @@ export class OrderReceptionController {
           'open timezone tradeName name ifoodWidgetMerchantId ifoodPdvSince ifoodLogisticsMode ifoodLogisticsMerchantId',
         )
         .lean(),
-      this.settings.findOne({ restaurantId: id }).select('openingHours').lean(),
+      this.settings.findOne({ restaurantId: new Types.ObjectId(id) }).select('openingHours').lean(),
     ]);
     if (!store) throw new ConflictException('Loja indisponível. Atualize a página.');
     const merchant = store.ifoodWidgetMerchantId;

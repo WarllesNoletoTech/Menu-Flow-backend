@@ -58,8 +58,9 @@ export function schedule(raw: unknown) {
   const list = shifts(rows[0]?.shifts ?? rows);
   return { shifts: list, version: createHash('sha256').update(JSON.stringify(list)).digest('hex') };
 }
-// Merchant interprets the calendar fields in the store's local time, even when
-// the payload contains a zone. Preserve both the Brasília clock and the instant.
+// Only Merchant's interruptions endpoint takes the store's calendar time.
+// Keep the instant (with zone) at the Menu Flow boundary, format once for the
+// Brasília store, then send ISO local time without a second offset conversion.
 const pauseFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: DEFAULT_TIMEZONE,
   year: 'numeric',
@@ -80,9 +81,8 @@ function interruptionTime(ms: number) {
     [parts.year, parts.month, parts.day].join('-') +
     'T' +
     [parts.hour, parts.minute, parts.second].join(':') +
-    (fraction ? '.' + String(fraction).padStart(3, '0') : '') +
-    offset;
-  check(Date.parse(stamp) === ms, 'Não foi possível converter o horário da pausa para Brasília.');
+    (fraction ? '.' + String(fraction).padStart(3, '0') : '');
+  check(Date.parse(stamp + offset) === ms, 'Não foi possível converter o horário da pausa para Brasília.');
   return stamp;
 }
 
@@ -133,6 +133,7 @@ export class MerchantController {
     check(
       typeof data?.start === 'string' &&
         typeof data?.end === 'string' &&
+        [data.start, data.end].every((value) => /T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) &&
         end - start >= 60000 &&
         end - start <= 7 * 86400000 &&
         end > Date.now(),

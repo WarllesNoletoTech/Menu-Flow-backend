@@ -84,3 +84,26 @@ test('GET reads persisted hours through the canonical ObjectId link', async () =
   assert.equal(result.configured, true);
   assert.deepEqual(result.days[3], days[3]);
 });
+
+test('painel e Pedidos consultam a mesma agenda por ObjectId sem confundir a loja com outra', async () => {
+  const { OrderReceptionController } = require('../dist/ifood-management/reception.controller');
+  const id = new Types.ObjectId();
+  const store = { _id: id, name: 'Loja', open: true, blocked: false, timezone: 'America/Sao_Paulo' };
+  const days = week().map(day => ({ ...day, isOpen: true, periods: [
+    { openTime: '00:00', closeTime: '12:00' }, { openTime: '12:00', closeTime: '00:00' },
+  ] }));
+  const stores = { exists: async () => true, findOne: () => query(store), findById: () => query(store) };
+  const settings = { findOne: ({ restaurantId }) =>
+    query(restaurantId instanceof Types.ObjectId && restaurantId.equals(id) ? { openingHours: days } : null) };
+  const items = { find: () => ({ sort: () => query([]) }) };
+  const restaurants = new RestaurantsService(stores, settings, {}, {}, items, items);
+  restaurants.getDevelopmentSettings = async () => ({});
+  const reception = new OrderReceptionController(stores, settings);
+  const overview = await restaurants.ownerDetail(id.toString());
+  const read = (restaurantId) => reception.read({ user: { role: 'RESTAURANT_ADMIN', restaurantId } });
+  const orders = await read(id.toString());
+  assert.equal(overview.establishment.openingStatus.status, 'OPEN');
+  assert.equal(orders.hours, 'OPEN');
+  assert.equal(orders.receiving, true);
+  assert.equal((await read(new Types.ObjectId().toString())).hours, 'UNCONFIGURED');
+});

@@ -60,6 +60,32 @@ describe('iFood via HTTP, JWT and MongoDB', { skip: !uri }, () => {
     try { if (db) await db.dropDatabase(); } finally { await app?.close(); }
   });
 
+  test('agenda local salva pelo lojista vale no painel, no cardápio e em Pedidos, isolada por loja', async t => {
+    const settings = db.model('RestaurantSettings');
+    t.after(async () => { await settings.deleteOne({ restaurantId: a._id }); });
+    const days = Array.from({ length: 7 }, (_, dayOfWeek) => ({
+      dayOfWeek, isOpen: true,
+      periods: [{ openTime: '00:00', closeTime: '12:00' }, { openTime: '12:00', closeTime: '00:00' }],
+    }));
+    const reception = async token => {
+      const response = await fetch(url + '/order-reception', { headers: { Authorization: 'Bearer ' + token } });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    await call('/me/business-hours', ownerA, 200, { days });
+    assert.deepEqual((await call('/me/business-hours', ownerA, 200)).days, days);
+    assert.equal((await call('/me', ownerA, 200)).establishment.openingStatus.status, 'OPEN');
+    assert.equal((await call('/a', null, 200)).canAcceptOrdersNow, true);
+    const status = await reception(ownerA);
+    assert.equal(status.hours, 'OPEN');
+    assert.equal(status.receiving, true);
+    assert.equal((await reception(ownerB)).hours, 'UNCONFIGURED');
+    const closed = days.map(({ dayOfWeek }) => ({ dayOfWeek, isOpen: false, periods: [] }));
+    await call('/me/business-hours', ownerA, 200, { days: closed });
+    assert.equal((await reception(ownerA)).hours, 'CLOSED');
+    assert.equal((await call('/me', ownerA, 200)).establishment.canAcceptOrdersNow, false);
+  });
+
   test('existing binding is private, scoped by verified membership and initially uses legacy defaults', async () => {
     assert.deepEqual(await call(configPath, admin, 200), { config: null });
     assert.deepEqual(await call(mine, ownerA, 200), { restaurantId: a.id, merchantId: legacy, enabled: true, config: null });

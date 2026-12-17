@@ -147,8 +147,8 @@ test('Merchant keeps the Brasília clock for iFood even when UTC is already tomo
   });
   assert.deepEqual(calls.at(-1).body, {
     description: 'Teste',
-    start: '2026-12-16T21:19:00-03:00',
-    end: '2026-12-16T21:49:00-03:00',
+    start: '2026-12-16T21:19:00',
+    end: '2026-12-16T21:49:00',
   });
   const [pause] = await request(path);
   assert.equal(pause.start, '2026-12-16T21:19:00');
@@ -158,14 +158,37 @@ test('Merchant keeps the Brasília clock for iFood even when UTC is already tomo
     start: '2026-12-16T23:45:00-03:00',
     end: '2026-12-17T03:15:00Z',
   });
-  assert.equal(calls.at(-1).body.start, '2026-12-16T23:45:00-03:00');
-  assert.equal(calls.at(-1).body.end, '2026-12-17T00:15:00-03:00');
+  assert.equal(calls.at(-1).body.start, '2026-12-16T23:45:00');
+  assert.equal(calls.at(-1).body.end, '2026-12-17T00:15:00');
   await request(path, 'POST', {
     description: 'Meia-noite',
     start: '2027-01-01T03:00:00Z',
     end: '2027-01-01T03:30:00Z',
   });
-  assert.equal(calls.at(-1).body.start, '2027-01-01T00:00:00-03:00');
+  assert.equal(calls.at(-1).body.start, '2027-01-01T00:00:00');
+});
+
+test('pausa imediata de 22h09 não vira agendamento de 01h09 ao normalizar um offset', async (t) => {
+  const { remote, calls, request } = await harness(t);
+  const path = '/pdv' + target + '/merchant/interruptions';
+  const input = { description: 'Intervalo', start: '2026-12-17T01:09:54.000Z', end: '2026-12-17T01:24:54.000Z' };
+  t.mock.method(Date, 'now', () => Date.parse(input.start));
+  // Reproduce the observed shift if a timestamp is normalized before reading the local clock.
+  const local = value => /(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+    ? new Date(value).toISOString().slice(0, 19) : value;
+  let saved;
+  remote.reply = (_, method, data) => {
+    if (method === 'GET') return [saved];
+    saved = { id: 'p1', ...data, start: local(data.start), end: local(data.end) };
+    return saved;
+  };
+  assert.equal(local('2026-12-16T22:09:54-03:00'), '2026-12-17T01:09:54');
+  await request(path, 'POST', input);
+  const [row] = await request(path);
+  assert.equal(row.start, '2026-12-16T22:09:54');
+  assert.equal(row.end, '2026-12-16T22:24:54');
+  await request(path, 'POST', { ...input, start: '2026-12-17T01:09:54' }, 400);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 1);
 });
 
 test('Merchant via HTTP: detalhes, disponibilidade, pausa e substituição protegida da semana', async (t) => {
@@ -186,7 +209,7 @@ test('Merchant via HTTP: detalhes, disponibilidade, pausa e substituição prote
   const start = new Date(Date.now() + 60000).toISOString(),
     end = new Date(Date.now() + 1800000).toISOString();
   await request(base + '/interruptions', 'POST', { description: 'Teste', start, end });
-  assert.equal(Date.parse(calls.at(-1).body.start), Date.parse(start));
+  assert.equal(Date.parse(calls.at(-1).body.start + '-03:00'), Date.parse(start));
   assert.equal((await request(base + '/interruptions'))[0].id, 'pause');
   await request(base + '/interruptions/pause', 'DELETE');
   assert.equal(calls.at(-1).method, 'DELETE');

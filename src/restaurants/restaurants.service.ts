@@ -122,12 +122,14 @@ export class RestaurantsService {
 
   async ownerDetail(restaurantId: string): Promise<Record<string, unknown>> {
     await this.ensureRestaurant(restaurantId);
+    // The links on these models are Mixed. A JWT string does not match a BSON ObjectId.
+    const rid = new Types.ObjectId(restaurantId);
     const [establishment, settings, deliveryZones, paymentMethods, developmentSettings] = await Promise.all([
-      this.restaurants.findById(restaurantId).select('-__v').lean(),
-      this.settings.findOne({ restaurantId }).select('-__v').lean(),
-      this.deliveryZones.find({ restaurantId }).sort({ name: 1 }).lean(),
-      this.payments.find({ restaurantId }).sort({ method: 1 }).lean(),
-      this.getDevelopmentSettings(new Types.ObjectId(restaurantId)),
+      this.restaurants.findById(rid).select('-__v').lean(),
+      this.settings.findOne({ restaurantId: rid }).select('-__v').lean(),
+      this.deliveryZones.find({ restaurantId: rid }).sort({ name: 1 }).lean(),
+      this.payments.find({ restaurantId: rid }).sort({ method: 1 }).lean(),
+      this.getDevelopmentSettings(rid),
     ]);
     const availability = canAcceptOrdersNow({
       blocked: establishment!.blocked,
@@ -539,7 +541,7 @@ export class RestaurantsService {
       ...restaurantAvailability(businessHours, restaurant.timezone, restaurant.open, restaurant.blocked),
     };
   }
-  async ensureAcceptingOrders(restaurantId: string) { if (!Types.ObjectId.isValid(restaurantId)) throw new NotFoundException('Restaurant not found'); const restaurant = await this.restaurants.findOne({ _id: restaurantId, blocked: false }).lean(); if (!restaurant) throw new NotFoundException('Restaurant not found'); const settings = await this.settings.findOne({ restaurantId }).lean(); return { restaurant, settings }; }
+  async ensureAcceptingOrders(restaurantId: string) { if (!Types.ObjectId.isValid(restaurantId)) throw new NotFoundException('Restaurant not found'); const restaurant = await this.restaurants.findOne({ _id: restaurantId, blocked: false }).lean(); if (!restaurant) throw new NotFoundException('Restaurant not found'); const settings = await this.settings.findOne({ restaurantId: restaurant._id }).lean(); return { restaurant, settings }; }
   async update(id: string, input: RestaurantInput, actorRole: Role) {
     if (input.orderWhatsapp !== undefined) input.orderWhatsapp = normalizeBrazilianWhatsApp(input.orderWhatsapp) ?? '';
     if (actorRole !== Role.SUPER_ADMIN && (input.blocked !== undefined || input.establishmentTypeId !== undefined || input.establishmentType !== undefined || input.slug !== undefined)) throw new ForbiddenException('Somente administradores da plataforma podem alterar este campo.');

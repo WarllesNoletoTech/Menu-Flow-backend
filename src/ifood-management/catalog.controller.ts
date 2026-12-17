@@ -18,7 +18,7 @@ import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
 import { Actor, ManagementAccess, Target, key, label } from './access';
-import { Change, Flat, editItem, encodedPhoto, newItem, normalize, patch } from './catalog';
+import { Change, Flat, categoryItems, editItem, encodedPhoto, newItem, normalize, patch } from './catalog';
 
 @Controller('ifood-management/pdv/:restaurantId/:merchantId/catalog')
 @UseGuards(JwtGuard, RolesGuard)
@@ -37,6 +37,12 @@ export class IfoodCatalogController {
   @Header('Cache-Control', 'private, no-store')
   categories(@Req() req: Actor, @Param() p: Target, @Param('catalogId') id: string) {
     return this.scope(req, p)('/catalogs/' + key(id) + '/categories?include_items=true');
+  }
+  @Get('categories/:categoryId/items')
+  @Header('Cache-Control', 'private, no-store')
+  async items(@Req() req: Actor, @Param() p: Target, @Param('categoryId') id: string) {
+    const result = await this.scope(req, p)('/categories/' + key(id) + '/items');
+    return categoryItems(result, id);
   }
   @Post('catalogs/:catalogId/categories')
   category(

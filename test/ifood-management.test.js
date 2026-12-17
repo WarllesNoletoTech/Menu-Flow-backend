@@ -99,7 +99,7 @@ async function harness(t) {
   const access = new ManagementAccess(stores, {
     managementRequest: async (path, init) => {
       const body = init.body && JSON.parse(init.body);
-      if (path.endsWith('/interruptions') && init.method === 'GET') {
+      if ((path.endsWith('/interruptions') || path.startsWith('/catalog/v2.0/')) && init.method === 'GET') {
         assert.equal(init.cache, 'no-store');
         assert.match(init.headers['Cache-Control'], /no-cache/);
       }
@@ -249,6 +249,54 @@ test('Merchant via HTTP: detalhes, disponibilidade, pausa e substituição prote
     /sobrepostos/,
   );
 });
+test('Catalog: recupera um produto existente mesmo quando a categoria veio sem itens', async (t) => {
+  const { calls, remote, request } = await harness(t);
+  const path = catalog + '/categories/homologacao/items';
+  await request(path, 'GET', undefined, 403, 'EMPLOYEE');
+  await request(path.replace('homologacao', 'invalid!'), 'GET', undefined, 400);
+  assert.equal(calls.length, 0);
+  const item = {
+    id: 'item-1', productId: 'produto-1', categoryId: 'homologacao',
+    status: 'AVAILABLE', price: { value: 25 },
+  };
+  const product = { id: item.productId, name: 'Produto Teste' };
+  remote.reply = (url) => {
+    if (url.endsWith('categories?include_items=true'))
+      return [{ id: 'homologacao', name: 'Teste Homologação' }];
+    if (url.endsWith('/categories/homologacao/items'))
+      return { categoryId: 'homologacao', items: [item], products: [product] };
+    if (url.endsWith('/items/item-1/flat'))
+      return { item: { ...item, type: 'DEFAULT' }, products: [product] };
+    throw new Error('Rota inesperada');
+  };
+  const [category] = await request(catalog + '/catalogs/main/categories');
+  assert.equal(category.items, undefined);
+  const [row] = await request(path);
+  assert.equal(calls.at(-1).path, '/catalog/v2.0/merchants/' + merchantId + '/categories/homologacao/items');
+  assert.deepEqual(row, {
+    id: item.id, productId: product.id, name: product.name, price: item.price, status: 'AVAILABLE',
+  });
+  const detail = await request(catalog + '/items/' + row.id);
+  assert.equal(detail.products[0].name, 'Produto Teste');
+  assert.ok(calls.every((c) => c.method === 'GET'));
+});
+
+test('Catalog: não mistura categorias, mantém pausados e distingue falha de lista vazia', async (t) => {
+  const { remote, request } = await harness(t);
+  const path = catalog + '/categories/cat/items';
+  const row = { id: 'item', productId: 'p', status: 'UNAVAILABLE', price: { value: 25 } };
+  remote.reply = () => [{ item: row, products: [{ id: 'p', name: 'Teste' }] }, { ...row, name: 'Teste' }];
+  assert.deepEqual(await request(path), [{ ...row, name: 'Teste' }]);
+  remote.reply = () => [{ itemId: 'other', product: { id: 'main', name: 'Outro' }, price: 10 }];
+  assert.deepEqual(await request(path), [{ id: 'other', productId: 'main', name: 'Outro', price: { value: 10 } }]);
+  remote.reply = () => [];
+  assert.deepEqual(await request(path), []);
+  for (const bad of [null, {}, { categoryId: 'different', items: [] }, [{ ...row, categoryId: 'wrong' }], [{ productId: 'id' }]]) {
+    remote.reply = () => bad;
+    await request(path, 'GET', undefined, 502);
+  }
+});
+
 test('Catalog via HTTP: somente PDV, categoria, foto, produto e grupo com dois complementos', async (t) => {
   const { calls, remote, request } = await harness(t);
   await request('/logistics' + target + '/catalog/catalogs', 'GET', undefined, 404);

@@ -83,6 +83,50 @@ export function newItem(data: NewProduct & { categoryId: string }): Flat {
     options: [],
   };
 }
+// Item IDs address /items/{id}/flat. Product IDs only link the product data.
+type ListedItem = Partial<Entry> & {
+  categoryId?: string;
+  itemId?: string;
+  name?: string;
+  product?: Product;
+  products?: Product[];
+  item?: ListedItem;
+};
+export function categoryItems(raw: unknown, categoryId: string) {
+  const response = raw as { categoryId?: string; items?: ListedItem[]; products?: Product[] } | null;
+  const rows: ListedItem[] | undefined = Array.isArray(raw) ? raw : response?.items;
+  if (!Array.isArray(rows) || (response?.categoryId && response.categoryId !== categoryId))
+    throw new BadGatewayException('O iFood não retornou uma lista válida para esta categoria.');
+  const products = new Map(
+    Array.isArray(response?.products) ? response.products.map((p) => [p.id, p.name]) : [],
+  );
+  const result = rows.map((row) => {
+    const entry = row?.item ?? row;
+    const id = entry?.id ?? entry?.itemId;
+    if (
+      typeof id !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+      (entry.categoryId && entry.categoryId !== categoryId)
+    )
+      throw new BadGatewayException('O iFood retornou um item sem identificação válida nesta categoria.');
+    const product = entry.product ?? row.product;
+    const productId = entry.productId ?? product?.id;
+    const name =
+      entry.name ?? row.name ?? product?.name ??
+      row.products?.find((p) => p.id === productId)?.name ??
+      (productId ? products.get(productId) : undefined);
+    const price = typeof entry.price === 'number' ? entry.price : entry.price?.value;
+    return {
+      id,
+      productId,
+      name: typeof name === 'string' ? name.trim() : '',
+      status: entry.status,
+      price: typeof price === 'number' ? { value: price } : undefined,
+    };
+  });
+  return [...new Map(result.map((row) => [row.id, row])).values()];
+}
+
 export function normalize(raw: Flat, id: string) {
   if (
     !raw?.item ||

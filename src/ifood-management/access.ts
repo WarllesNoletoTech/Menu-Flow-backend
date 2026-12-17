@@ -76,11 +76,16 @@ export class ManagementAccess {
     private readonly logistics: IfoodLogisticsClient,
   ) {}
   private async fetch<T>(app: string, path: string, method: string, payload?: object): Promise<T> {
+    const checkPauses = method === 'GET' && path.endsWith('/interruptions');
     const init: RequestInit = {
       method,
+      ...(checkPauses ? { cache: 'no-store' } : {}),
       redirect: 'error',
       signal: AbortSignal.timeout(10000),
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(checkPauses ? { 'Cache-Control': 'no-cache, no-store' } : {}),
+      },
       body: payload ? JSON.stringify(payload) : undefined,
     };
     try {
@@ -105,7 +110,10 @@ export class ManagementAccess {
       }
       if (!res.ok) throw { status: res.status };
       const raw = await res.text();
-      return (raw ? JSON.parse(raw) : null) as T;
+      const result = raw ? JSON.parse(raw) : null;
+      // A malformed 200 must not be mistaken for an empty list after DELETE.
+      if (checkPauses && res.status !== 204 && !Array.isArray(result)) throw new Error();
+      return result as T;
     } catch (error) {
       const status = Number((error as { status?: number })?.status);
       const message =

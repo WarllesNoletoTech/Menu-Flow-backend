@@ -87,11 +87,22 @@ test('revogação durante a consulta e falha remota não vazam dados', async () 
   );
 });
 
+test('uma resposta nula não confirma a remoção de todas as pausas', async () => {
+  const access = new ManagementAccess(stores, {
+    managementRequest: async () => Response.json(null),
+  });
+  await assert.rejects(access.pauseScope(owner, pdv)('/interruptions'), { status: 502 });
+});
+
 async function harness(t) {
   const calls = [];
   const access = new ManagementAccess(stores, {
     managementRequest: async (path, init) => {
       const body = init.body && JSON.parse(init.body);
+      if (path.endsWith('/interruptions') && init.method === 'GET') {
+        assert.equal(init.cache, 'no-store');
+        assert.match(init.headers['Cache-Control'], /no-cache/);
+      }
       calls.push({ path, method: init.method, body });
       return Response.json(remote.reply(path, init.method, body));
     },

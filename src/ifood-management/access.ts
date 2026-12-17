@@ -119,6 +119,22 @@ export class ManagementAccess {
       return result as T;
     } catch (error) {
       const status = Number((error as { status?: number })?.status);
+      if (status === 400 && path.startsWith('/catalog/v2.0/')) {
+        const operation = path.endsWith('/image/upload')
+          ? 'enviar a foto'
+          : path.endsWith('/price')
+            ? 'alterar o preço'
+            : path.endsWith('/status')
+              ? 'alterar a disponibilidade'
+              : method === 'PUT'
+                ? 'salvar os dados do item e dos complementos'
+                : method === 'GET'
+                  ? 'consultar o cardápio'
+                  : 'atualizar o cardápio';
+        throw new BadGatewayException(
+          'iFood HTTP 400 ao ' + operation + '. Confira os dados no iFood antes de repetir.',
+        );
+      }
       const message =
         status === 409 && path.endsWith('/interruptions')
           ? 'Já há uma pausa nesse período. Atualize as pausas e escolha outro horário.'

@@ -331,6 +331,20 @@ test('Catalog via HTTP: somente PDV, categoria, foto, produto e grupo com dois c
   const { id } = await request(catalog + '/items', 'POST', data);
   assert.equal(flat.item.id, id);
   assert.equal(flat.products[0].imagePath, imagePath);
+  const before = structuredClone(flat.item);
+  await request(catalog + '/items/' + id, 'PUT', {
+    productId: before.productId,
+    name: 'Produto Teste 2',
+    description: 'Hambúrguer artesanal',
+    imagePath: 'store/nova.png',
+  });
+  assert.deepEqual(flat.item, before);
+  assert.deepEqual(flat.products[0], {
+    id: before.productId,
+    name: 'Produto Teste 2',
+    description: 'Hambúrguer artesanal',
+    imagePath: 'store/nova.png',
+  });
   await request(catalog + '/items/' + id, 'PUT', {
     name: 'Extras',
     options: ['A', 'B'].map((name) => ({ ...data, name, price: 2 })),
@@ -354,6 +368,53 @@ test('Catalog via HTTP: somente PDV, categoria, foto, produto e grupo com dois c
   assert.deepEqual(flat.options[1], opt);
   assert.equal(flat.products[1].name, 'A');
 });
+test('Catalog via HTTP: preço e disponibilidade individuais usam o ID do item', async (t) => {
+  const { calls, remote, request } = await harness(t);
+  remote.reply = () => ({});
+  const id = 'item-2';
+  for (const [field, change, body] of [
+    ['price', { productId: 'product-2', price: 20 }, { itemId: id, price: { value: 20 } }],
+    ['price', { price: 22.9 }, { itemId: id, price: { value: 22.9 } }],
+    ['status', { status: 'UNAVAILABLE' }, { itemId: id, status: 'UNAVAILABLE' }],
+    ['status', { status: 'AVAILABLE' }, { itemId: id, status: 'AVAILABLE' }],
+  ]) {
+    const path = '/items/' + field;
+    const result = await request(catalog + path, 'PATCH', { changes: [{ id, ...change }] });
+    assert.equal(result.batchId, null);
+    assert.deepEqual(calls.at(-1), {
+      method: 'PATCH',
+      path: '/catalog/v2.0/merchants/' + merchantId + path,
+      body,
+    });
+  }
+  for (const price of [0, -1, 2.111, '20', null])
+    await request(catalog + '/items/price', 'PATCH', { changes: [{ id, price }] }, 400);
+  assert.equal(calls.length, 4);
+});
+
+test('Catalog identifica a etapa rejeitada sem repetir a escrita nem expor a resposta do iFood', async () => {
+  let count = 0;
+  const send = new ManagementAccess(stores, {
+    managementRequest: async () => {
+      count++;
+      return new Response('segredo', { status: 400 });
+    },
+  }).scope(owner, pdv, true);
+  for (const [path, method, operation] of [
+    ['/items/price', 'PATCH', 'alterar o preço'],
+    ['/items', 'PUT', 'salvar os dados'],
+    ['/image/upload', 'POST', 'enviar a foto'],
+    ['/items/item-2/flat', 'GET', 'consultar o cardápio'],
+  ]) {
+    await assert.rejects(send(path, method), (e) => {
+      assert.ok(e.message.includes('HTTP 400 ao ' + operation));
+      assert.ok(!e.message.includes('segredo'));
+      return true;
+    });
+  }
+  assert.equal(count, 4);
+});
+
 test('Catalog via HTTP: PATCH de itens em lote e de complementos, com consulta do lote', async (t) => {
   const { calls, remote, request } = await harness(t);
   remote.reply = (path) => (path.endsWith('/batch/b1') ? { status: 'COMPLETED' } : { batchId: 'b1' });

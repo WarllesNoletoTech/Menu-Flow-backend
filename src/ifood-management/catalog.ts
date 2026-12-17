@@ -208,11 +208,18 @@ export function patch(kind: string, field: string, changes: Change[]) {
   const path = '/' + kind + '/' + field;
   switch (path) {
     case '/items/price': {
+      // The individual endpoint addresses the item, while a price batch addresses products.
+      if (changes.length === 1) {
+        const [item] = changes;
+        return { path, payload: { itemId: item.id, price: { value: money(item.price) } } };
+      }
       const prices = changes.map((c) => ({ productId: key(c.productId), price: money(c.price) }));
       check(new Set(prices.map((p) => p.productId)).size === prices.length, 'Produto repetido.');
       return { path, payload: { prices } };
     }
     case '/items/status':
+      if (changes.length === 1)
+        return { path, payload: { itemId: changes[0].id, status: status(changes[0].status) } };
       return { path, payload: { items: changes.map((c) => ({ id: c.id, status: status(c.status) })) } };
     case '/options/price':
     case '/options/status': {

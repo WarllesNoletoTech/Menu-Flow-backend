@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { JwtGuard } from '../auth/jwt.guard';
 import { Role } from '../common/roles';
 import { Roles, RolesGuard } from '../common/roles.guard';
+import { DEFAULT_TIMEZONE } from '../restaurants/business-hours';
 import { decodeMerchantStatus } from '../restaurants/ifood-merchant-status';
 import { Actor, ManagementAccess, Target, check, label, key } from './access';
 export const days = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'];
@@ -57,6 +58,34 @@ export function schedule(raw: unknown) {
   const list = shifts(rows[0]?.shifts ?? rows);
   return { shifts: list, version: createHash('sha256').update(JSON.stringify(list)).digest('hex') };
 }
+// Merchant interprets the calendar fields in the store's local time, even when
+// the payload contains a zone. Preserve both the Brasília clock and the instant.
+const pauseFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: DEFAULT_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hourCycle: 'h23',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  timeZoneName: 'longOffset',
+});
+
+function interruptionTime(ms: number) {
+  const parts = Object.fromEntries(pauseFormatter.formatToParts(ms).map(({ type, value }) => [type, value]));
+  const offset = parts.timeZoneName.replace(/^GMT/, '');
+  const fraction = new Date(ms).getUTCMilliseconds();
+  const stamp =
+    [parts.year, parts.month, parts.day].join('-') +
+    'T' +
+    [parts.hour, parts.minute, parts.second].join(':') +
+    (fraction ? '.' + String(fraction).padStart(3, '0') : '') +
+    offset;
+  check(Date.parse(stamp) === ms, 'Não foi possível converter o horário da pausa para Brasília.');
+  return stamp;
+}
+
 @Controller('ifood-management/:app')
 @UseGuards(JwtGuard, RolesGuard)
 @Roles(Role.SUPER_ADMIN, Role.RESTAURANT_ADMIN)
@@ -107,8 +136,8 @@ export class MerchantController {
     );
     const result = await this.access.scope(req, target)('/interruptions', 'POST', {
       description: label(data.description, 255),
-      start: new Date(start).toISOString(),
-      end: new Date(end).toISOString(),
+      start: interruptionTime(start),
+      end: interruptionTime(end),
     });
     return { result };
   }

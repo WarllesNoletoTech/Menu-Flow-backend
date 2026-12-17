@@ -128,6 +128,46 @@ async function harness(t) {
   }
   return { calls, remote, request };
 }
+test('Merchant keeps the Brasília clock for iFood even when UTC is already tomorrow', async (t) => {
+  const { remote, calls, request } = await harness(t);
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-17T00:18:30Z'));
+  const path = '/pdv' + target + '/merchant/interruptions';
+  let saved;
+  remote.reply = (_, method, data) => {
+    if (method === 'GET') return [saved];
+    // Model a store which uses the supplied local clock, ignoring the ISO offset.
+    const wall = (v) => v.slice(0, 19);
+    saved = { id: 'test', description: data.description, start: wall(data.start), end: wall(data.end) };
+    return saved;
+  };
+  await request(path, 'POST', {
+    description: 'Teste',
+    start: '2026-12-17T00:19:00.000Z',
+    end: '2026-12-17T00:49:00.000Z',
+  });
+  assert.deepEqual(calls.at(-1).body, {
+    description: 'Teste',
+    start: '2026-12-16T21:19:00-03:00',
+    end: '2026-12-16T21:49:00-03:00',
+  });
+  const [pause] = await request(path);
+  assert.equal(pause.start, '2026-12-16T21:19:00');
+  assert.equal(pause.end, '2026-12-16T21:49:00');
+  await request(path, 'POST', {
+    description: 'Virada',
+    start: '2026-12-16T23:45:00-03:00',
+    end: '2026-12-17T03:15:00Z',
+  });
+  assert.equal(calls.at(-1).body.start, '2026-12-16T23:45:00-03:00');
+  assert.equal(calls.at(-1).body.end, '2026-12-17T00:15:00-03:00');
+  await request(path, 'POST', {
+    description: 'Meia-noite',
+    start: '2027-01-01T03:00:00Z',
+    end: '2027-01-01T03:30:00Z',
+  });
+  assert.equal(calls.at(-1).body.start, '2027-01-01T00:00:00-03:00');
+});
+
 test('Merchant via HTTP: detalhes, disponibilidade, pausa e substituição protegida da semana', async (t) => {
   const { calls, remote, request } = await harness(t);
   const base = '/pdv' + target + '/merchant';
@@ -146,7 +186,7 @@ test('Merchant via HTTP: detalhes, disponibilidade, pausa e substituição prote
   const start = new Date(Date.now() + 60000).toISOString(),
     end = new Date(Date.now() + 1800000).toISOString();
   await request(base + '/interruptions', 'POST', { description: 'Teste', start, end });
-  assert.equal(calls.at(-1).body.start, start);
+  assert.equal(Date.parse(calls.at(-1).body.start), Date.parse(start));
   assert.equal((await request(base + '/interruptions'))[0].id, 'pause');
   await request(base + '/interruptions/pause', 'DELETE');
   assert.equal(calls.at(-1).method, 'DELETE');

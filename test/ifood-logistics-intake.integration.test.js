@@ -15,7 +15,7 @@ const {statuses}=require('../dist/restaurants/ifood-actions');
 
 const uri=process.env.MERCHANT_OPERATIONS_TEST_MONGODB_URI;
 describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provider transport',{skip:!uri},()=>{
-  let app,db,url,admin,owner,courier,other,store,foreign,operational,worker,sync,client,previous;
+  let app,db,url,admin,owner,courier,replacement,other,store,foreign,operational,worker,sync,client,previous;
   const env={IFOOD_LOGISTICS_ENABLED:'true',IFOOD_LOGISTICS_CLIENT_ID:'synthetic-logistics-id',
     IFOOD_LOGISTICS_CLIENT_SECRET:'synthetic-logistics-secret',IFOOD_PDV_ENABLED:'false',
     RAPPIDEX_API_URL:'https://logistics-reservation.invalid',RAPPIDEX_INTEGRATION_SECRET:'synthetic-rappidex-secret'};
@@ -58,6 +58,7 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     owner=(await sign('RESTAURANT_ADMIN',store.id)).token;
     other=(await sign('RESTAURANT_ADMIN',foreign.id)).token;
     courier=await sign('EMPLOYEE',store.id,{employeePosition:'COURIER',courierAvailable:true,courier:profile});
+    replacement=await sign('EMPLOYEE',store.id,{name:'Camila',employeePosition:'COURIER',courierAvailable:true,courier:profile});
     Object.assign(process.env,env);
   });
   after(async()=>{
@@ -65,6 +66,11 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
       if(previous)for(const [k,v] of Object.entries(previous)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
   });
   test('authorize merchant with no PDV, persist signed events, isolate test delivery, wait and release',async t=>{
+    const evidence=await request('/admin/ifood-logistics/evidence',admin);
+    assert.equal(evidence.clientId,env.IFOOD_LOGISTICS_CLIENT_ID);
+    assert.ok(Date.parse(evidence.consultedAt));
+    assert.ok(!JSON.stringify(evidence).includes(env.IFOOD_LOGISTICS_CLIENT_SECRET));
+    await request('/admin/ifood-logistics/evidence',owner,undefined,'GET',403);
     const config=await request('/admin/ifood-logistics/operational',admin);
     assert.ok(config.stores.some(s=>s.id===store.id&&!s.merchantId));
     await configure(store.id,{mode:'TEST',merchantId},403,owner);
@@ -140,6 +146,21 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.equal(job.logistics.step,0);
     assert.equal(actions.length,0);
     assert.ok(job.logistics.retryAt);
+    const changeDriver=async(driver)=>{
+      const before=job;
+      const count=actions.length;
+      await request('/couriers/jobs/'+row._id,owner,{action:'REASSIGN',version:job.version,driver:driver.id,
+        message:'Substituição na frota',handoverConfirmed:true},'POST',201);
+      job=await jobs.findOne({_id:row._id});
+      assert.equal(String(job.driver),driver.id);
+      assert.deepEqual(job.logistics,before.logistics,'retry, code request and step must survive handover');
+      assert.equal(job.stage,before.stage);
+      assert.equal(actions.length,count,'handover must not call the provider');
+    };
+    await changeDriver(replacement);
+    await command(courier.token,'LOGISTICS_ASSIGN',job.version,403);
+    assert.equal(job.ifoodDriverName,undefined);
+    await changeDriver(courier);
     unavailable=false;
     await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
     await command(courier.token,'LOGISTICS_ASSIGN',job.version);
@@ -151,21 +172,57 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
       job=await jobs.findOne({_id:row._id});assert.equal(job.logistics.step,step);
     };
     await command(courier.token,'PICKED',job.version,409);
+    const jobPath='/couriers/jobs/'+row._id;
+    const transfer=(expected)=>request(jobPath,owner,{action:'REASSIGN',version:job.version,
+      driver:replacement.id,handoverConfirmed:true,message:'Troca por avaria'},'POST',expected);
+    await transfer(409);
+    await request(jobPath,courier.token,{action:'ISSUE',version:job.version,message:'Moto com defeito'},'POST',201);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(job.logistics.pending.action,'assignDriver');
+    assert.equal(actions.length,1);
     await confirm('ASSIGN_DRIVER',1);
-    await command(courier.token,'GOING_ORIGIN',job.version);await confirm('GOING_TO_ORIGIN',2);
-    await command(courier.token,'AT_ORIGIN',job.version);await confirm('ARRIVED_AT_ORIGIN',3);
+    const rowOnBoard=async()=> (await request('/couriers/order-board',owner)).find(r=>r.id===String(row._id));
+    assert.equal((await rowOnBoard()).issue,'Moto com defeito');
+    assert.equal((await request('/restaurants/me/ifood-orders?group=in_progress',owner)).items[0].courierJobId,String(row._id));
+    assert.deepEqual((await request(jobPath+'/replacements',owner)).options.map(d=>d.id),[replacement.id]);
+    await request(jobPath,owner,{action:'ASSIGN',version:job.version,driver:replacement.id},'POST',409);
+    await transfer(201);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal(job.logistics.step,1);
+    assert.equal(String(job.driver),replacement.id);
+    assert.equal(job.price,0);
+    assert.equal(actions.length,1,'provider assignment must never be duplicated');
+    assert.equal((await rowOnBoard()).ifoodDriver,'EMPLOYEE');
+    assert.equal((await rowOnBoard()).driverName,'Camila');
+    assert.equal((await rowOnBoard()).issue,'Moto com defeito');
+    assert.ok(!(await request('/couriers',courier.token)).jobs.some(r=>r.id===String(row._id)));
+    assert.equal((await request('/couriers',owner)).jobs.find(r=>r.id===String(row._id)).issue,'Moto com defeito');
+    await command(courier.token,'GOING_ORIGIN',job.version,403);
+    await command(owner,'RESOLVE_ISSUE',job.version);
+    job=await jobs.findOne({_id:row._id});
+    assert.equal((await rowOnBoard()).issue,undefined);
+    assert.equal(actions.length,1);
+    await command(replacement.token,'GOING_ORIGIN',job.version);await confirm('GOING_TO_ORIGIN',2);
+    await command(replacement.token,'AT_ORIGIN',job.version);await confirm('ARRIVED_AT_ORIGIN',3);
     assert.equal(actions.some(a=>a.action==='dispatch'),false);
-    await command(courier.token,'PICKED',job.version);await confirm('DISPATCHED',4);
-    await command(courier.token,'ARRIVED',job.version);await confirm('ARRIVED_AT_DESTINATION',5);
+    await command(replacement.token,'PICKED',job.version);await confirm('DISPATCHED',4);
+    await command(replacement.token,'ARRIVED',job.version);await confirm('ARRIVED_AT_DESTINATION',5);
     await confirm('DELIVERY_DROP_CODE_REQUESTED',5);
-    await command(courier.token,'DONE',job.version,400);
-    await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'222222'},'POST',422);
+    await command(replacement.token,'DONE',job.version,400);
+    await request('/couriers/jobs/'+row._id,replacement.token,{action:'DONE',version:job.version,code:'222222'},'POST',422);
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.logistics.pending,undefined,'a confirmed wrong code on 409 must release the attempt');
     assert.ok(+job.logistics.retryAt>Date.now()+20000);
+    await changeDriver(courier);
+    assert.equal((await rowOnBoard()).reassignedLocally,false,'original iFood driver is back');
+    await request(jobPath,courier.token,{action:'DONE',version:job.version,code:'654321'},'POST',409);
+    await request(jobPath,replacement.token,{action:'DONE',version:job.version,code:'654321'},'POST',403);
+    await changeDriver(replacement);
+    assert.equal((await rowOnBoard()).reassignedLocally,true);
+    assert.equal((await rowOnBoard()).ifoodDriver,'EMPLOYEE');
     assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
     await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
-    const rejected=await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'111111'},'POST',422);
+    const rejected=await request('/couriers/jobs/'+row._id,replacement.token,{action:'DONE',version:job.version,code:'111111'},'POST',422);
     assert.match(rejected.message,/Código de entrega incorreto/);
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'ARRIVED');assert.equal(job.logistics.step,5);
@@ -174,9 +231,11 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.match(job.error,/Código de entrega incorreto/);
     assert.equal(await db.collection('courier_earnings').countDocuments({job:row._id}),0);
     await jobs.updateOne({_id:row._id},{$set:{'logistics.retryAt':new Date(0)}});
-    await request('/couriers/jobs/'+row._id,courier.token,{action:'DONE',version:job.version,code:'654321'},'POST',201);
+    await request('/couriers/jobs/'+row._id,replacement.token,{action:'DONE',version:job.version,code:'654321'},'POST',201);
     job=await jobs.findOne({_id:row._id});
     assert.equal(job.stage,'VERIFYING');
+    await request(jobPath,owner,{action:'REASSIGN',version:job.version,driver:courier.id,
+      message:'Tarde demais',handoverConfirmed:true},'POST',409);
     assert.equal(JSON.stringify(job).includes('654321'),false);
     const finish=worker.finish.bind(worker);
     const failure=t.mock.method(worker,'finish',async(...args)=>{
@@ -214,6 +273,19 @@ describe('Logistics independent of PDV · real HTTP and MongoDB, simulated provi
     assert.equal(poll.mock.callCount(),1);
     assert.deepEqual(ack,[valid.id]);
     await assert.rejects(operational.accept({...valid,orderId:randomUUID()}),/divergente/);
+  });
+
+  test('independent polling shares Retry-After between instances',async t=>{
+    const {LogisticsHttpError}=require('../dist/restaurants/ifood-logistics-client');
+    const shops=db.model('Restaurant');
+    await shops.updateOne({_id:store._id},{$unset:{ifoodLogisticsPollAfter:1}});
+    const earliest=Date.now()+115000;
+    const poll=t.mock.method(client,'poll',async()=>{throw new LogisticsHttpError(429,120000)});
+    await operational.poll();
+    const saved=await shops.findById(store.id).select('+ifoodLogisticsPollAfter').lean();
+    assert.ok(+saved.ifoodLogisticsPollAfter>=earliest);
+    await operational.poll();
+    assert.equal(poll.mock.callCount(),1);
   });
 
   test('exclusive LIVE intake survives a rate limit, merges PDV and releases once without Rappidex',async t=>{

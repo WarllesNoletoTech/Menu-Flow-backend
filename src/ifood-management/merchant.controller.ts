@@ -56,7 +56,10 @@ export function schedule(raw: unknown) {
   if (rows.length > 1 && rows.some((r) => r?.shifts))
     throw new BadGatewayException('Várias agendas no iFood. Edite pelo Portal do Parceiro.');
   const list = shifts(rows[0]?.shifts ?? rows);
-  return { shifts: list, version: createHash('sha256').update(JSON.stringify(list)).digest('hex') };
+  // Order may vary across GETs even when the same shifts are configured.
+  const canonical = [...list].sort((a,b) => days.indexOf(a.dayOfWeek) - days.indexOf(b.dayOfWeek)
+    || a.start.localeCompare(b.start));
+  return { shifts: list, version: createHash('sha256').update(JSON.stringify(canonical)).digest('hex') };
 }
 // Only Merchant's interruptions endpoint takes the store's calendar time.
 // Keep the instant (with zone) at the Menu Flow boundary, format once for the

@@ -44,9 +44,12 @@ export class SelectModeDto {
   @IsIn(modes) mode!:Mode;
 }
 export class CommandDto {
-  @IsIn(['RELEASE', 'ASSIGN', 'ACCEPT', 'PICKED', 'OUT', 'ARRIVED', 'DONE', 'ISSUE', 'LOGISTICS_ASSIGN', 'GOING_ORIGIN', 'AT_ORIGIN']) action!: string;
+  @IsIn(['RELEASE', 'ASSIGN', 'ACCEPT', 'PICKED', 'OUT', 'ARRIVED', 'DONE', 'ISSUE', 'RESOLVE_ISSUE', 'REASSIGN', 'LOGISTICS_ASSIGN', 'GOING_ORIGIN', 'AT_ORIGIN']) action!: string;
   @IsInt() @Min(1) version!: number;
   @IsOptional() @IsMongoId() driver?: string;
+  @IsOptional() @IsBoolean() handoverConfirmed?: boolean;
+  @IsOptional() @IsInt() @Min(0) expectedPrice?: number;
+  @IsOptional() @IsInt() @Min(0) expectedDaily?: number;
   @IsOptional() @IsString() @MaxLength(10) code?: string;
   @IsOptional() @IsString() @MaxLength(300) message?: string;
   @IsOptional() @IsInt() @Min(0) @Max(10000000) manual?: number;
@@ -78,6 +81,17 @@ export class CourierController {
   @Header('Cache-Control', 'private, no-store')
   view(@Req() r: Request, @Query() q: FilterDto) {
     return this.service.view(r.user, q);
+  }
+  @Get('order-board')
+  @Roles(Role.RESTAURANT_ADMIN, Role.EMPLOYEE)
+  @Header('Cache-Control', 'private, no-store')
+  orderBoard(@Req() r: Request) {
+    return this.service.orderBoard(r.user);
+  }
+  @Get('jobs/:id/replacements')
+  @Header('Cache-Control', 'private, no-store')
+  replacements(@Req() r: Request, @Param('id') key: string) {
+    return this.service.replacements(r.user, key);
   }
   @Get('config')
   @Header('Cache-Control', 'private, no-store')

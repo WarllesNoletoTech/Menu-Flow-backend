@@ -44,6 +44,8 @@ export class OrdersGateway implements OnGatewayConnection {
   }
   courierChanged(restaurantId:string,users:string[]) {
     this.server?.to('merchant:'+restaurantId).emit('courier.updated',{});
+    // Signal only. The restricted board endpoint checks current order access.
+    this.server?.to('orders:'+restaurantId).emit('courier.updated',{});
     for(const id of users) this.server?.to('user:'+id).emit('courier.updated',{});
   }
 

@@ -30,6 +30,12 @@ export interface Job {
   closed?: Date;
   error?: string;
   issue?: string;
+  issueAt?: Date;
+  reportedBy?: string;
+  issueOpen?: boolean;
+  ifoodDriverName?: string;
+  ifoodDriverId?: Id;
+  reporterId?: Id;
   logistics?:OperationalState;
   test?:boolean;
 }
@@ -59,7 +65,8 @@ export interface Event {
   text: string;
   users: string[];
   merchant: boolean;
+  details?: { message: string; previous?: string; next?: string; previousName?: string; nextName?: string; localOnly?: boolean };
   due?: Date;
   attempts?: number;
 }
-export type Actor = { sub: string; restaurantId: string; employeePosition?: string; role: string };
+export type Actor = { sub: string; restaurantId: string; employeePosition?: string; role: string; permissions?: string[] };

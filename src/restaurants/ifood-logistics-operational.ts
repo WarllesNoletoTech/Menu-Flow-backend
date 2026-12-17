@@ -35,9 +35,10 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
     this.indexes.start();
     this.timer=setInterval(()=>void this.drainIntake().catch(()=>this.log.warn('Entrada Logistics adiada.')),2000);
     this.timer.unref();
-    // Reconciliation only; webhook remains the primary real-time channel.
+    // Shared credentials already have a single consumer in IfoodWebhook.
+    // Independent webhook stores only need the slower reconciliation cycle.
     if(!sharedIfoodApplication()&&process.env.IFOOD_LOGISTICS_POLLING_ENABLED!=='false'){
-      this.pollTimer=setInterval(()=>void this.poll().catch(()=>this.log.warn('Polling Logistics adiado.')),300000);
+      this.pollTimer=setInterval(()=>void this.poll().catch(()=>this.log.warn('Polling Logistics adiado.')),eventMode()==='polling'?30000:300000);
       this.pollTimer.unref();
     }
   }
@@ -260,7 +261,7 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
           const claim=await this.stores.updateOne({blocked:false,ifoodWidgetMerchantId:merchant,ifoodLogisticsMerchantId:merchant,
             ifoodLogisticsMode:{$in:['TEST','LIVE']},ifoodLogisticsSince:{$type:'date'},
             $or:[{ifoodLogisticsPollAfter:null},{ifoodLogisticsPollAfter:{$lte:now}}]},
-            {$set:{ifoodLogisticsPollAfter:new Date(+now+60000)}},{timestamps:false});
+            {$set:{ifoodLogisticsPollAfter:new Date(+now+(eventMode()==='polling'?30000:60000))}},{timestamps:false});
           if(claim.modifiedCount)batch.push(merchant);
         }
         if(!batch.length)continue;
@@ -277,7 +278,12 @@ export class IfoodLogisticsOperational implements OnModuleInit,OnModuleDestroy{
         if(ack.length)await this.client.acknowledge([...new Set(ack)]);
         }catch(error){
           this.log.warn({event:'ifood.logistics.poll_failed',status:error instanceof LogisticsHttpError?error.status:undefined});
-          if(error instanceof LogisticsHttpError&&error.status===429)return;
+          if(error instanceof LogisticsHttpError&&error.status===429){
+            // Share Retry-After with other instances polling this application.
+            await this.stores.updateMany({ifoodLogisticsMerchantId:{$in:ids},ifoodLogisticsMode:{$in:['TEST','LIVE']}},
+              {$max:{ifoodLogisticsPollAfter:new Date(Date.now()+Math.max(30000,error.retryMs))}},{timestamps:false});
+            return;
+          }
         }
       }
     }finally{this.polling=false;}

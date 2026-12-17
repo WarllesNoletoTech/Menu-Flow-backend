@@ -77,7 +77,7 @@ export class ManagementAccess {
   ) {}
   private async fetch<T>(app: string, path: string, method: string, payload?: object): Promise<T> {
     const checkPauses = method === 'GET' && path.endsWith('/interruptions');
-    const fresh = checkPauses || (method === 'GET' && path.startsWith('/catalog/v2.0/'));
+    const fresh = method === 'GET';
     const init: RequestInit = {
       method,
       ...(fresh ? { cache: 'no-store' } : {}),

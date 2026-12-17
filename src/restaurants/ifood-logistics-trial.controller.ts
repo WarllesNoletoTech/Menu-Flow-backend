@@ -90,7 +90,9 @@ class OperationalConfigDto {
 export class IfoodLogisticsSessionController {
   constructor(private sessions:IfoodLogisticsSessions,private operational:IfoodLogisticsOperational,private evidence:IfoodLogisticsEvidence){}
   @Get('evidence') @Header('Cache-Control','private, no-store')
-  technicalEvidence(){return this.evidence.list();}
+  async technicalEvidence(){
+    return {...await this.evidence.list(),clientId:process.env.IFOOD_LOGISTICS_CLIENT_ID?.trim(),consultedAt:new Date()};
+  }
   @Post('evidence/lab') @HttpCode(200) @Header('Cache-Control','private, no-store')
   technicalLab(){return runLogisticsEvidenceLab();}
   @Get() @Header('Cache-Control','private, no-store')

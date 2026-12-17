@@ -39,11 +39,15 @@ export function allowedActions(order: State): Command[] {
 }
 
 export function cancellationReasons(data: unknown) {
-  if (!Array.isArray(data)) throw new Error('Resposta inválida do iFood.');
-  return data.flatMap(item => {
-    const code = String(item?.cancelCodeId ?? item?.cancellationCode ?? '');
+  const rows = Array.isArray(data) ? data : (data as { reasons?: unknown } | null)?.reasons;
+  if (!Array.isArray(rows)) throw new Error('Resposta inválida do iFood.');
+  const seen = new Set<string>();
+  return rows.flatMap(item => {
+    const code = String(item?.cancelCodeId ?? item?.cancellationCode ?? item?.code ?? '').trim();
     const description = item?.description;
-    return /^\d{1,10}$/.test(code) && typeof description === 'string' && description.trim()
-      ? [{ code, description: description.trim() }] : [];
+    if (seen.has(code) || !/^\d{1,10}$/.test(code) || typeof description !== 'string' || !description.trim())
+      return [];
+    seen.add(code);
+    return [{ code, description: description.trim() }];
   });
 }

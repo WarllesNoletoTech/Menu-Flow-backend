@@ -34,6 +34,7 @@ import { readBindings } from '../integrations/rappidex-binding';
 import { RappidexArrivalNoticeService } from '../integrations/rappidex-arrival-notice.service';
 import { dayKey, payout, remoteLocal, requirePrice, running, Stage, titles, Mode } from './policy';
 import { Actor, Job, Entry, Event } from './records';
+import { checkHandover, deliverySummary, handoverBlock, logisticsDriver, replacementRate } from './handover';
 import type { CommandDto, ConfigDto, FilterDto } from './courier.controller';
 
 type Id = Types.ObjectId;
@@ -94,6 +95,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       this.jobs.createIndex({ restaurantId: 1, stage: 1, closed: -1 }),
       this.jobs.createIndex({ restaurantId: 1, driver: 1, stage: 1 }),
       this.jobs.createIndex({ delayAt: 1 }, { sparse: true }),
+      this.jobs.createIndex({ restaurantId: 1, issueOpen: 1 }, { partialFilterExpression: { issueOpen: true } }),
       this.entries.createIndex({ key: 1 }, { unique: true }),
       this.entries.createIndex({ restaurantId: 1, at: -1 }),
       this.entries.createIndex({ restaurantId: 1, driver: 1, at: -1 }),
@@ -181,6 +183,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     text = '',
     users: string[] = [],
     merchant = false,
+    details?: Event['details'],
   ) {
     const at = new Date();
     await this.events.insertOne(
@@ -196,6 +199,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         text,
         users,
         merchant,
+        ...(details && { details }),
         ...(text ? { due: at } : {}),
       },
       { session },
@@ -208,6 +212,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     session: ClientSession,
     action: string = j.stage,
     previous?: Id,
+    details?: Event['details'],
   ) {
     j.version++;
     await this.jobs.replaceOne({ _id: j._id, restaurantId: j.restaurantId }, j, { upsert: true, session });
@@ -240,7 +245,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         .map((u) => String(u._id));
     }
     const label =
-      action === 'ISSUE' ? 'Problema informado' : action === 'LATE' ? 'Entrega atrasada' : titles[j.stage];
+      action === 'ISSUE' ? 'Problema informado pelo motoboy' :
+      action === 'RESOLVE_ISSUE' ? 'Problema resolvido pela loja' :
+      previous ? 'Entrega transferida a outro motoboy' :
+      action === 'LATE' ? 'Entrega atrasada' : titles[j.stage];
     const text = '#' + j.number + ' • ' + label;
     await this.audit(
       j.restaurantId,
@@ -253,6 +261,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       text,
       users,
       !['FREE', 'WAITING', 'TRANSFERRED'].includes(j.stage),
+      details,
     );
   }
   private async flag(restaurantId: Id, session: ClientSession) {
@@ -662,16 +671,86 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     this.gateway.courierChanged(actor.restaurantId, [actor.sub]);
     return { ok: true };
   }
+  // The queue is independent of pagination and of the selected order tab. Never
+  // return addresses, phone numbers, delivery codes or pay data to this feed.
+  async orderBoard(actor: Actor) {
+    const manage = actor.role === Role.RESTAURANT_ADMIN;
+    if (!manage && (actor.role !== Role.EMPLOYEE || actor.employeePosition === 'COURIER' ||
+        !actor.permissions?.includes('ORDERS_VIEW'))) throw new ForbiddenException();
+    const rows = await this.jobs.find({
+      restaurantId: id(actor.restaurantId),
+      $or: [{ stage: { $in: runningStages } }, { issueOpen: true }],
+      ...(!manage && { issue: { $exists: true } }),
+    }, { projection: { number: 1, source: 1, stage: 1, driver: 1, driverName: 1, issue: 1, issueAt: 1,
+      reportedBy: 1, closed: 1, version: 1, test: 1, logistics: 1, error: 1, ifoodDriverName: 1, ifoodDriverId: 1 } })
+      .sort({ issueAt: -1, _id: -1 }).toArray();
+    return rows.map(j => deliverySummary(j, manage));
+  }
+
+  async replacements(actor: Actor, key: string) {
+    if (actor.role !== Role.RESTAURANT_ADMIN) throw new ForbiddenException();
+    const restaurantId = id(actor.restaurantId);
+    const j = await this.jobs.findOne({ _id: id(key), restaurantId });
+    if (!j) throw conflict();
+    const blocked = handoverBlock(j);
+    if (blocked) throw new ConflictException(blocked);
+    const users = await this.users.find({ ...courier, ...memberOf(restaurantId), active: true, courierAvailable: true,
+      _id: { $ne: j.driver } }).select('name phone +courier +courierJobs').sort({ name: 1, _id: 1 }).lean();
+    const options = users.flatMap(u => {
+      const p = u.courier;
+      const count = u.courierJobs?.length ?? 0;
+      if (!p || count >= p.limit || u.courierJobs?.some(job => String(job) === key)) return [];
+      if (j.logistics?.step === 0 && logisticsDriver(u).error) return [];
+      const manual = !j.test && p.pay === 'MANUAL';
+      const price = replacementRate(j, p);
+      if (!manual && price == null) return [];
+      return [{ id: String(u._id), name: u.name, plate: p.plate, count, limit: p.limit, price, manual,
+        daily: !j.test && ['DAILY', 'MIXED'].includes(p.pay) ? p.daily : 0 }];
+    });
+    return { version: j.version, options };
+  }
+
   async command(actor: Actor, key: string, input: CommandDto) {
     const restaurantId = id(actor.restaurantId);
     const filter = { restaurantId, _id: id(key) };
     const merchant = actor.role === Role.RESTAURANT_ADMIN;
     const { action } = input;
+    const transfer = action === 'REASSIGN';
+    const message = input.message?.trim();
+    if ((transfer || action === 'RESOLVE_ISSUE') && !merchant) throw new ForbiddenException();
+    if ((action === 'ISSUE' || transfer) && !message)
+      throw new BadRequestException('Descreva o motivo para continuar.');
     if (!merchant && (actor.employeePosition !== 'COURIER' || input.driver != null || input.manual != null))
       throw new ForbiddenException();
     const result = await this.db.transaction(async (session) => {
       const j = await this.jobs.findOne(filter, { session });
-      if (!j || j.version !== input.version || j.closed || j.stage === 'TRANSFERRED') throw conflict();
+      if (!j || j.version !== input.version) throw conflict();
+      if (action === 'RESOLVE_ISSUE') {
+        if (!j.issue) throw conflict();
+        const description = j.issue;
+        delete j.issue;
+        delete j.reportedBy;
+        delete j.reporterId;
+        delete j.issueAt;
+        delete j.issueOpen;
+        await this.save(j, j.stage, actor.sub, session, action, undefined,
+          { message: description + (message ? ' • Solução: ' + message : '') });
+        return {};
+      }
+      if (j.closed || j.stage === 'TRANSFERRED') throw conflict();
+      // A local incident must reach the store even if iFood is unreachable or
+      // another command is awaiting confirmation. Never alter the movement.
+      if (action === 'ISSUE') {
+        if (merchant || String(j.driver) !== actor.sub || !active(j)) throw new ForbiddenException();
+        if (j.issue === message && String(j.reporterId) === actor.sub) throw conflict();
+        j.issue = message;
+        j.issueAt = new Date();
+        j.reportedBy = j.driverName;
+        j.reporterId = j.driver;
+        j.issueOpen = true;
+        await this.save(j, j.stage, actor.sub, session, action, undefined, { message: message! });
+        return {};
+      }
       const from = j.stage;
       const store = await this.shop(restaurantId, session);
       const cfg = await this.config(store, session);
@@ -690,11 +769,11 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           !ext.destination?.address ||
           !(j.logistics?[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP,statuses.DISPATCHED,statuses.CONCLUDED]:
             [statuses.READY_TO_PICKUP,statuses.DISPATCHED,statuses.CONCLUDED]).includes(ext.status) ||
-          (ext.actionUntil && ext.actionUntil > new Date() && action !== 'ISSUE')
+          (ext.actionUntil && ext.actionUntil > new Date())
         )
           throw conflict();
         if(j.logistics&&(!this.operationalBinding(ext,store)||ext.logisticsChannel!==j.logistics.mode))throw conflict();
-        if(j.logistics&&ext.status===statuses.CONCLUDED&&action!=='ISSUE')throw conflict();
+        if(j.logistics&&ext.status===statuses.CONCLUDED)throw conflict();
         if (!active(j) && !(j.logistics?[statuses.CONFIRMED,statuses.PREPARATION_STARTED,statuses.READY_TO_PICKUP].includes(ext.status):ext.status===statuses.READY_TO_PICKUP)) throw conflict();
       } else if (
         !local ||
@@ -705,8 +784,18 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       )
         throw conflict();
       let previous: Id | undefined;
-      if (['RELEASE', 'ASSIGN', 'ACCEPT'].includes(action)) {
-        if (!cfg.enabled || (ext&&ext.status!==statuses.READY_TO_PICKUP) || (local&&(cfg.mode!=='OWN'||local.status!=='READY')))throw conflict();
+      let details: Event['details'];
+      if (transfer || ['RELEASE', 'ASSIGN', 'ACCEPT'].includes(action)) {
+        if (!cfg.enabled) throw conflict();
+        if (transfer) {
+          if ((local && (local.logisticsOwner && local.logisticsOwner !== 'OWN' ||
+              local.status !== (['OUT', 'ARRIVED'].includes(j.stage) ? 'OUT_FOR_DELIVERY' : 'READY'))) ||
+              (ext && (ext.status !== (['PICKED', 'OUT', 'ARRIVED'].includes(j.stage) ?
+                statuses.DISPATCHED : statuses.READY_TO_PICKUP) || !!ext.logisticsChannel !== !!j.logistics))) throw conflict();
+          const events = ext && j.logistics ? await this.logistics.events(ext, session) : [];
+          checkHandover(j, events, input.handoverConfirmed);
+        } else if ((ext && ext.status !== statuses.READY_TO_PICKUP) ||
+            (local && (cfg.mode !== 'OWN' || local.status !== 'READY'))) throw conflict();
         if(ext?.exclusiveUntil&&!j.driver&&!exclusiveWindow(String(restaurantId),ext.merchantId,ext.placedAt))
           throw new ConflictException('Exclusividade pendente. Confira a autorização para a frota própria.');
         if (action === 'ACCEPT' ? merchant || j.stage !== 'FREE' : !merchant) throw new ForbiddenException();
@@ -717,45 +806,66 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           { $inc: { logisticsRevision: 1 } },
           { session, timestamps: false },
         );
+        if (j.driver) delete j.manual;
         if (merchant && input.manual != null) j.manual = input.manual;
         if (action === 'RELEASE') {
           if (j.stage !== 'WAITING') throw conflict();
           j.stage = 'FREE';
         } else {
-          if (!['WAITING', 'FREE', 'ASSIGNED'].includes(j.stage)) throw conflict();
-          if(j.logistics&&j.driver){
+          if (!transfer && !['WAITING', 'FREE', 'ASSIGNED'].includes(j.stage)) throw conflict();
+          if(!transfer && j.logistics && j.driver){
             if(ext)this.logisticsApi.recordDuplicateBlocked?.(ext.orderId);
-            throw new ConflictException('Atribuição Logistics registrada; não reatribua no iFood.');
+            throw new ConflictException('Atribuição Logistics registrada. Use Trocar motoboy para transferir a corrida no Menu Flow.');
           }
           const driver = id(merchant ? (input.driver ?? '') : actor.sub);
           if (j.driver?.equals(driver)) throw conflict();
           const member = { _id: driver, ...memberOf(restaurantId), ...courier, active: true, courierAvailable: true };
           const user = await this.users
             .findOne(member)
-            .select('name +courier +courierJobs')
+            .select('name phone +courier +courierJobs')
             .session(session)
             .lean();
           const p = user?.courier;
           if (!p || !user || (user.courierJobs?.length ?? 0) >= p.limit)
             throw new ConflictException('Entregador indisponível ou no limite de entregas.');
-          const price = j.test?0:payout(p, j.fee, j.neighborhood, j.manual);
+          if (user.courierJobs?.some(job => String(job) === String(j._id))) throw conflict();
+          if (transfer && j.logistics?.step === 0) {
+            const { error } = logisticsDriver(user);
+            if (error) throw new ConflictException(error);
+          }
+          const price = replacementRate(j, p, j.manual);
           requirePrice(price);
+          const daily = !j.test && ['DAILY', 'MIXED'].includes(p.pay) ? p.daily : 0;
+          if (transfer && ((input.expectedPrice != null && price !== input.expectedPrice) ||
+              (input.expectedDaily != null && daily !== input.expectedDaily) ||
+              (!j.test && input.manual != null && p.pay !== 'MANUAL')))
+            throw new ConflictException('O repasse mudou. Feche e reabra a troca para conferir os valores.');
+          const previousDeadline = j.delayAt;
           if (j.driver) {
             previous = j.driver;
+            if (j.issue) j.reportedBy ??= j.driverName;
+            if (j.logistics?.step) {
+              j.ifoodDriverName ??= j.driverName;
+              j.ifoodDriverId ??= previous;
+            }
+            details = { previous: String(previous), previousName: j.driverName, next: String(driver),
+              nextName: user.name, localOnly: !!j.logistics?.step, message: message || 'Troca antes da retirada' };
             await this.releaseSeat(j, session);
           }
-          await this.users.updateOne(member, { $addToSet: { courierJobs: j._id } }, { session });
+          const reserved = await this.users.updateOne(member, { $addToSet: { courierJobs: j._id } }, { session });
+          if (!reserved.modifiedCount) throw conflict();
           Object.assign(j, {
             driver,
             driverName: user.name,
-            stage: 'ASSIGNED',
-            assigned: new Date(),
+            stage: transfer ? from : 'ASSIGNED',
+            assigned: transfer ? j.assigned ?? new Date() : new Date(),
             price,
             pay: p.pay,
-            daily: !j.test&&['DAILY', 'MIXED'].includes(p.pay) ? p.daily : 0,
-            delayAt: new Date(Date.now() + cfg.delayMinutes * 60000),
+            daily,
+            ...(!j.late && { delayAt: transfer && previousDeadline ? previousDeadline :
+              new Date((transfer && j.assigned ? +j.assigned : Date.now()) + cfg.delayMinutes * 60000) }),
           });
-          if(j.logistics){
+          if(j.logistics && !transfer){
             // Persist the assignment claim in the same transaction as the seat.
             const events=await this.logistics.events(ext!,session);
             if(officialTerminal(events)||events.some(e=>Object.values(confirmations).includes(e.code)))
@@ -765,12 +875,6 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         }
       } else {
         if (merchant || String(j.driver) !== actor.sub || !active(j)) throw new ForbiddenException();
-        if (action === 'ISSUE' && input.message?.trim()) {
-          if (j.issue === input.message.trim()) throw conflict();
-          j.issue = input.message.trim();
-          await this.save(j, from, actor.sub, session, 'ISSUE');
-          return {};
-        }
         if(j.logistics){
           const operation=nextOperation(j.logistics,action);
           if(!operation||!ext)throw new ConflictException('Aguarde a confirmação oficial ou atualize a entrega.');
@@ -810,9 +914,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           else await this.finish(j, store, actor.sub, session);
         } else throw conflict();
       }
-      if (j.stage !== 'DONE') await this.save(j, from, actor.sub, session, action, previous);
+      if (j.stage !== 'DONE') await this.save(j, from, actor.sub, session, action, previous, details);
       if (ext) {
         await this.external.updateOne(filter, { $set: { courierStage: j.stage } }, { session });
+        if (transfer) return {};
         if(j.logistics){
           if(j.logistics.pending)return {logistics:{order:ext,nonce:j.logistics.pending.nonce}};
           return {};
@@ -820,7 +925,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         if (j.stage === 'PICKED') return { dispatch: ext };
       }
       if (local) {
-        if (j.stage === 'OUT' || j.stage === 'DONE') {
+        if (!transfer && (j.stage === 'OUT' || j.stage === 'DONE')) {
           await this.orderService.updateStatus(
             actor.restaurantId,
             key,
@@ -833,7 +938,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
           );
         }
         await this.orders.updateOne(filter, { $set: { courierStage: j.stage }, $inc: { __v: 1 } }, { session });
-        return { announce: true };
+        return { announce: !transfer };
       }
       return {};
     });
@@ -873,6 +978,10 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
     if(receipt){
       state.step++;delete state.pending;delete state.retryAt;delete job.error;
       job.stage=stageAfter(state.step);changed=true;
+      if (state.step === 1) {
+        job.ifoodDriverName = job.driverName;
+        job.ifoodDriverId = job.driver;
+      }
       if(state.step===4)job.picked=receipt.at;
     }
     // The separate Logistics webhook is also an official source for dispatch
@@ -931,12 +1040,9 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       if(action==='assignDriver'){
         const driver=await this.users.findOne({...courier,_id:job.driver,...memberOf(job.restaurantId),active:true})
           .select({name:1,phone:1,courier:1}).lean();
-        const phone=[driver?.courier?.whatsapp,driver?.phone].map(v=>String(v??'').replace(/\D/g,'')).find(v=>/^\d{10,13}$/.test(v));
-        if(!driver?.name?.trim()||!driver.courier||!phone)throw new ConflictException('Confira nome e telefone do entregador.');
-        // This module uses motorcycle couriers; reject other known vehicles.
-        const vehicle=String(driver.courier.vehicle||'').trim().toLowerCase();
-        if(vehicle&&!['moto','motocicleta','motorcycle','motorbike','motoboy'].includes(vehicle))throw new ConflictException('Configure o veículo do entregador como moto.');
-        payload={workerName:driver.name,workerPhone:phone,workerVehicleType:'MOTORCYCLE'};
+        const assignment = logisticsDriver(driver);
+        if (assignment.error) throw new ConflictException(assignment.error);
+        payload = assignment.payload;
       }else if(action==='verifyDeliveryCode')payload={code};
       if(!await this.external.exists({_id:ext._id,restaurantId:ext.restaurantId,merchantId:ext.merchantId,
         logisticsChannel:job.logistics.mode,status:{$nin:[statuses.CANCELLED,statuses.CONCLUDED]}}))throw new ConflictException('Pedido encerrado ou alterado.');
@@ -967,6 +1073,7 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       const rejected=!alreadyVerified&&(invalidCode||!sent||status!==undefined&&[400,401,403,404,412,422,429].includes(status));
       const delay=status===429&&e instanceof LogisticsHttpError?Math.max(e.retryMs,1000):invalidCode||status===422?30000:5000;
       const msg=invalidCode?'Código de entrega incorreto. Confira com o cliente e tente novamente.':
+        action==='assignDriver'&&sent&&status===409?'Conflito na atribuição (HTTP 409). Confira o entregador no Gestor do iFood e aguarde o evento oficial.':
         alreadyVerified?'Código já validado pelo iFood. Aguardando confirmação da conclusão.':
         status===429?'Limite de tentativas atingido. Aguarde o prazo indicado.':
         rejected?(status?'O iFood não autorizou esta etapa. Confira o pedido com a loja.':e instanceof ConflictException?e.message:'Falha de comunicação com o iFood. Tente novamente em instantes.'):
@@ -1168,18 +1275,19 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
         if (e.merchant) await this.notices.notifyCourierEvent(rid, [], true, e.text, String(e._id));
         if (
           e.users.length &&
-          ['FREE', 'ASSIGN', 'PAID', 'CANCELLED', 'REPLACED'].some((a) => e.action.startsWith(a) || e.to === a)
+          ['FREE', 'ASSIGN', 'REASSIGN', 'RESOLVE_ISSUE', 'PAID', 'CANCELLED', 'REPLACED'].some((a) => e.action.startsWith(a) || e.to === a)
         ) {
           const offer = e.to === 'FREE';
           const current =
-            offer || e.action === 'ASSIGN'
+            offer || ['ASSIGN', 'REASSIGN', 'RESOLVE_ISSUE', 'REPLACED'].includes(e.action)
               ? await this.jobs.findOne({ _id: e.target, restaurantId: e.restaurantId })
               : undefined;
           if (
             offer
               ? current?.stage === 'FREE'
-              : e.action !== 'ASSIGN' ||
-                (current?.stage === 'ASSIGNED' && e.users.includes(String(current.driver)))
+              : e.action === 'REPLACED' ? !e.users.includes(String(current?.driver))
+              : !['ASSIGN', 'REASSIGN', 'RESOLVE_ISSUE'].includes(e.action) ||
+                (current && active(current) && e.users.includes(String(current.driver)))
           ) {
             await this.notices.notifyCourierEvent(rid, e.users, false, e.text, String(e._id), offer);
           }
@@ -1370,6 +1478,8 @@ export class CourierService implements OnModuleInit, OnModuleDestroy {
       closed: j.closed,
       late: j.late,
       issue: j.issue,
+      issueAt: j.issueAt,
+      ...(!self && { reportedBy: j.reportedBy, handover: deliverySummary(j, true) }),
       code: j.code,
       error: self && j.error?.includes('HTTP ') ? 'A loja precisa conferir esta etapa com o iFood.' : j.error,
       price: j.test?0:j.price ?? (me?.courier ? payout(me.courier, j.fee, j.neighborhood, j.manual) : j.manual),

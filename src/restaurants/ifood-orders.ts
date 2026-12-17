@@ -291,7 +291,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
       const release=job?.stage==='WAITING'&&logisticsOwnerValue==='OWN'&&order.status===statuses.READY_TO_PICKUP&&!waiting
         ? {id:String(_id),version:job.version}:undefined;
       const logisticsTrial=!!order.logisticsChannel||(order.orderType==='DELIVERY'&&order.deliveredBy==='MERCHANT'&&windows.some(w=>inTrialWindow(order.placedAt,w)));
-      return { ...order, identity, homologation, logisticsTrial, logisticsOwner:logisticsOwnerValue, driverName:job?.driverName, courierStage:job?.stage??order.courierStage, deliveryError:job?.error, release, manageable, waiting, actions: manageable && !waiting
+      return { ...order, identity, homologation, logisticsTrial, logisticsOwner:logisticsOwnerValue, courierJobId:job ? String(_id) : undefined, driverName:job?.driverName, courierStage:job?.stage??order.courierStage, deliveryError:job?.error, release, manageable, waiting, actions: manageable && !waiting
         ? allowedActions({ ...order, merchantId, acceptedInMenuFlow, rappidexDeliveryId, rappidexSyncAfter,logisticsTrial })
           .filter(action=>action!=='dispatch'||logisticsOwnerValue==='MANUAL') : [] };
     });
@@ -405,7 +405,8 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
 
   private async reasons(path: string) {
     try {
-      return cancellationReasons(await (await this.call(path + '/cancellationReasons')).json());
+      const response = await this.call(path + '/cancellationReasons');
+      return response.status === 204 ? [] : cancellationReasons(await response.json());
     } catch { throw new BadGatewayException('Não foi possível consultar os motivos de cancelamento no iFood.'); }
   }
 

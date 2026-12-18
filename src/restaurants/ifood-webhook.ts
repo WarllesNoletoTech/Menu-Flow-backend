@@ -38,6 +38,9 @@ IfoodWebhookEventSchema.index({ merchantId: 1, eventId: 1 }, { unique: true });
 IfoodWebhookEventSchema.index({ nextAttemptAt: 1 }, { sparse: true });
 IfoodWebhookEventSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
+// How long an exhausted webhook event may keep being reopened for reprocessing.
+const REOPEN_WINDOW_MS = 6 * 3600000;
+
 @Injectable()
 export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(IfoodWebhook.name);
@@ -186,7 +189,15 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
     try {
       // Reopen exhausted work in small batches, including records left by
       // previous versions. Keep dead letters identifiable between attempts.
-      const overdue=await this.events.find({nextAttemptAt:null,failedAt:{$lte:new Date(Date.now()-900000)}})
+      // Only recent work is reopened. An event that cannot be projected (an order
+      // placed before activation, one the order API no longer returns, ...) used to
+      // be reopened every 15 minutes forever, because reopening also cleared its
+      // expiry. That kept hitting the iFood order API and could trigger rate
+      // limits shared with the delivery calls. Older records now age out through
+      // the existing 7-day TTL.
+      const recent=new Date(Date.now()-REOPEN_WINDOW_MS);
+      const overdue=await this.events.find({nextAttemptAt:null,failedAt:{$lte:new Date(Date.now()-900000)},
+        $or:[{receivedAt:{$gte:recent}},{receivedAt:null,eventAt:{$gte:recent}}]})
         .select('_id').limit(10).lean();
       if(overdue.length)await this.events.updateMany({_id:{$in:overdue.map(e=>e._id)},nextAttemptAt:null,failedAt:{$exists:true}},
         {$set:{nextAttemptAt:new Date(),attempts:0},$unset:{expiresAt:1}});

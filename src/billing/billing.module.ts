@@ -1,3 +1,4 @@
+import { WeeklyFee, WeeklyFeeSchema } from '../development-fee/weekly-fee.schema';
 import { Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
 import { AuthModule } from "../auth/auth.module";
@@ -41,6 +42,7 @@ import { PublicBillingController } from "./public-billing.controller";
   imports: [
     AuthModule,
     MongooseModule.forFeature([
+      { name: WeeklyFee.name, schema: WeeklyFeeSchema },
       { name: BillingPlan.name, schema: BillingPlanSchema },
       { name: BillingInvoice.name, schema: BillingInvoiceSchema },
       { name: BillingReport.name, schema: BillingReportSchema },

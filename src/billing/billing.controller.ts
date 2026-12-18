@@ -174,6 +174,13 @@ export class BillingController {
     res.send(out.pdf);
   }
 
+  @Get("me/overdue")
+  @Header("Cache-Control", "no-store, private")
+  @Roles(Role.RESTAURANT_ADMIN)
+  overdue(@Req() r: { user: { restaurantId: string } }) {
+    return this.billing.overdueCharges(r.user.restaurantId);
+  }
+
   @Get("me")
   @Header("Cache-Control", "no-store, private")
   @Roles(Role.RESTAURANT_ADMIN)

@@ -1,3 +1,4 @@
+import { WeeklyFee } from '../development-fee/weekly-fee.schema';
 import {
   BadRequestException,
   ConflictException,
@@ -85,6 +86,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     private metrics: OrderMetricsService,
     @InjectModel(User.name) private users: Model<User>,
     private config: ConfigService,
+    @InjectModel(WeeklyFee.name) private weeklyFees: Model<WeeklyFee>,
   ) {}
 
   onModuleInit() {
@@ -1598,6 +1600,29 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     ]);
     return { period, salesMetrics, estimate, invoices, paymentSettings };
   }
+  async overdueCharges(restaurantId: string) {
+    const rid = this.objectId(restaurantId);
+    const now = new Date();
+    const scope = { restaurantId: rid, paidAt: null, amountCents: { $gt: 0 } };
+    const [monthly, weekly] = await Promise.all([
+      this.invoices.find({
+        ...scope, status: { $in: [BillingInvoiceStatus.OPEN, BillingInvoiceStatus.OVERDUE] },
+        dueDate: { $lt: now },
+      }).select("period dueDate amountCents").lean(),
+      this.weeklyFees.find({ ...scope, end: { $lte: now }, due: { $lt: now } })
+        .select("week due amountCents").lean(),
+    ]);
+    const charges = [
+      ...monthly.map(row => ({ id: String(row._id), kind: "monthly", period: row.period,
+        due: row.dueDate!, amountCents: row.amountCents })),
+      ...weekly.map(row => ({ id: String(row._id), kind: "weekly", period: row.week,
+        due: row.due, amountCents: row.amountCents })),
+    ].sort((a,b) => a.due.getTime() - b.due.getTime() || a.id.localeCompare(b.id));
+    const payment = charges.length ? await this.settings.findOne({ key: "global" })
+      .select("pixReceiverName pixKey -_id").lean() : null;
+    return { restaurantId, charges, payment };
+  }
+
   async merchantDashboard(restaurantId: string) {
     const rid = this.objectId(restaurantId);
     const restaurant = await this.restaurants

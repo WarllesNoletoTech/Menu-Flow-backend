@@ -24,3 +24,17 @@ test('overdue notice scopes both sources to the authenticated shop and excludes 
   assert.deepEqual(await service.overdueCharges(restaurantId),{restaurantId,charges:[],payment:null});
   await assert.rejects(service.overdueCharges('invalid'));
 });
+
+test('monthly balances use all unpaid months, not just the most recent invoice',async()=>{
+  const service=Object.create(BillingService.prototype);
+  const restaurantId=new Types.ObjectId();
+  service.invoices={aggregate:async pipeline=>{
+    assert.deepEqual(pipeline[0].$match.status.$in,['OPEN','OVERDUE']);
+    assert.equal(pipeline[0].$match.paidAt,null);
+    assert.equal(pipeline[0].$match.amountCents.$gt,0);
+    assert.equal(pipeline[0].$match.period,undefined);
+    assert.equal(pipeline[1].$group._id,'$restaurantId');
+    return [{_id:restaurantId,pending:1,overdue:1,amountCents:4990,overdueCents:4990}];
+  }};
+  assert.deepEqual(await service.monthlyBalances(),[{restaurantId:String(restaurantId),pending:1,overdue:1,amountCents:4990,overdueCents:4990}]);
+});

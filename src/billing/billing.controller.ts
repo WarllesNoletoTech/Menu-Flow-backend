@@ -109,8 +109,12 @@ export class BillingController {
     @Query("limit") l = "20",
     @Query("status") s?: string,
     @Query("period") period?: string,
+    @Query("restaurantId") restaurantId?: string,
   ) {
-    return this.billing.listInvoices(+p, Math.min(100, +l), s, period);
+    return this.billing.listInvoices(+p, Math.min(100, +l), s, period, restaurantId);
+  }
+  @Get("monthly-balances") @Roles(Role.SUPER_ADMIN) monthlyBalances() {
+    return this.billing.monthlyBalances();
   }
   @Get("invoices/:id") @Roles(Role.SUPER_ADMIN) invoice(
     @Param("id") id: string,

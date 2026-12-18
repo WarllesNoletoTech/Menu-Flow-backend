@@ -1014,7 +1014,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     }
     return { period, billingModel: "REVENUE_TIERS_V1", results };
   }
-  async listInvoices(page = 1, limit = 20, status?: string, period?: string) {
+  async listInvoices(page = 1, limit = 20, status?: string, period?: string, restaurantId?: string) {
     if (period !== undefined && (typeof period !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(period))) {
       throw new BadRequestException("Competência deve usar YYYY-MM.");
     }
@@ -1025,7 +1025,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       { status: BillingInvoiceStatus.OPEN, dueDate: { $lt: new Date() } },
       { $set: { status: BillingInvoiceStatus.OVERDUE } },
     );
-    const filter = { ...(status && { status }), ...(period && { period }) };
+    const scope = { ...(period && { period }), ...(restaurantId && { restaurantId: this.objectId(restaurantId) }) };
+    const filter = { ...scope, ...(status && { status }) };
     const [items, total, summary] = await Promise.all([
       this.invoices
         .find(filter)
@@ -1036,17 +1037,28 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         .limit(limit)
         .lean(),
       this.invoices.countDocuments(filter),
-      period ? this.invoices.aggregate<{ _id: BillingInvoiceStatus; count: number; amountCents: number }>([
-        { $match: { period } },
+      this.invoices.aggregate<{ _id: BillingInvoiceStatus; count: number; amountCents: number }>([
+        { $match: scope },
         { $group: { _id: "$status", count: { $sum: 1 }, amountCents: { $sum: "$amountCents" } } },
-      ]) : undefined,
+      ]),
     ]);
     return {
       items,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
-      ...(summary && { summary: summary.map(({ _id, ...value }) => ({ status: _id, ...value })) }),
+      summary: summary.map(({ _id, ...value }) => ({ status: _id, ...value })),
     };
   }
+  /** All unpaid positive monthly invoices, irrespective of billing cycle. */
+  async monthlyBalances() {
+    const now = new Date();
+    const overdue = { $and: [{ $eq: [{ $type: "$dueDate" }, "date"] }, { $lt: ["$dueDate", now] }] };
+    const rows = await this.invoices.aggregate<{ _id: Types.ObjectId; pending: number; overdue: number; amountCents: number; overdueCents: number }>([
+      { $match: { status: { $in: [BillingInvoiceStatus.OPEN, BillingInvoiceStatus.OVERDUE] }, paidAt: null, amountCents: { $gt: 0 } } },
+      { $group: { _id: "$restaurantId", pending: { $sum: 1 }, overdue: { $sum: { $cond: [overdue, 1, 0] } }, amountCents: { $sum: "$amountCents" }, overdueCents: { $sum: { $cond: [overdue, "$amountCents", 0] } } } },
+    ]);
+    return rows.map(({ _id, ...balance }) => ({ restaurantId: String(_id), ...balance }));
+  }
+
   async invoice(id: string) {
     const value = await this.invoices
       .findById(id)

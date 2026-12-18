@@ -158,4 +158,15 @@ test('MongoDB separa a taxa em vendas concluídas, mensalidade, pagamentos e can
     { status: 'OPEN', count: 1, amountCents: 6990 },
     { status: 'PAID', count: 1, amountCents: 4990 },
   ]);
+  // A paid most-recent competence must not hide a previous unpaid one.
+  await model(BillingInvoice).collection.insertOne({ restaurantId, period: '2026-07', amountCents: 4990, status: 'OPEN', dueDate: new Date(Date.now() - 86400000) });
+  const history = await billing.listInvoices(1, 20, undefined, undefined, String(restaurantId));
+  assert.equal(history.pagination.total, 3);
+  assert.equal(history.items.find(invoice => invoice.period === '2026-07').status, 'OVERDUE');
+  assert.equal(history.summary.find(row => row.status === 'OVERDUE').amountCents, 4990);
+  const balance = (await billing.monthlyBalances()).find(row => row.restaurantId === String(restaurantId));
+  assert.deepEqual(balance,{restaurantId:String(restaurantId),pending:1,overdue:1,amountCents:4990,overdueCents:4990});
+  const notice = await billing.overdueCharges(String(restaurantId));
+  assert.ok(notice.charges.some(charge => charge.kind === 'monthly' && charge.period === '2026-07'));
+
 });

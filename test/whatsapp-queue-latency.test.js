@@ -135,6 +135,75 @@ test('no-progress heads finish the cohort and do not keep the tenant lease alive
   assert.equal(f.connections.rows[0].leaseOwner, undefined);
 });
 
+test('a freed tenant slot leaves active conversations alone until an arrival or a periodic tick', async () => {
+  const f = fixture();
+  let refills = 0;
+  f.service.activeTenantRefills.set(rid, () => { refills++; });
+  await f.service.tick(false, false);
+  assert.equal(refills, 0);
+  await f.service.tick(false);
+  assert.equal(refills, 1);
+});
+
+test('inbox processing repairs a missing timestamp and skips the repair on normal delivery', async () => {
+  const f = fixture(2);
+  const stale = f.incoming(0);
+  f.incoming(1);
+  delete f.conversations.rows[0].lastIncomingAt;
+  const repair = f.conversations.findOneAndUpdate.bind(f.conversations);
+  const repaired = [];
+  f.conversations.findOneAndUpdate = (filter, update, options) => {
+    if (update.$max?.lastIncomingAt) repaired.push(String(filter._id));
+    return repair(filter, update, options);
+  };
+
+  await f.service.tick();
+
+  assert.deepEqual(repaired, [oid(1)]);
+  assert.equal(+f.conversations.rows[0].lastIncomingAt, +stale.sentAt);
+  assert.equal(f.sent.length, 2);
+});
+
+test('plain text is fenced once at send time and a takeover after the claim stops delivery', async () => {
+  const f = fixture();
+  f.incoming();
+  const canSend = f.service.canSend.bind(f.service);
+  let checks = 0;
+  f.service.canSend = (...args) => { checks++; return canSend(...args); };
+  const update = f.messages.updateOne.bind(f.messages);
+  f.messages.updateOne = async (filter, change, options) => {
+    const result = await update(filter, change, options);
+    if (result.modifiedCount && change.$set?.status === 'sending') {
+      await f.conversations.updateOne({ _id: oid(1), restaurantId: rid },
+        { $set: { human: true }, $inc: { automationRevision: 1 } });
+    }
+    return result;
+  };
+
+  await f.service.tick();
+
+  assert.equal(checks, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.messages.rows.find(row => row.direction === 'OUT').status, 'cancelled');
+});
+
+test('a simple reply sent as the only pending message skips the empty conversation query', async () => {
+  const f = fixture();
+  f.incoming();
+  const aggregate = f.messages.aggregate.bind(f.messages);
+  let reads = 0;
+  f.messages.aggregate = pipeline => {
+    if (pipeline.some(stage => stage.$facet)) reads++;
+    return aggregate(pipeline);
+  };
+
+  await f.service.tick();
+
+  assert.equal(f.sent.length, 1);
+  assert.equal(reads, 2);
+  assert.ok(f.messages.rows.every(row => ['sent', 'received'].includes(row.status)));
+});
+
 test('manual takeover replies ahead of an interrupted input with future retry, without replaying AI', async () => {
   const f = fixture();
   const input = f.incoming(0, { turnStartedAt: new Date(), turnRetryAt: new Date(Date.now() + 60000),

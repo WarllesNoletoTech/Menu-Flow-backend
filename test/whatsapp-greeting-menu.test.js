@@ -21,7 +21,16 @@ function fixture(opts={}){
  const chain=v=>({select(){return this},lean:async()=>v?structuredClone(v):v});
  const messages={exists:async(q)=>rows.some(r=>matches(r,q)),findOne(q){return chain(rows.find(r=>matches(r,q)));},updateOne:async(q,u,o)=>{let r=rows.find(x=>matches(x,q));if(!r&&o?.upsert){r={_id:'child'+(++id),...u.$setOnInsert};rows.push(r);return {modifiedCount:0,upsertedCount:1};}if(!r)return {modifiedCount:0};Object.assign(r,u.$set);return {modifiedCount:1};}};
  const connection={_id:'connection',restaurantId:rid,phoneNumberId:phone,enabled:true,greetingMenuType:'document',greetingMenuUrl:url,encryptedToken:encryptToken('token','1'.repeat(64)),...opts.connection};
- const service=new WhatsappService({updateOne:async()=>({modifiedCount:1})},{findOne:()=>chain(c),updateOne:async()=>({modifiedCount:1})},messages,{findById:()=>chain({name:'Loja',slug:'loja',open:true,blocked:false})},{findOne:()=>chain({openingHours:[]})},{expectsNumber:async()=>false,expectsConfirmation:async()=>false,respond:async()=>opts.aiReply||null});
+ const conversations={
+  findOne:()=>chain(c),
+  findOneAndUpdate(filter,update){
+   if(!matches(c,filter))return chain(null);
+   if(!c.lastIncomingAt||c.lastIncomingAt<update.$max.lastIncomingAt)c.lastIncomingAt=update.$max.lastIncomingAt;
+   return chain(c);
+  },
+  updateOne:async()=>({modifiedCount:1}),
+ };
+ const service=new WhatsappService({updateOne:async()=>({modifiedCount:1})},conversations,messages,{findById:()=>chain({name:'Loja',slug:'loja',open:true,blocked:false})},{findOne:()=>chain({openingHours:[]})},{expectsNumber:async()=>false,expectsConfirmation:async()=>false,respond:async()=>opts.aiReply||null});
  service.graph=async(_p,_token,body)=>{calls.push(body);if(opts.failMedia&&body.type!=='text')throw new BadRequestException('Mídia indisponível');if(opts.failText&&body.type==='text')throw new BadRequestException('Texto indisponível');return {messages:[{id:'meta'+calls.length}]};};
  return {service,connection,rows,calls,parent,run:r=>service.process(connection,structuredClone(r))};
 }

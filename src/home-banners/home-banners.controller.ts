@@ -55,7 +55,7 @@ function uploadBody<T extends CreateHomeBannerDto | UpdateHomeBannerDto>(raw: st
 @Controller('admin/home-banners') @UseGuards(JwtGuard, RolesGuard) @Roles(Role.SUPER_ADMIN)
 export class HomeBannersController {
   constructor(private readonly service: HomeBannersService) {}
-  @Get() list(): Promise<Array<Record<string, unknown>>> { return this.service.adminList(); }
+  @Get() list() { return this.service.adminList(); }
   @Post('upload') @UseInterceptors(imageUpload()) createUpload(@Body('payload') payload: string, @UploadedFiles() files: BannerFiles, @Req() request: { user: { sub: string } }) { return this.service.create(uploadBody(payload, files, CreateHomeBannerDto, true), request.user.sub); }
   @Patch(':id/upload') @UseInterceptors(imageUpload()) updateUpload(@Param('id') id: string, @Body('payload') payload: string, @UploadedFiles() files: BannerFiles, @Req() request: { user: { sub: string } }) { return this.service.update(id, uploadBody(payload, files, UpdateHomeBannerDto, false), request.user.sub); }
   @Post() create(@Body() body: CreateHomeBannerDto, @Req() request: { user: { sub: string } }) { return this.service.create(body, request.user.sub); }

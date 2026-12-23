@@ -149,7 +149,7 @@ export class CatalogService {
     const effectivePromotionalPrice = normalized.promotionalPrice === null
       ? undefined
       : normalized.promotionalPrice ?? existing.promotionalPrice;
-    if (effectivePromotionalPrice !== undefined && effectivePromotionalPrice > effectivePrice) {
+    if (effectivePromotionalPrice != null && effectivePromotionalPrice > effectivePrice) {
       throw new BadRequestException('O preço promocional não pode superar o preço normal.');
     }
 
@@ -254,7 +254,7 @@ export class CatalogService {
     const ids = items.map((item) => item.id);
 
     const objectIds = ids.map((id) => new Types.ObjectId(id));
-    const owned = await model.countDocuments({ _id: { $in: objectIds }, restaurantId: rid });
+    const owned = await model.collection.countDocuments({ _id: { $in: objectIds }, restaurantId: rid });
     if (owned !== ids.length) throw new NotFoundException('Um ou mais itens não pertencem ao estabelecimento.');
 
     await this.bulkOrder(model, rid, items);

@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, QueryFilter } from 'mongoose';
 import { Role } from '../common/roles';
 import { IFOOD_UUID, Restaurant } from '../common/schemas';
 import { IfoodOrders, pdvConfigured } from '../restaurants/ifood-orders';
@@ -148,7 +148,7 @@ export class ManagementAccess {
       );
     }
   }
-  private filter(app: string) {
+  private filter(app: string): QueryFilter<Restaurant> {
     return app === 'pdv'
       ? { ifoodPdvSince: { $type: 'date' } }
       : {

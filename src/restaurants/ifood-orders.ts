@@ -4,7 +4,7 @@ import { sharedIfoodApplication } from './ifood-application-mode';
 import { coordinatesMap } from '../common/delivery-map';
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, NotFoundException, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectModel, Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Model, QueryFilter, Types } from 'mongoose';
 import { zonedDateRange, type ZonedRange } from '../common/date-range';
 import { OrdersGateway } from '../orders/orders.gateway';
 import { allowedActions, cancellationReasons, IfoodActionDto, statuses } from './ifood-actions';
@@ -493,7 +493,7 @@ export class IfoodOrders implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     try {
       const now = new Date();
-      const eligible = { blocked: false, ifoodPdvSince: { $type: 'date' }, ifoodWidgetMerchantId: { $type: 'string' },
+      const eligible: QueryFilter<Restaurant> = { blocked: false, ifoodPdvSince: { $type: 'date' }, ifoodWidgetMerchantId: { $type: 'string' },
         $or: [{ ifoodPollAfter: null }, { ifoodPollAfter: { $lte: now } }] };
       const candidates = await this.stores.find(eligible).select('ifoodWidgetMerchantId ifoodPdvSince').lean();
       for (let start = 0; start < candidates.length; start += 100) {

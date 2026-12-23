@@ -30,6 +30,9 @@ class AiTurnSupersededError extends Error {
   constructor(){super('Turno automático invalidado; estado preservado.');this.name='AiTurnSupersededError';}
 }
 
+type QueueMessage = WhatsappMessage & { _id: Types.ObjectId; aiTurnOwner?: string };
+type QueueHeads = Record<'oldest' | 'urgentInput' | 'urgentReply' | 'manual' | 'outgoing', QueueMessage[]>;
+
 @Injectable()
 export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(WhatsappService.name);
@@ -333,7 +336,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (typeof text !== 'string') continue;
         let c;
         const filter = { restaurantId: connection.restaurantId, phoneNumberId, customerPhone: message.from };
-        try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }); }
+        try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, returnDocument: 'after' }); }
         catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter); }
         if (!c) throw new ServiceUnavailableException();
         const command=normalize(text).replace(/[!?.,]+$/g,'').trim();
@@ -374,7 +377,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const text = echo.type === 'text' && typeof echo.text?.body === 'string' ? echo.text.body : '[Mensagem enviada pelo WhatsApp Business]';
       const filter = { restaurantId: connection.restaurantId, phoneNumberId: connection.phoneNumberId, customerPhone: echo.to };
       let c;
-      try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }).select('+automationRevision').lean(); }
+      try { c = await this.conversations.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, returnDocument: 'after' }).select('+automationRevision').lean(); }
       catch (error: any) { if (error.code !== 11000) throw error; c = await this.conversations.findOne(filter).select('+automationRevision').lean(); }
       if (!c) continue;
       const key = `echo:${connection.phoneNumberId}:${echo.id}`;
@@ -455,7 +458,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private async processTenant(rid:Types.ObjectId,sweep:boolean):Promise<boolean|undefined>{
     const owner=randomUUID();
     let deadline=Date.now()+queueLeaseMs;
-    const storedConnection=await this.connections.findOneAndUpdate({restaurantId:rid,phoneNumberId:{$exists:true},verifiedAt:{$exists:true},$or:[{leaseUntil:{$lte:new Date()}},{leaseUntil:{$exists:false}}]},{$set:{leaseUntil:new Date(deadline),leaseOwner:owner}},{new:true}).select('+encryptedToken').lean();
+    const storedConnection=await this.connections.findOneAndUpdate({restaurantId:rid,phoneNumberId:{$exists:true},verifiedAt:{$exists:true},$or:[{leaseUntil:{$lte:new Date()}},{leaseUntil:{$exists:false}}]},{$set:{leaseUntil:new Date(deadline),leaseOwner:owner}},{returnDocument:'after'}).select('+encryptedToken').lean();
     if(!storedConnection)return;
     const connection:any={...storedConnection};
     let lost=false,renewing=false;
@@ -556,20 +559,29 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async processConversation(connection:any,cid:Types.ObjectId,leaseValid:()=>boolean=()=>true){
     const scope={restaurantId:connection.restaurantId,conversationId:cid,status:'pending'};
-    const select='+mediaId +batchMemberKeys +batchedInto +greetingMenu +greetingMenus +greetingMenuParentKey +turnStartedAt +turnReply +turnRetryAt +turnAttempts +sendAttempts +controlIntent +sourceAutomationRevision +sourceReceivedAt +acceptedTextParts';
-    const oldest=await this.messages.findOne(scope).select(select).sort({createdAt:1,_id:1}).lean();
+    // Read the priority heads together, using the conversation's pending index.
+    // Each branch returns at most one row and shares the same ordering.
+    const [heads] = await this.messages.aggregate<QueueHeads>([
+      { $match: scope },
+      { $sort: { createdAt: 1, _id: 1 } },
+      { $facet: {
+        oldest: [{ $limit: 1 }],
+        urgentInput: [{ $match: { direction: 'IN', controlIntent: { $in: ['stop', 'handoff', 'forget'] } } }, { $limit: 1 }],
+        urgentReply: [{ $match: { direction: 'OUT', controlReply: { $in: ['stop', 'handoff'] } } }, { $limit: 1 }],
+        manual: [{ $match: { direction: 'OUT', source: 'MANUAL' } }, { $limit: 1 }],
+        outgoing: [{ $match: { direction: 'OUT' } }, { $limit: 1 }],
+      } },
+    ]);
+    const oldest = heads?.oldest[0];
     if(!oldest)return;
     // An interrupted input must finish its journal/control effects first. Otherwise send queued
     // replies before interpreting later inbound messages, even if those arrived during the AI call.
     const control=oldest.direction==='IN'&&(oldest.controlIntent||(wantsHuman(oldest.text)&&!choiceNumbers(oldest.text))||['sair','parar','stop','menu','inicio'].includes(normalize(oldest.text).replace(/[!?.,]+$/g,'').trim())||privacyCommand(oldest.text)==='FORGET');
-    const urgent=await this.messages.findOne({...scope,direction:'IN',controlIntent:{$in:['stop','handoff','forget']}}).select(select).sort({createdAt:1,_id:1}).lean();
-    const urgentReply=await this.messages.findOne({...scope,direction:'OUT',controlReply:{$in:['stop','handoff']}}).select(select).sort({createdAt:1,_id:1}).lean();
     // An operator takeover may reply while an interrupted input waits for recovery.
     // Keep manual FIFO and its own provider backoff; revocations still take precedence.
-    const manual=!urgent&&!urgentReply&&!control&&oldest.source!=='MANUAL'?
-      await this.messages.findOne({...scope,direction:'OUT',source:'MANUAL'}).select(select).sort({createdAt:1,_id:1}).lean():null;
-    const message:any=urgent||urgentReply||manual||(oldest.direction==='IN'&&(oldest.turnStartedAt||control)?oldest:
-      await this.messages.findOne({...scope,direction:'OUT'}).select(select).sort({createdAt:1,_id:1}).lean()||oldest);
+    const manual = !control && oldest.source !== 'MANUAL' ? heads.manual[0] : undefined;
+    const message = heads.urgentInput[0] ?? heads.urgentReply[0] ?? manual ??
+      (oldest.direction === 'IN' && (oldest.turnStartedAt || control) ? oldest : heads.outgoing[0] ?? oldest);
     if(message.turnRetryAt&&new Date(message.turnRetryAt).getTime()>Date.now())return;
     if(!leaseValid())return;
     let turnOwner:string|undefined;
@@ -711,7 +723,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   // The journal is written before materializing the outbound row. It is not a transaction with
   // aiDraft: the earlier crash window is deliberately quarantined instead of replayed.
-  private async queueTurnReply(message:any,payload:Record<string,unknown>){
+  private async queueTurnReply(message:any,payload:Record<string,unknown> & Pick<WhatsappMessage, 'key' | 'restaurantId' | 'conversationId'>){
     if(message.sourceAutomationRevision!==undefined)payload={...payload,sourceAutomationRevision:message.sourceAutomationRevision};
     if(message.createdAt)payload={...payload,sourceReceivedAt:new Date(message.createdAt)};
     if(message.turnStartedAt){

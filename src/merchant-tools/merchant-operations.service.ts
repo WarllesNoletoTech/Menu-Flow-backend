@@ -29,7 +29,7 @@ export class MerchantOperationsService implements OnApplicationBootstrap,OnModul
    const set:Record<string,unknown>={restaurantId};
    if(input.stockEnabled!==undefined){set.stockEnabled=input.stockEnabled;if(input.stockEnabled)set.stockSince={$cond:[{$eq:['$stockEnabled',true]},{$ifNull:['$stockSince','$$NOW']},'$$NOW']};}
    if(input.alertEnabled!==undefined)set.alertEnabled=input.alertEnabled;
-   return this.settings.findOneAndUpdate({restaurantId},[{$set:set}],{upsert:true,new:true}).lean();
+   return this.settings.findOneAndUpdate({restaurantId},[{$set:set}],{upsert:true,returnDocument:'after',updatePipeline:true}).lean();
  }
  async overview(restaurantId:Types.ObjectId){const [settings,rows]=await Promise.all([this.settings.findOne({restaurantId}).lean(),this.journals.find({restaurantId}).sort({_id:-1}).limit(50).lean()]);return {settings:settings??{stockEnabled:false,alertEnabled:false},rows,automationEnabled:process.env.MERCHANT_OPERATIONS_AUTOMATION_ENABLED!=='false'};}
  async runStore(restaurantId:Types.ObjectId){

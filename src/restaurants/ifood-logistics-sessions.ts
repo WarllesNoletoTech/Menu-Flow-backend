@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import { ClientSession, Connection, Model, Types } from 'mongoose';
+import { ClientSession, Connection, Model, QueryFilter, Types } from 'mongoose';
 import { OptionalIndexReadiness } from '../common/optional-index-readiness';
 import { IFOOD_UUID, Restaurant, User } from '../common/schemas';
 import { Role } from '../common/roles';
@@ -14,8 +14,8 @@ export type LogisticsSession={
   since:Date; active:boolean; revision:number; startedBy:string; endedAt?:Date; endedBy?:string;
 };
 const mongoId=/^[a-f0-9]{24}$/i;
-const ownStore=()=>({blocked:false,...(!automaticRouting()&&{logisticsMode:'OWN'}),ifoodPdvSince:{$type:'date'},ifoodWidgetMerchantId:{$type:'string'}});
-const driverFilter={role:Role.EMPLOYEE,employeePosition:'COURIER',deletedAt:null};
+const ownStore=():QueryFilter<Restaurant>=>({blocked:false,...(!automaticRouting()&&{logisticsMode:'OWN'}),ifoodPdvSince:{$type:'date'},ifoodWidgetMerchantId:{$type:'string'}});
+const driverFilter={role:Role.EMPLOYEE,employeePosition:'COURIER' as const,deletedAt:null};
 const unfinished={terminal:{$exists:false},$or:[{step:{$gt:0}},{pending:{$exists:true}}]};
 @Injectable()
 export class IfoodLogisticsSessions implements OnModuleInit {

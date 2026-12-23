@@ -2,9 +2,9 @@ import { employeeAccess, permissionOptions, grants } from '../auth/employee-acce
 import { automaticRouting, readBindings } from '../integrations/rappidex-binding';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { FilterQuery, Model, Types } from 'mongoose';
+import { Model, QueryFilter, Types } from 'mongoose';
 import * as bcrypt from 'bcrypt';
-import { AuditLog, IFOOD_UUID, IfoodWidgetConfig, BusinessDay, DeliveryZone, EstablishmentType, EstablishmentTypeDefinition, Payment, Restaurant, RestaurantDocument, RestaurantSettings, User, UserDocument } from '../common/schemas';
+import { AuditLog, IFOOD_UUID, IfoodWidgetConfig, BusinessDay, DeliveryCoverageType, DeliveryZone, EstablishmentType, EstablishmentTypeDefinition, Payment, Restaurant, RestaurantDocument, RestaurantSettings, User, UserDocument } from '../common/schemas';
 import { CourierProfile, validateProfile } from '../couriers/policy';
 import { Role } from '../common/roles';
 import { AuthService } from '../auth/auth.service';
@@ -479,7 +479,7 @@ export class RestaurantsService {
   }
 
   async publicList(query: { city?: string; state?: string; search?: string; type?: string; open?: boolean; page: number; limit: number }): Promise<Record<string, unknown>> {
-    const filter: FilterQuery<RestaurantDocument> = { blocked: false };
+    const filter: QueryFilter<Restaurant> = { blocked: false };
     if (query.city) filter.city = new RegExp(`^${escapeRegExp(query.city.trim())}$`, 'i');
     if (query.state) filter.state = new RegExp(`^${escapeRegExp(query.state.trim())}$`, 'i');
     if (query.type) {
@@ -697,12 +697,13 @@ export class RestaurantsService {
     if (input.id && !Types.ObjectId.isValid(input.id)) throw new NotFoundException('Região de entrega não encontrada.');
     const name = input.coverageType === 'ALL' ? 'Todos os bairros' : input.name?.trim();
     if (!name) throw new BadRequestException('Informe o bairro atendido.');
-    const duplicateFilter = input.coverageType === 'ALL' ? { coverageType: 'ALL' } : { coverageType: 'SPECIFIC', name: new RegExp(`^${escapeRegExp(name)}$`, 'i') };
+    const coverageType = input.coverageType === 'ALL' ? DeliveryCoverageType.ALL : DeliveryCoverageType.SPECIFIC;
+    const duplicateFilter = { coverageType, ...(coverageType === DeliveryCoverageType.SPECIFIC && { name: new RegExp(`^${escapeRegExp(name)}$`, 'i') }) };
     const filter = input.id ? { _id: new Types.ObjectId(input.id), restaurantId: rid } : { restaurantId: rid, ...duplicateFilter };
     const duplicate = await this.deliveryZones.exists({ restaurantId: rid, ...duplicateFilter, ...(input.id ? { _id: { $ne: new Types.ObjectId(input.id) } } : {}) });
     if (duplicate) throw new ConflictException('Já existe uma região de entrega com esse nome.');
-    if (input.active ?? true) await this.deliveryZones.updateMany({ restaurantId: rid, coverageType: { $ne: input.coverageType }, active: true }, { $set: { active: false } });
-    const zone = await this.deliveryZones.findOneAndUpdate(filter, { $set: { name, coverageType: input.coverageType, fee: input.fee, feeCents: Math.round(input.fee * 100), active: input.active ?? true } }, { new: true, upsert: !input.id, runValidators: true }).lean();
+    if (input.active ?? true) await this.deliveryZones.updateMany({ restaurantId: rid, coverageType: { $ne: coverageType }, active: true }, { $set: { active: false } });
+    const zone = await this.deliveryZones.findOneAndUpdate(filter, { $set: { name, coverageType, fee: input.fee, feeCents: Math.round(input.fee * 100), active: input.active ?? true } }, { new: true, upsert: !input.id, runValidators: true }).lean();
     if (!zone) throw new NotFoundException('Região de entrega não encontrada.');
     return zone;
   }
@@ -741,7 +742,7 @@ export class RestaurantsService {
 function publicRestaurant(restaurant: RestaurantDocument) { return { id: restaurant.id, name: restaurant.name, slug: restaurant.slug, city: restaurant.city, state: restaurant.state, establishmentType: restaurant.establishmentType }; }
 function publicRestaurantDetail(restaurant: RestaurantDocument) { const value = restaurant.toObject(); delete (value as { __v?: number }).__v; return withDefaultType(value); }
 function ownerSummary(owner: { _id: Types.ObjectId; name: string; email: string; phone?: string; reportWhatsapp?: string; active: boolean }) { return { id: owner._id.toString(), name: owner.name, email: owner.email, phone: owner.phone, reportWhatsapp: owner.reportWhatsapp, active: owner.active }; }
-function withoutAdminIntegrationSettings<T extends Record<string, unknown>>(settings: T): Omit<T, 'rappidexEnabled'> {
+function withoutAdminIntegrationSettings<T extends { rappidexEnabled?: boolean }>(settings: T): Omit<T, 'rappidexEnabled'> {
   const { rappidexEnabled: _rappidexEnabled, ...ownerVisible } = settings;
   return ownerVisible;
 }

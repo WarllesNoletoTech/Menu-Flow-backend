@@ -1,3 +1,5 @@
+import type { Types } from 'mongoose';
+
 export function normalizeCoupon(code: string) { return code.trim().toUpperCase(); }
 export function validCouponValue(type: string, value: number) {
   return Number.isSafeInteger(value) && value > 0 && (type === 'PERCENTAGE' ? value <= 100 : type === 'FIXED' && value <= 10000000);
@@ -8,7 +10,7 @@ export function recipeCostCents(lines: {quantity: number; packageQuantity: numbe
   if (!Number.isFinite(value) || value < 0 || !Number.isSafeInteger(Math.round(value))) throw new Error('Custo inválido');
   return Math.round(value);
 }
-export function stockMovementFilter(restaurantId: unknown, id: unknown, delta: number, operationId: string) {
+export function stockMovementFilter(restaurantId: Types.ObjectId, id: Types.ObjectId, delta: number, operationId: string) {
   return { restaurantId, _id: id, 'movements.operationId': {$ne: operationId}, ...(delta < 0 ? {quantity: {$gte: -delta}} : {quantity: {$lte: 1000000000 - delta}}) };
 }
 export function localDay(now: Date) { return new Intl.DateTimeFormat('en-CA',{timeZone:'America/Belem',year:'numeric',month:'2-digit',day:'2-digit'}).format(now); }

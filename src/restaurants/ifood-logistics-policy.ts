@@ -84,7 +84,7 @@ export function initialRoute(order:{merchantId:string;restaurantId:string;placed
 // courier or remote reservation has been established. The worker's lease is
 // invalidated when this filter is used to re-arm an unresolved order.
 export const unclaimedIfoodRoute={
-  owner:{$in:[null,'UNRESOLVED']},courierStage:null,rappidexDeliveryId:null,rappidexStatus:null,
+  owner:{$in:[null,'UNRESOLVED'] as const},courierStage:null,rappidexDeliveryId:null,rappidexStatus:null,
   ownIntake:{$ne:true},rappidexLocalReserved:{$ne:true},rappidexNoLink:{$ne:true},
   rappidexTestIsolated:{$ne:true},exclusiveUntil:null,
 };

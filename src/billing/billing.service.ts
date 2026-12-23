@@ -1,3 +1,4 @@
+import { Role } from "../common/roles";
 import { WeeklyFee } from '../development-fee/weekly-fee.schema';
 import {
   BadRequestException,
@@ -376,7 +377,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       .filter(Boolean);
     const owners = await this.users
       .find({
-        role: "RESTAURANT_ADMIN",
+        role: Role.RESTAURANT_ADMIN,
         restaurantId: { $in: ownerIds },
         active: true,
         $or: [{ deletedAt: { $exists: false } }, { deletedAt: null }],
@@ -1026,7 +1027,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       { $set: { status: BillingInvoiceStatus.OVERDUE } },
     );
     const scope = { ...(period && { period }), ...(restaurantId && { restaurantId: this.objectId(restaurantId) }) };
-    const filter = { ...scope, ...(status && { status }) };
+    const selectedStatus = Object.values(BillingInvoiceStatus).find(value => value === status);
+    const filter = { ...scope, ...(status && { status: selectedStatus ?? { $in: [] } }) };
     const [items, total, summary] = await Promise.all([
       this.invoices
         .find(filter)

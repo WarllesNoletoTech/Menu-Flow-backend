@@ -1,18 +1,18 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { AuditLog, HomeBanner, HomeBannerDocument } from '../common/schemas';
+import { AuditLog, HomeBanner } from '../common/schemas';
 import type { CreateHomeBannerDto, UpdateHomeBannerDto } from './home-banners.controller';
 import { bannerImageReference, decodeBannerImage } from './home-banner-image';
 
 @Injectable()
 export class HomeBannersService {
-  constructor(@InjectModel(HomeBanner.name) private readonly banners: Model<HomeBannerDocument>, @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>) {}
+  constructor(@InjectModel(HomeBanner.name) private readonly banners: Model<HomeBanner>, @InjectModel(AuditLog.name) private readonly audits: Model<AuditLog>) {}
   private present<T extends { _id: Types.ObjectId; desktopImageUrl: string; mobileImageUrl: string; updatedAt?: Date }>(item: T) {
     const id = item._id.toString();
     return { ...item, id, desktopImageUrl: bannerImageReference(id, 'desktop', item.desktopImageUrl, item.updatedAt), mobileImageUrl: bannerImageReference(id, 'mobile', item.mobileImageUrl, item.updatedAt) };
   }
-  async adminList(): Promise<Array<Record<string, unknown>>> { return (await this.banners.find().sort({ sortOrder: 1, createdAt: 1 }).lean()).map(item => this.present(item)); }
+  async adminList() { return (await this.banners.find().sort({ sortOrder: 1, createdAt: 1 }).lean()).map(item => this.present(item)); }
   async publicList() { return (await this.banners.find({ active: true }).select('title description desktopImageUrl mobileImageUrl targetUrl updatedAt').sort({ sortOrder: 1, createdAt: 1 }).lean()).map(item => { const p=this.present(item); return { id: p.id, title: p.title, description: p.description, desktopImageUrl: p.desktopImageUrl, mobileImageUrl: p.mobileImageUrl, targetUrl: p.targetUrl ?? null }; }); }
   async image(id: string, kind: string) {
     this.validId(id);

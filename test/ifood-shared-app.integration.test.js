@@ -112,4 +112,37 @@ describe('Shared iFood application · signed HTTP, isolated MongoDB and simulate
     assert.equal((await send(orderEvent,'independent-secret','/integrations/ifood/logistics/webhook')).status,200);
     assert.equal(await journal.countDocuments({id:orderEvent.id}),1);
   });
+  for (const failure of ['poll', 'acknowledge']) {
+    test(`a shared PDV ${failure} failure leaves the Logistics-only batch eligible`, async t => {
+      process.env.IFOOD_EVENT_MODE = 'polling';
+      t.after(() => { process.env.IFOOD_EVENT_MODE = 'webhook'; });
+      await db.model('Restaurant').updateMany({ _id: { $in: [store._id, logisticsOnly._id] } },
+        { $unset: { ifoodPollAfter: 1 } });
+      const pdvEvent = event('CONFIRMED', merchant, randomUUID());
+      const logisticsEvent = event('CONFIRMED', otherMerchant, randomUUID());
+      const polls = [], acknowledged = [];
+      t.mock.method(client, 'poll', async (ids, excludeHeartbeat) => {
+        polls.push({ ids, excludeHeartbeat });
+        if (ids.includes(merchant)) {
+          if (failure === 'poll') throw new Error('Unavailable');
+          return [pdvEvent];
+        }
+        return [logisticsEvent];
+      });
+      t.mock.method(client, 'acknowledge', async ids => {
+        if (ids.includes(pdvEvent.id)) throw new Error('Unavailable');
+        acknowledged.push(...ids);
+      });
+
+      await webhook.pollShared();
+
+      assert.deepEqual(polls, [
+        { ids: [merchant], excludeHeartbeat: false },
+        { ids: [otherMerchant], excludeHeartbeat: true },
+      ]);
+      assert.deepEqual(acknowledged, [logisticsEvent.id]);
+      assert.equal(await db.model('IfoodWebhookEvent').countDocuments({ eventId: pdvEvent.id }), failure === 'poll' ? 0 : 1);
+      assert.equal(await db.collection('ifood_logistics_operational_events').countDocuments({ id: logisticsEvent.id }), 1);
+    });
+  }
 });

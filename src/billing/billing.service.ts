@@ -1111,50 +1111,50 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       ].includes(status)
     )
       throw new BadRequestException("Status administrativo inválido.");
-    const update: any = { $set: { status }, $unset: { paidAt: 1, paidBy: 1 } };
-    if (status === BillingInvoiceStatus.PAID) {
-      update.$set.paidAt = new Date();
-      update.$set.paidBy = actorId;
-      delete update.$unset;
-    }
-    const invoice = await this.invoices.findByIdAndUpdate(id, update, {
-      new: true,
+    if (!Types.ObjectId.isValid(id)) throw new NotFoundException("Fatura não encontrada.");
+    return this.invoices.db.transaction(async (session) => {
+      const current = await this.invoices.findById(id).session(session);
+      if (!current) throw new NotFoundException("Fatura não encontrada.");
+      if (current.status === status) return current;
+      const update = status === BillingInvoiceStatus.PAID
+        ? { $set: { status, paidAt: new Date(), paidBy: actorId } }
+        : { $set: { status }, $unset: { paidAt: 1, paidBy: 1 } };
+      const invoice = await this.invoices.findByIdAndUpdate(id, update, { session, new: true }).orFail();
+      await this.audits.create([{
+        actorId,
+        action: `INVOICE_${status}`,
+        targetType: "BillingInvoice",
+        targetId: invoice._id,
+      }], { session });
+      return invoice;
     });
-    if (!invoice) throw new NotFoundException("Fatura não encontrada.");
-    await this.audits.create({
-      actorId,
-      action: `INVOICE_${status}`,
-      targetType: "BillingInvoice",
-      targetId: invoice._id,
-    });
-    return invoice;
   }
   async deleteInvoice(id: string, actorId: string) {
     if (!Types.ObjectId.isValid(id))
       throw new NotFoundException("Cobrança não encontrada.");
-    const invoice: any = await this.invoices.findById(id).lean();
-    if (!invoice) throw new NotFoundException("Cobrança não encontrada.");
-
-    await this.invoices.deleteOne({ _id: invoice._id });
-    await this.audits.create({
-      actorId,
-      action: "INVOICE_DELETED",
-      targetType: "BillingInvoice",
-      targetId: invoice._id,
-      metadata: {
-        restaurantId: invoice.restaurantId?.toString?.() ?? String(invoice.restaurantId),
+    return this.invoices.db.transaction(async (session) => {
+      const invoice = await this.invoices.findByIdAndDelete(id, { session }).lean();
+      if (!invoice) throw new NotFoundException("Cobrança não encontrada.");
+      await this.audits.create([{
+        actorId,
+        action: "INVOICE_DELETED",
+        targetType: "BillingInvoice",
+        targetId: invoice._id,
+        metadata: {
+          restaurantId: String(invoice.restaurantId),
+          period: invoice.period,
+          amountCents: invoice.amountCents,
+          revenueCents: invoice.revenueCents,
+          previousStatus: invoice.status,
+        },
+      }], { session });
+      return {
+        deleted: true,
+        id: invoice._id,
         period: invoice.period,
-        amountCents: invoice.amountCents,
-        revenueCents: invoice.revenueCents,
-        previousStatus: invoice.status,
-      },
+        restaurantId: invoice.restaurantId,
+      };
     });
-    return {
-      deleted: true,
-      id: invoice._id,
-      period: invoice.period,
-      restaurantId: invoice.restaurantId,
-    };
   }
   async dashboard() {
     const now = new Date();

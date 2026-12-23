@@ -64,5 +64,32 @@ test('IA360 MongoDB: unique inbox, atomic leases/revisions and retention migrati
       assert.equal(await messages.countDocuments({ status: { $in: ['pending', 'unknown'] }, retentionExpiresAt: { $exists: true } }), 0);
       assert.equal(await messages.countDocuments({ status: 'sent', retentionExpiresAt: { $gt: new Date() } }), 1);
     });
+    await t.test('delivery receipts preserve tenant isolation and clear uncertainty upon confirmation', async () => {
+      const { WhatsappService } = require('../dist/whatsapp/whatsapp.service');
+      const service = new WhatsappService(connections, conversations, messages, {}, {}, {});
+      const address = { phoneNumberId: '1234568', customerPhone: c.customerPhone, restaurantId: other };
+      const otherChat = await conversations.create(address);
+      await connections.create({ restaurantId: other, phoneNumberId: address.phoneNumberId, wabaId: '900001', verifiedAt: new Date() });
+      const metaId = 'synthetic-shared-receipt';
+      const [inbound, outbound, elsewhere] = await messages.create([
+        { restaurantId: other, conversationId: otherChat._id, key: 'in:receipt', direction: 'IN', text: 'pedido', metaId, status: 'pending' },
+        { restaurantId: other, conversationId: otherChat._id, key: 'out:receipt', direction: 'OUT', text: 'resposta', metaId, status: 'unknown', error: 'Envio interrompido.' },
+        { restaurantId: rid, conversationId: c._id, key: 'out:receipt-elsewhere', direction: 'OUT', text: 'outra loja', metaId, status: 'unknown' },
+      ]);
+      const receipt = (id, status) => service.receive({ object: 'whatsapp_business_account', entry: [{ id, changes: [{
+        field: 'messages', value: { metadata: { phone_number_id: address.phoneNumberId }, statuses: [{ id: metaId, status }] },
+      }] }] });
+      await receipt('900002', 'read');
+      assert.equal((await messages.findById(outbound._id)).status, 'unknown');
+      await receipt('900001', 'delivered');
+      await receipt('900001', 'read');
+      await receipt('900001', 'sent');
+      const delivered = await messages.findById(outbound._id).select('+retentionExpiresAt').lean();
+      assert.equal(delivered.status, 'read');
+      assert.equal(delivered.error, undefined);
+      assert.ok(delivered.retentionExpiresAt > new Date());
+      assert.equal((await messages.findById(inbound._id)).status, 'pending');
+      assert.equal((await messages.findById(elsewhere._id)).status, 'unknown');
+    });
   } finally { await db.dropDatabase(); await db.close(); }
 });

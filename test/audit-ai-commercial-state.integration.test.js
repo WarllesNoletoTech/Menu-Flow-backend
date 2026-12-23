@@ -44,17 +44,17 @@ describe('commercial cash decisions survive real Mixed persistence and checkout'
     if (db) { try { await db.dropDatabase(); } finally { await db.close(); } }
   });
 
-  async function fixture() {
-    const store = await models.Restaurant.create({ name: 'Loja Teste', slug: randomUUID(), open: true,
+  async function fixture({ name = 'Loja Teste', categoryName = 'Pizzas', productName = 'Pizza GG', price = 80,
+    groupName = 'Sabores', addons = [{ name: 'Calabresa', price: 0 }, { name: 'Frango ao Creme', price: 5 }], pricingMode = 'MAX' } = {}) {
+    const store = await models.Restaurant.create({ name, slug: randomUUID(), open: true,
       city: 'Redenção', state: 'PA', establishmentType: 'RESTAURANT' });
     const rid = store._id;
     const openingHours = Array.from({ length: 7 }, (_, dayOfWeek) => ({ dayOfWeek, isOpen: true,
       periods: [{ openTime: '00:00', closeTime: '12:00' }, { openTime: '12:00', closeTime: '00:00' }] }));
     await models.RestaurantSettings.create({ restaurantId: rid, pickupEnabled: true, deliveryEnabled: true, openingHours });
-    const category = await models.Category.create({ restaurantId: rid, name: 'Pizzas', active: true });
+    const category = await models.Category.create({ restaurantId: rid, name: categoryName, active: true });
     const product = await models.Product.create({ restaurantId: rid, categoryId: category._id,
-      name: 'Pizza GG', price: 80, addonGroups: [{ name: 'Sabores', min: 1, max: 2, required: true,
-        pricingMode: 'MAX', addons: [{ name: 'Calabresa', price: 0 }, { name: 'Frango ao Creme', price: 5 }] }] });
+      name: productName, price, addonGroups: [{ name: groupName, min: 1, max: 2, required: true, pricingMode, addons }] });
     const group = product.addonGroups[0];
     const items = [{ productId: String(product._id), quantity: 1, observation: '',
       addons: group.addons.map(addon => ({ groupId: String(group._id), addonId: String(addon._id) })) }];
@@ -158,6 +158,29 @@ describe('commercial cash decisions survive real Mixed persistence and checkout'
     assert.deepEqual(after.items, f.items);
     assert.equal(f.creates, 0);
     assert.deepEqual(await f.orders(), []);
+    assert.equal(modelCalls, 0);
+  });
+
+  test('the same WhatsApp customer can confirm homonymous items concurrently at a pizzeria and an açaiteria', async () => {
+    const [pizza, acai] = await Promise.all([
+      fixture({ name: 'Pizzaria de teste', productName: 'Combo da Casa' }),
+      fixture({ name: 'Açaiteria de teste', categoryName: 'Açaí', productName: 'Combo da Casa', price: 25,
+        groupName: 'Complementos', pricingMode: 'SUM', addons: [{ name: 'Banana', price: 2 }, { name: 'Granola', price: 3 }] }),
+    ]);
+    assert.equal(pizza.context.customerPhone, acai.context.customerPhone);
+    await Promise.all([pizza.respond('retirada'), acai.respond('retirada')]);
+    const [pizzaQuote, acaiQuote] = await Promise.all([pizza.respond('pix'), acai.respond('pix')]);
+    for (const quote of [pizzaQuote, acaiQuote]) assert.match(quote.text, /Posso enviar o pedido/);
+    assert.deepEqual(await Promise.all([pizza.orders(), acai.orders()]), [[], []]);
+    const replies = await Promise.all([pizza.respond('sim'), acai.respond('sim')]);
+    for (const reply of replies) assert.match(reply.text, /Pedido #/);
+    const [pizzaOrders, acaiOrders] = await Promise.all([pizza.orders(), acai.orders()]);
+    assert.equal(pizzaOrders.length, 1);
+    assert.equal(acaiOrders.length, 1);
+    assert.equal(pizzaOrders[0].totalCents, 8500);
+    assert.equal(acaiOrders[0].totalCents, 3000);
+    assert.deepEqual(pizzaOrders[0].items[0].addons.map(addon => addon.name), ['Calabresa', 'Frango ao Creme']);
+    assert.deepEqual(acaiOrders[0].items[0].addons.map(addon => addon.name), ['Banana', 'Granola']);
     assert.equal(modelCalls, 0);
   });
 });

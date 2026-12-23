@@ -313,9 +313,13 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         if (typeof status?.id !== 'string' || !['sent','delivered','read','failed'].includes(status.status)) continue;
         const previous = status.status === 'read' ? ['sending','sent','delivered','unknown'] : status.status === 'delivered' ? ['sending','sent','unknown'] : status.status === 'sent' ? ['sending','unknown'] : ['sending','sent','unknown'];
         const error = `Falha de entrega Meta (${Number(status.errors?.[0]?.code) || 'sem código'}).`;
-        await this.messages.updateOne({ restaurantId: connection.restaurantId, metaId: status.id, status: { $in: previous } }, { $set: { status: status.status, ...messageRetention(status.status), ...(status.status === 'failed' ? { error } : {}) },...(status.status==='failed'?{$unset:{retentionExpiresAt:1}}:{}) });
-        if (status.status === 'failed') {
-          await this.messages.updateOne({ restaurantId: connection.restaurantId, acceptedTextParts: status.id, status: { $in: ['pending','sending','sent','delivered','read','unknown'] } }, { $set: { status: 'failed', error },$unset:{retentionExpiresAt:1} });
+        const failed = status.status === 'failed';
+        const outbound = { restaurantId: connection.restaurantId, direction: 'OUT' };
+        await this.messages.updateOne({ ...outbound, metaId: status.id, status: { $in: previous } }, failed
+          ? { $set: { status: 'failed', error }, $unset: { retentionExpiresAt: 1 } }
+          : { $set: { status: status.status, ...messageRetention(status.status) }, $unset: { error: 1 } });
+        if (failed) {
+          await this.messages.updateOne({ ...outbound, acceptedTextParts: status.id, status: { $in: ['pending','sending','sent','delivered','read','unknown'] } }, { $set: { status: 'failed', error },$unset:{retentionExpiresAt:1} });
         }
       }
       for (const message of Array.isArray(value.messages) ? value.messages : []) {

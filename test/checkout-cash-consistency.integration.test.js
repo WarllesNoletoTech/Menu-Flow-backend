@@ -36,7 +36,7 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
       'CashRegisterShift', 'CashMovement', 'Restaurant', 'User', 'Order',
       'RestaurantTable', 'TableSession', 'TableEvent', 'RestaurantSettings',
       'Product', 'Category', 'Customer', 'Coupon', 'Payment', 'DeliveryZone',
-      'BillingPlan', 'BillingInvoice', 'PrintJob',
+      'BillingPlan', 'BillingInvoice', 'PrintJob', 'AuditLog',
     ];
     models = Object.fromEntries(names.map(name => [name, connection.model(name, schemas[name + 'Schema'])]));
     await Promise.all(Object.values(models).map(model => model.init()));
@@ -551,6 +551,38 @@ describe('cash register and coupon transaction consistency', { skip: !uri }, () 
     await billing.ensureAutomaticMonthlyBilling(false);
     const rows = await BillingInvoice.find({ restaurantId: store._id }).sort({ period: 1 }).lean();
     assert.deepEqual(rows.map(row => row.period), [earlier, latest]);
+  });
+
+  test('invoice changes and audit commit together, with a single audit for concurrent payment retries', async t => {
+    const { BillingInvoice, AuditLog, Restaurant } = models;
+    const billing = new BillingService({}, BillingInvoice, {}, {}, {}, {}, Restaurant, {}, {}, {}, {}, {}, {}, AuditLog);
+    const store = await Restaurant.create({ name: 'Auditoria de fatura', slug: randomUUID() });
+    const invoice = await BillingInvoice.create({ restaurantId: store._id, billingPlanId: new Types.ObjectId(),
+      period: '2026-01', periodStart: new Date('2026-01-01'), periodEnd: new Date('2026-02-01'),
+      completedOrderCount: 0, amountCents: 6990, pricingSnapshot: {}, status: 'OPEN' });
+    const actor = new Types.ObjectId().toString();
+    const failAudit = t.mock.method(AuditLog, 'create', async () => { throw new Error('Audit write failed'); });
+    try {
+      await assert.rejects(billing.setStatus(invoice.id, 'PAID', actor), /Audit write failed/);
+      await assert.rejects(billing.deleteInvoice(invoice.id, actor), /Audit write failed/);
+      assert.equal((await BillingInvoice.findById(invoice.id)).status, 'OPEN');
+    } finally {
+      failAudit.mock.restore();
+    }
+
+    const [first, retry] = await Promise.all([billing.setStatus(invoice.id, 'PAID', actor),
+      billing.setStatus(invoice.id, 'PAID', new Types.ObjectId().toString())]);
+    assert.ok(first.paidAt);
+    assert.equal(+first.paidAt, +retry.paidAt);
+    assert.equal(String(first.paidBy), String(retry.paidBy));
+    assert.equal(await AuditLog.countDocuments({ targetId: invoice._id, action: 'INVOICE_PAID' }), 1);
+
+    const deleted = await billing.deleteInvoice(invoice.id, actor);
+    assert.equal(deleted.deleted, true);
+    assert.equal(await BillingInvoice.exists({ _id: invoice._id }), null);
+    const audit = await AuditLog.findOne({ targetId: invoice._id, action: 'INVOICE_DELETED' }).lean();
+    assert.equal(audit.metadata.previousStatus, 'PAID');
+    assert.equal(audit.metadata.amountCents, 6990);
   });
 
   test('financial metrics attribute cancellation and rejection to their event date, not order creation', async () => {

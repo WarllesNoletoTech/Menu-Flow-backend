@@ -168,16 +168,20 @@ export class IfoodWebhook implements OnModuleInit, OnModuleDestroy {
       for(const [merchants,excludeHeartbeat] of [[pdv,false],[logistics,true]] as const){
         for(let i=0;i<merchants.length;i+=100){
           const batch=merchants.slice(i,i+100);
-          const events=await this.logisticsClient.poll(batch,excludeHeartbeat);
-          const ack=new Set<string>();
-          for(const event of events){
-            if(typeof event?.id!=='string'||!IFOOD_UUID.test(event.id)||typeof event?.merchantId!=='string'||!batch.includes(event.merchantId.toLowerCase()))continue;
-            try{
-              const result=await this.acceptShared(event,'POLLING');
-              if(result&&'persisted' in result&&result.persisted)ack.add(event.id);
-            }catch{this.log.warn('Evento compartilhado não persistido. ACK retido.');}
+          try {
+            const events=await this.logisticsClient.poll(batch,excludeHeartbeat);
+            const ack=new Set<string>();
+            for(const event of events){
+              if(typeof event?.id!=='string'||!IFOOD_UUID.test(event.id)||typeof event?.merchantId!=='string'||!batch.includes(event.merchantId.toLowerCase()))continue;
+              try{
+                const result=await this.acceptShared(event,'POLLING');
+                if(result&&'persisted' in result&&result.persisted)ack.add(event.id);
+              }catch{this.log.warn('Evento compartilhado não persistido. ACK retido.');}
+            }
+            if(ack.size)await this.logisticsClient.acknowledge([...ack]);
+          } catch {
+            this.log.warn({event:'ifood.shared_poll.batch_failed',batch:i/100,count:batch.length,excludeHeartbeat});
           }
-          if(ack.size)await this.logisticsClient.acknowledge([...ack]);
         }
       }
     }finally{this.sharedPolling=false;}

@@ -47,7 +47,7 @@ const id = (s: string) => {
 // schema casting both branches to a single type. Never match by driver alone.
 const memberOf = (rid:Id) => ({$expr:{$in:['$restaurantId',[rid,String(rid)]]}});
 const active = (j: Job) => running.some((s) => s === j.stage);
-const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER', deletedAt: null };
+const courier = { role: Role.EMPLOYEE, employeePosition: 'COURIER' as const, deletedAt: null };
 const conflict = () => new ConflictException('Entrega atualizada ou indisponível. Atualize a lista.');
 const shopFields =
   'name tradeName phone address city state timezone logisticsMode ownAllowed autoRelease requireCode delayMinutes billingPlanMode billingPlanId +ifoodPdvSince +ifoodWidgetMerchantId +ifoodManagedMerchantId +courierConfigRevision +ifoodLogisticsMode +ifoodLogisticsMerchantId +ifoodLogisticsSince';

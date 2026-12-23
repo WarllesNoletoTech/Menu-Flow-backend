@@ -11,13 +11,20 @@ const incoming=(extra={})=>({_id:'in',restaurantId:rid,conversationId:cid,key:'i
 function matches(row,q){return Object.entries(q).every(([k,v])=>{const val=row[k];if(v instanceof Date)return val instanceof Date&&+val===+v;if(v&&typeof v==='object')return Object.entries(v).every(([op,x])=>op==='$exists'?((val!==undefined)===x):op==='$ne'?val!==x:op==='$in'?x.includes(val):op==='$lte'?val<=x:true);return val===v;});}
 function fixture(rows=[incoming()],convExtra={}){
  const c={_id:cid,restaurantId:rid,phoneNumberId:'123',customerPhone:'5594999999999',lastIncomingAt:now,human:false,optedOut:false,...convExtra};
- const writes=[],calls=[];let failInsert=false;
+ const writes=[],calls=[];let failInsert=false,queueReads=0;
  const messages={findOne:q=>chain(rows.find(r=>matches(r,q))||null),updateOne:async(q,u,opts)=>{writes.push({q,u});let r=rows.find(r=>matches(r,q));if(!r&&opts?.upsert){if(failInsert){failInsert=false;throw Error('database temporarily unavailable')}r={...u.$setOnInsert};rows.push(r);return{matchedCount:0,modifiedCount:0,upsertedCount:1};}if(!r)return{matchedCount:0,modifiedCount:0};Object.assign(r,u.$set||{});Object.keys(u.$unset||{}).forEach(k=>delete r[k]);return{matchedCount:1,modifiedCount:1};}};
+ messages.aggregate=async ([scope,,facets])=>{
+  queueReads++;
+  const pending=rows.filter(row=>matches(row,scope.$match));
+  return [Object.fromEntries(Object.entries(facets.$facet).map(([name,stages])=>[
+   name,pending.filter(row=>matches(row,stages[0].$match??{})).slice(0,1),
+  ]))];
+ };
  const conversations={findOne:q=>chain(matches(c,q)?c:null),updateOne:async(q,u)=>{if(!matches(c,q))return{modifiedCount:0};Object.assign(c,u.$set||{});Object.keys(u.$unset||{}).forEach(k=>delete c[k]);return{modifiedCount:1};}};
  const ai={recoverInterruptedOrder:async()=>{calls.push('recover-order');return null;}};
  const svc=new WhatsappService({updateOne:async()=>({modifiedCount:1})},conversations,messages,{findById:()=>chain({blocked:false})},{},ai);
  svc.prepareBurst=async(_c,m)=>({...m});svc.process=async(_c,m)=>{calls.push(m.key);await messages.updateOne({_id:m._id},{$set:{status:m.direction==='OUT'?'sent':'received'}})};
- return{svc,rows,c,writes,calls,fail:()=>{failInsert=true},ai};
+ return{svc,rows,c,writes,calls,queueReads:()=>queueReads,fail:()=>{failInsert=true},ai};
 }
 const payload={restaurantId:rid,conversationId:cid,key:'bot:in:m1',direction:'OUT',text:'Pizza adicionada. Quer borda?',source:'AI',status:'pending',controlReply:''};
 test('RC10.1 limits config to safe range and rotates tenants',()=>{assert.equal(queueLimit('999',3,6),3);assert.equal(queueLimit('2',3,6),2);assert.deepEqual(rotateQueue(['a','b','c','d'],3,3),['d','a','b']);});
@@ -25,7 +32,7 @@ test('RC10.1 parallel queue bounds active tasks, handles rejection and waits for
 test('RC10.1 timer can schedule a fast tenant again while a slow one is still active',async()=>{const slow=deferred(),log=[];const svc=new WhatsappService({}, {distinct:async()=>[]},{updateMany:async()=>{},distinct:async()=>['a','b']},{},{},{});svc.readiness=()=>({ready:true});svc.processTenant=async id=>{log.push(id);if(id==='a')await slow.promise;};await svc.tick(false);await flush();assert.deepEqual(log,['a','b']);await svc.tick(false);await flush();assert.deepEqual(log,['a','b','b']);slow.resolve();await flush();});
 test('RC10.1 tenant reservation is held until all conversation tasks settle',async()=>{const slow=deferred(),fast=deferred(),seen=[],releases=[];const svc=new WhatsappService({findOneAndUpdate:()=>chain(connection),updateOne:async(q,u)=>{releases.push({q,u});return{matchedCount:1};}},{},{aggregate:async pipeline=>{assert.equal(pipeline[0].$match.restaurantId,rid);assert.equal(pipeline[2].$group._id,'$conversationId');return[{_id:'c1'},{_id:'c2'}];}},{},{},{});svc.processConversation=async(_c,id)=>{seen.push(id);await(id==='c1'?slow.promise:fast.promise);};const job=svc.processTenant(rid,false);await flush();assert.deepEqual(seen,['c1','c2']);fast.resolve();await flush();assert.equal(releases.length,0);slow.resolve();await job;assert.equal(releases.length,1);assert.ok(releases[0].q.leaseOwner);assert.ok(releases[0].u.$unset.leaseUntil);});
 test('RC10.1 unavailable tenant lease never starts conversation processing',async()=>{const svc=new WhatsappService({findOneAndUpdate:()=>chain(null)}, {},{aggregate:async()=>{throw Error('must not run')}},{},{},{});await svc.processTenant(rid,false);});
-test('RC10.1 queued reply is processed before a later customer choice',async()=>{const f=fixture([incoming(),{...payload,_id:'out'}]);await f.svc.processConversation(connection,cid);assert.deepEqual(f.calls,['bot:in:m1']);assert.equal(f.rows[0].status,'pending');});
+test('RC10.1 a single queue read chooses the queued reply before a later customer choice',async()=>{const f=fixture([incoming(),{...payload,_id:'out'}]);await f.svc.processConversation(connection,cid);assert.deepEqual(f.calls,['bot:in:m1']);assert.equal(f.rows[0].status,'pending');assert.equal(f.queueReads(),1);});
 test('RC10.1 STOP retains priority over a queued bot reply',async()=>{const f=fixture([incoming({text:'sair'}),{...payload,_id:'out'}]);await f.svc.processConversation(connection,cid);assert.deepEqual(f.calls,['in:m1']);assert.ok(f.rows[0].turnStartedAt instanceof Date);});
 test('RC10.1 interruption before processing uses recovery message, never reinterprets input',async()=>{const f=fixture([incoming({turnStartedAt:now})]);await f.svc.processConversation(connection,cid);assert.deepEqual(f.calls,['recover-order']);assert.equal(f.rows[0].status,'received');assert.equal(f.rows[1].text,interruptedTurnText);});
 test('RC10.1 writes journal before outbound insert; restarts recover exact reply',async()=>{const f=fixture([incoming({turnStartedAt:now})]);f.fail();await assert.rejects(f.svc.queueTurnReply(f.rows[0],payload));assert.equal(f.rows[0].turnReply.text,payload.text);assert.equal(f.rows.length,1);await f.svc.processConversation(connection,cid);assert.deepEqual(f.calls,[]);assert.equal(f.rows[1].text,payload.text);assert.equal(f.rows[1].source,'AI');assert.equal(f.rows[0].status,'received');assert.equal(f.rows[0].turnReply,undefined);});

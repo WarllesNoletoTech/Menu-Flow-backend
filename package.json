@@ -41,10 +41,11 @@
     "bcrypt": "^6.0.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
-    "mongoose": "^8.24.15",
+    "mongoose": "^9.13.6",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.1",
+    "mongodb": "~7.9.1"
   },
   "devDependencies": {
     "@nestjs/cli": "^11.0.0",
@@ -57,9 +58,6 @@
     "typescript": "^5.7.2"
   },
   "overrides": {
-    "mongoose": {
-      "mongodb": "^6.22.0"
-    },
     "@nestjs/cli": {
       "glob": "^14.0.6"
     }

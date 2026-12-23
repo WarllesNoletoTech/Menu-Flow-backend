@@ -18,7 +18,7 @@ class OriginDto {
   @IsString() @Matches(IFOOD_UUID) orderId!: string;
 }
 
-const remoteCandidate = { owner:{$in:[null,'UNRESOLVED','RAPPIDEX']},courierStage:null,
+const remoteCandidate = { owner:{$in:[null,'UNRESOLVED','RAPPIDEX'] as const},courierStage:null,
   ownIntake:{$ne:true},rappidexLocalReserved:{$ne:true},rappidexStatus:{$ne:DETACHED} };
 const ownDelivery = { orderType: 'DELIVERY', deliveredBy: 'MERCHANT' };
 const deliveryStages = new Set(['AGUARDANDO_LIBERACAO', 'PENDENTE', 'ACAMINHO', 'CHEGOU_ESTABELECIMENTO',

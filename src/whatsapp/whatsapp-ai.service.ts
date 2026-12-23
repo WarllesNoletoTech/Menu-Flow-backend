@@ -19,7 +19,7 @@ import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/c
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { randomBytes, createHash } from 'crypto';
-import { Category, DeliveryZone, Order, Payment, Product, Restaurant } from '../common/schemas';
+import { Category, DeliveryCoverageType, DeliveryZone, Order, Payment, Product, Restaurant } from '../common/schemas';
 import { RestaurantDevelopmentSettings } from '../restaurants/restaurant-development-settings.schema';
 import { OrdersService, CheckoutInput, CheckoutItem } from '../orders/orders.service';
 import { WhatsappConversation, WhatsappMessage } from './whatsapp.schemas';
@@ -688,7 +688,7 @@ export class WhatsappAiService implements OnModuleInit {
  }
 
  private async knownNeighborhoods(c:any):Promise<string[]>{
-  try{const rows=await this.zones.find({restaurantId:c.restaurantId,active:true,coverageType:{$ne:'ALL'}}).select('name coverageType').limit(500).lean();return rows.filter(z=>z.coverageType!=='ALL'&&typeof z.name==='string').map(z=>z.name);}catch{return [];}
+  try{const rows=await this.zones.find({restaurantId:c.restaurantId,active:true,coverageType:{$ne:DeliveryCoverageType.ALL}}).select('name coverageType').limit(500).lean();return rows.filter(z=>z.coverageType!=='ALL'&&typeof z.name==='string').map(z=>z.name);}catch{return [];}
  }
  private summary(items:CheckoutItem[],products:AiProduct[]){return items.map(i=>{const p=products.find(x=>x.id===i.productId);const names=i.addons?.map(a=>{const group=p?.groups.find(g=>g.id===a.groupId);return {group:group?.name||'Adicional',name:group?.addons.find(x=>x.id===a.addonId)?.name||'adicional indisponível'};})||[];const labels=p&&isPizza(p)?[...new Set(names.map(a=>a.group))].map(group=>`${group}: ${names.filter(a=>a.group===group).map(a=>a.name).join(', ')}`).join('; '):names.map(a=>a.name).join(', ');return `${i.quantity}× ${p?.name||'Produto indisponível'}${labels?' ('+labels+')':''}${i.observation?' — '+i.observation:''}`;}).join('\n');}
  private async ask(c:any,d:Draft,stage:Draft['stage'],text:string,checkoutChoices?:string[]){d.stage=stage;d.checkoutChoices=checkoutChoices;d.quote=undefined;if(stage!=='choice')d.pendingQuestion=resumeQuestion(d);d.agentProposal=undefined;if(stage!=='choice'){d.shownChoices=undefined;d.selectedChoiceId=undefined;d.pendingLine=undefined;d.pendingOfferId=undefined;d.choicePurpose=undefined;}await this.save(c,d);return text;}

@@ -276,7 +276,7 @@ export class TablesService {
       if (existing) {
         if (existing.customerId?.toString() !== customer.toHexString() || existing.tableRequestFingerprint !== fingerprint)
           throw new ConflictException({ code: 'CHECKOUT_KEY_CONFLICT', message: 'Esta chave já está associada a uma confirmação anterior. Verifique se o pedido foi registrado antes de iniciar outro.' });
-        return { order: existing };
+        return { order: existing, created: false as const };
       }
 
       const tableSession = await this.lockQrSession(rid, sessionId, mongoSession, table._id);
@@ -298,11 +298,11 @@ export class TablesService {
         await this.calculateTotals(tableSession, mongoSession);
         await tableSession.save({ session: mongoSession });
       }
-      return { order, created: order, restaurant };
+      return { order, created: true as const, restaurant };
     });
-    if (result.created && result.created.status !== 'PENDING_TABLE_APPROVAL') {
-      this.ordersService.announceTableOrder(restaurantId, result.restaurant.tradeName || result.restaurant.name, result.created);
-      await this.queueOrderProduction(restaurantId, result.created);
+    if (result.created && result.order.status !== 'PENDING_TABLE_APPROVAL') {
+      this.ordersService.announceTableOrder(restaurantId, result.restaurant.tradeName || result.restaurant.name, result.order);
+      await this.queueOrderProduction(restaurantId, result.order);
     }
     return { orderNumber: result.order.orderNumber, status: result.order.status };
   }

@@ -286,11 +286,11 @@ export class Product {
   @Prop({ type: Types.ObjectId, ref: "Category", required: true })
   categoryId!: Types.ObjectId;
   @Prop({ required: true }) name!: string;
-  @Prop() description?: string;
-  @Prop() imageUrl?: string;
+  @Prop({ type: String }) description?: string | null;
+  @Prop({ type: String }) imageUrl?: string | null;
   @Prop({ required: true, min: 0 }) price!: number;
   @Prop({ min: 0 }) priceCents?: number;
-  @Prop({ min: 0 }) promotionalPrice?: number;
+  @Prop({ type: Number, min: 0 }) promotionalPrice?: number | null;
   @Prop({ min: 0 }) promotionalPriceCents?: number;
   @Prop({ default: true }) available!: boolean;
   @Prop({ default: false }) featured!: boolean;

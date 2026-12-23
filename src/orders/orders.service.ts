@@ -762,7 +762,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
           paymentMethod: "TABLE",
           needsChange: false,
           items,
-          productionStates: qr?.requiresApproval ? [] : productionSectors.map((sector) => ({ sector, status: 'PREPARING' })),
+          productionStates: qr?.requiresApproval ? [] : productionSectors.map((sector) => ({ sector, status: 'PREPARING' as const })),
           subtotal: subtotalCents / 100,
           subtotalCents,
           deliveryFee: 0,

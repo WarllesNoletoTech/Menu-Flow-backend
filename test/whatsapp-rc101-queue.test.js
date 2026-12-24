@@ -17,7 +17,7 @@ function fixture(rows=[incoming()],convExtra={}){
   queueReads++;
   const pending=rows.filter(row=>matches(row,scope.$match));
   return [Object.fromEntries(Object.entries(facets.$facet).map(([name,stages])=>[
-   name,pending.filter(row=>matches(row,stages[0].$match??{})).slice(0,1),
+   name,pending.filter(row=>matches(row,stages[0].$match??{})).slice(0,stages.at(-1).$limit),
   ]))];
  };
  const conversations={findOne:q=>chain(matches(c,q)?c:null),updateOne:async(q,u)=>{if(!matches(c,q))return{modifiedCount:0};Object.assign(c,u.$set||{});Object.keys(u.$unset||{}).forEach(k=>delete c[k]);return{modifiedCount:1};}};
@@ -28,6 +28,34 @@ function fixture(rows=[incoming()],convExtra={}){
 }
 const payload={restaurantId:rid,conversationId:cid,key:'bot:in:m1',direction:'OUT',text:'Pizza adicionada. Quer borda?',source:'AI',status:'pending',controlReply:''};
 test('RC10.1 limits config to safe range and rotates tenants',()=>{assert.equal(queueLimit('999',3,6),3);assert.equal(queueLimit('2',3,6),2);assert.deepEqual(rotateQueue(['a','b','c','d'],3,3),['d','a','b']);});
+test('tenant slots default to twelve, respect an explicit cap and stay serial in legacy mode', async () => {
+  const originalMode = process.env.WHATSAPP_AI_QUEUE_V2;
+  const originalSlots = process.env.WHATSAPP_QUEUE_TENANTS;
+  const countStarted = async () => {
+    const shops = Array.from({ length: 15 }, (_, n) => String(n));
+    const service = new WhatsappService({}, { distinct: async () => [] },
+      { distinct: async () => shops, updateMany: async () => {} }, {}, {}, {});
+    service.readiness = () => ({ ready: true });
+    let started = 0;
+    service.processTenant = async () => { started++; };
+    await service.tick();
+    return started;
+  };
+  try {
+    process.env.WHATSAPP_AI_QUEUE_V2 = 'true';
+    delete process.env.WHATSAPP_QUEUE_TENANTS;
+    assert.equal(await countStarted(), 12);
+    process.env.WHATSAPP_QUEUE_TENANTS = '3';
+    assert.equal(await countStarted(), 3);
+    process.env.WHATSAPP_AI_QUEUE_V2 = 'false';
+    assert.equal(await countStarted(), 1);
+  } finally {
+    if (originalMode === undefined) delete process.env.WHATSAPP_AI_QUEUE_V2;
+    else process.env.WHATSAPP_AI_QUEUE_V2 = originalMode;
+    if (originalSlots === undefined) delete process.env.WHATSAPP_QUEUE_TENANTS;
+    else process.env.WHATSAPP_QUEUE_TENANTS = originalSlots;
+  }
+});
 test('RC10.1 parallel queue bounds active tasks, handles rejection and waits for all',async()=>{let running=0,peak=0,completed=0,errors=0;const gates=[deferred(),deferred(),deferred()];const job=parallelQueue([0,1,2],2,async i=>{running++;peak=Math.max(peak,running);try{await gates[i].promise;if(i===1)throw Error('test');completed++;}finally{running--;}},()=>errors++);await flush();assert.equal(peak,2);gates[1].resolve();await flush();assert.equal(running,2);gates[2].resolve();gates[0].resolve();await job;assert.equal(completed,2);assert.equal(errors,1);assert.equal(running,0);});
 test('RC10.1 timer can schedule a fast tenant again while a slow one is still active',async()=>{const slow=deferred(),log=[];const svc=new WhatsappService({}, {distinct:async()=>[]},{updateMany:async()=>{},distinct:async()=>['a','b']},{},{},{});svc.readiness=()=>({ready:true});svc.processTenant=async id=>{log.push(id);if(id==='a')await slow.promise;};await svc.tick(false);await flush();assert.deepEqual(log,['a','b']);await svc.tick(false);await flush();assert.deepEqual(log,['a','b','b']);slow.resolve();await flush();});
 test('RC10.1 tenant reservation is held until all conversation tasks settle',async()=>{const slow=deferred(),fast=deferred(),seen=[],releases=[];const svc=new WhatsappService({findOneAndUpdate:()=>chain(connection),updateOne:async(q,u)=>{releases.push({q,u});return{matchedCount:1};}},{},{aggregate:async pipeline=>{assert.equal(pipeline[0].$match.restaurantId,rid);assert.equal(pipeline[2].$group._id,'$conversationId');return[{_id:'c1'},{_id:'c2'}];}},{},{},{});svc.processConversation=async(_c,id)=>{seen.push(id);await(id==='c1'?slow.promise:fast.promise);};const job=svc.processTenant(rid,false);await flush();assert.deepEqual(seen,['c1','c2']);fast.resolve();await flush();assert.equal(releases.length,0);slow.resolve();await job;assert.equal(releases.length,1);assert.ok(releases[0].q.leaseOwner);assert.ok(releases[0].u.$unset.leaseUntil);});

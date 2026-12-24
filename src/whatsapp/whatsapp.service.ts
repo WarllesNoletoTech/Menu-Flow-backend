@@ -39,6 +39,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>;
   private wakeTimer?: ReturnType<typeof setTimeout>;
   private wakeDueAt=0;
+  private wakeRefillActive=false;
   private stopping=false;
   private busy = false;
   private scheduling?:Promise<void>;
@@ -64,14 +65,20 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   async onModuleDestroy() { this.stopping=true;if (this.timer) clearInterval(this.timer);if(this.wakeTimer)clearTimeout(this.wakeTimer);await this.scheduling;await Promise.allSettled([...this.activeTenants.values()]); }
   /** Coalesced wakeup after a durable inbox write/completed batch; the periodic sweep stays as fallback. */
-  private wakeQueue(delay=25){
+  private wakeQueue(delay=25,refillActive=true){
     if(!this.timer||this.stopping)return;
+    this.wakeRefillActive ||= refillActive;
     const boundedDelay=Number.isFinite(delay)?Math.max(25,delay):25;
     const due=Date.now()+boundedDelay;
     if(this.wakeTimer&&this.wakeDueAt<=due)return;
     if(this.wakeTimer)clearTimeout(this.wakeTimer);
     this.wakeDueAt=due;
-    this.wakeTimer=setTimeout(()=>{this.wakeTimer=undefined;this.wakeDueAt=0;void this.tick(false).catch(()=>this.logger.warn('WhatsApp: fila aguardando nova tentativa.'));},boundedDelay);this.wakeTimer.unref();
+    this.wakeTimer=setTimeout(()=>{
+      this.wakeTimer=undefined;this.wakeDueAt=0;
+      const refill=this.wakeRefillActive;
+      this.wakeRefillActive=false;
+      void this.tick(false,refill).catch(()=>this.logger.warn('WhatsApp: fila aguardando nova tentativa.'));
+    },boundedDelay);this.wakeTimer.unref();
   }
   private oid(value: string) {
     if (!/^[a-f0-9]{24}$/i.test(value || '')) throw new BadRequestException('Identificador inválido.');
@@ -415,16 +422,17 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       else{await this.conversations.updateOne(filter,{$set:{sessionCheckedAt:new Date(now)}},{timestamps:false});}
     }
   }
-  async tick(waitForBatch=true) {
-    if (queueEnabled()) return this.tickParallel(waitForBatch);
+  async tick(waitForBatch=true,refillActive=true) {
+    if (queueEnabled()) return this.tickParallel(waitForBatch,refillActive);
     return this.tickLegacy();
   }
-  private async tickParallel(waitForBatch:boolean) {
-    const capacity=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_TENANTS,3,6):1;
+  private async tickParallel(waitForBatch:boolean,refillActive:boolean) {
+    const capacity=queueEnabled()?queueLimit(process.env.WHATSAPP_QUEUE_TENANTS,12,12):1;
     if(this.stopping||!this.readiness().ready)return;
     // A durable arrival can use an idle lane without acquiring a second tenant lease.
     // The periodic tick also sees arrivals accepted by another application process.
-    for(const refill of this.activeTenantRefills.values())refill();
+    // A slot freed by an unrelated store doesn't make deferred conversations ready.
+    if(refillActive) for(const refill of this.activeTenantRefills.values())refill();
     if(this.busy||this.activeTenants.size>=capacity)return;
     this.busy=true;
     let endScan!:()=>void;
@@ -449,7 +457,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         const id=String(rid);
         let madeProgress=false;
         // A slow store keeps only its own slot. The next timer tick may fill other slots.
-        const job=Promise.resolve().then(()=>this.processTenant(rid,due.has(id))).then(progress=>{madeProgress=progress===true;}).catch(()=>{this.logger.warn('WhatsApp: falha na fila de estabelecimento.');}).finally(()=>{this.activeTenants.delete(id);if(madeProgress)this.wakeQueue();});
+        const job=Promise.resolve().then(()=>this.processTenant(rid,due.has(id))).then(progress=>{madeProgress=progress===true;}).catch(()=>{this.logger.warn('WhatsApp: falha na fila de estabelecimento.');}).finally(()=>{this.activeTenants.delete(id);if(madeProgress)this.wakeQueue(25,false);});
         this.activeTenants.set(id,job);launched.push(job);
       }
     }finally{this.busy=false;endScan();this.scheduling=undefined;}
@@ -525,8 +533,11 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
               let awaitingWake=false;
               try{
                 for(let i=0;i<4&&valid();i++){
-                  if(!await this.processConversation(connection,cid,valid)){awaitingWake=true;break;}
+                  const progress = await this.processConversation(connection,cid,valid);
+                  if(!progress){awaitingWake=true;break;}
                   madeProgress=true;
+                  // A new durable arrival can still wake the queue while the slot is released.
+                  if(progress==='sent-last-pending')break;
                 }
               }catch{awaitingWake=true;this.logger.warn('WhatsApp: falha na fila de conversa.');}
               finally{
@@ -560,12 +571,12 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   private async processConversation(connection:any,cid:Types.ObjectId,leaseValid:()=>boolean=()=>true){
     const scope={restaurantId:connection.restaurantId,conversationId:cid,status:'pending'};
     // Read the priority heads together, using the conversation's pending index.
-    // Each branch returns at most one row and shares the same ordering.
+    // The oldest branch returns a second row only to detect more pending work.
     const [heads] = await this.messages.aggregate<QueueHeads>([
       { $match: scope },
       { $sort: { createdAt: 1, _id: 1 } },
       { $facet: {
-        oldest: [{ $limit: 1 }],
+        oldest: [{ $limit: 2 }],
         urgentInput: [{ $match: { direction: 'IN', controlIntent: { $in: ['stop', 'handoff', 'forget'] } } }, { $limit: 1 }],
         urgentReply: [{ $match: { direction: 'OUT', controlReply: { $in: ['stop', 'handoff'] } } }, { $limit: 1 }],
         manual: [{ $match: { direction: 'OUT', source: 'MANUAL' } }, { $limit: 1 }],
@@ -605,13 +616,13 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
         message.turnStartedAt=start;
       }
       if(!leaseValid())return;
-      await this.process(connection,{...turn,...(turnOwner?{aiTurnOwner:turnOwner}:{})});
+      const outcome = await this.process(connection,{...turn,...(turnOwner?{aiTurnOwner:turnOwner}:{})});
       if(turn.direction==='IN')whatsappMetrics.increment('processed');
       if(turn.direction==='IN'){
         const completed=await this.messages.updateOne({restaurantId:connection.restaurantId,conversationId:cid,_id:turn._id,status:{$ne:'pending'}},{$unset:{turnReply:1,turnRetryAt:1,mediaId:1}},{timestamps:false});
         if((completed.matchedCount||completed.modifiedCount)&&turn.batchMemberKeys?.length)await this.messages.updateMany({restaurantId:connection.restaurantId,conversationId:cid,batchedInto:turn.key,status:'received'},{$set:messageRetention('received')},{timestamps:false});
       }
-      return true;
+      return outcome==='sent'&&heads.oldest.length===1?'sent-last-pending':true;
     }catch(error){
       if(!await this.ownsQueueTurn(connection,cid,turnOwner)){whatsappMetrics.increment('stale_turn');return;}
       if(error instanceof AiTurnSupersededError||(error as Error)?.name==='AiTurnSupersededError'){
@@ -694,7 +705,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       if(!connection._queueLease?.valid())throw new AiTurnSupersededError();
       const revisionFilter=revision===0?{$or:[{automationRevision:0},{automationRevision:{$exists:false}}]}:{automationRevision:revision};
       const [live,bound,control]=await Promise.all([
-        this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId,aiTurnOwner:owner,aiTurnExpiresAt:{$gt:new Date()},...revisionFilter}).lean(),
+        this.conversations.findOne({_id:c._id,restaurantId:connection.restaurantId,aiTurnOwner:owner,aiTurnExpiresAt:{$gt:new Date()},...revisionFilter}).select('human optedOut sessionClosedAt').lean(),
         this.connections.exists({_id:connection._id,restaurantId:connection.restaurantId,phoneNumberId:connection.phoneNumberId,enabled:true,leaseOwner:connection._queueLease.owner,leaseUntil:{$gt:new Date()}}),
         this.messages.exists({restaurantId:connection.restaurantId,conversationId:c._id,direction:'IN',status:'pending',key:{$ne:message.key},controlIntent:{$in:['stop','handoff','forget']},createdAt:{$gte:message.createdAt||new Date(0)}}),
       ]);
@@ -713,7 +724,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
     if(!connection._queueLease.valid())throw new AiTurnSupersededError();
     const automated=message.key.startsWith('bot:')||!!message.greetingMenuParentKey;
     const [live,bound,control]=await Promise.all([
-      this.conversations.findOne({_id:message.conversationId,restaurantId:connection.restaurantId}).select('+automationRevision').lean(),
+      this.conversations.findOne({_id:message.conversationId,restaurantId:connection.restaurantId}).select('phoneNumberId human optedOut +automationRevision').lean(),
       this.connections.exists({_id:connection._id,restaurantId:connection.restaurantId,phoneNumberId:connection.phoneNumberId,verifiedAt:{$exists:true},leaseOwner:connection._queueLease.owner,leaseUntil:{$gt:new Date()},...(automated?{enabled:true}:{})}),
       this.messages.exists({restaurantId:connection.restaurantId,conversationId:message.conversationId,direction:'IN',status:'pending',controlIntent:{$in:automated?['stop','handoff','forget']:['stop']}}),
     ]);
@@ -771,7 +782,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async tickLegacy() {
     // Compatibility flag keeps serial scheduling, without bypassing journals, leases and recovery.
-    return this.tickParallel(true);
+    return this.tickParallel(true,true);
   }
   // Called only while holding the existing restaurant lease. Persist membership on the oldest
   // message before consuming any member. A restart resumes that exact turn, not a new batch.
@@ -851,16 +862,29 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
   private async process(connection: any, message: any) {
     if(connection._queueLease&&!connection._queueLease.valid())throw new AiTurnSupersededError();
-    if (message.direction === 'IN' && message.sentAt) {
-      await this.conversations.updateOne({ _id: message.conversationId, restaurantId: connection.restaurantId }, { $max: { lastIncomingAt: message.sentAt } });
+    const conversationScope = { _id: message.conversationId, restaurantId: connection.restaurantId };
+    const conversationFields = '+audioPromptKey +aiTurnOwner +aiTurnExpiresAt +aiStateRevision +automationRevision';
+    const [initial, store] = await Promise.all([
+      this.conversations.findOne(conversationScope).select(conversationFields).lean(),
+      this.restaurants.findById(connection.restaurantId).lean(),
+    ]);
+    let c: any = initial;
+    // Recover a missing inbox timestamp after a partial write. The normal
+    // webhook path has already stored this timestamp or a more recent one.
+    if (c && message.direction === 'IN' && message.sentAt &&
+        (!c.lastIncomingAt || +new Date(c.lastIncomingAt) < +new Date(message.sentAt))) {
+      c = await this.conversations.findOneAndUpdate(conversationScope, { $max: { lastIncomingAt: message.sentAt } },
+        { returnDocument: 'after' }).select(conversationFields).lean();
     }
-    let c:any = await this.conversations.findOne({ _id: message.conversationId, restaurantId: connection.restaurantId }).select('+audioPromptKey +aiTurnOwner +aiTurnExpiresAt +aiStateRevision +automationRevision').lean();
-    const store = await this.restaurants.findById(connection.restaurantId).lean();
     if ((message.direction === 'IN' && !withinWindow(message.sentAt)) || !c || !store || store.blocked || c.phoneNumberId !== connection.phoneNumberId || !withinWindow(c.lastIncomingAt)) {
       await this.messages.updateOne({ _id: message._id }, { $set: { status: 'cancelled', ...messageRetention('cancelled'), error: 'Conversa indisponível, loja bloqueada ou janela encerrada.' } }); return;
     }
     if (message.direction === 'OUT') {
-      if(!await this.canSend(connection,message))return;
+      // Media preparation can write follow-up rows or upload to Meta. A plain
+      // text reply only needs the final ownership check just before sending.
+      const hasGreetingMedia = message.greetingMenuParentKey ||
+        (message.key.startsWith('bot:') && (message.greetingMenu || message.greetingMenus?.length));
+      if(hasGreetingMedia&&!await this.canSend(connection,message))return;
       const arrivalMatch = /^rappidex-arrival:([a-f0-9]{24})$/i.exec(message.key || '');
       if (arrivalMatch) {
         // Do not reopen a bot session or send an obsolete notice after completion/cancellation.
@@ -932,6 +956,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
           }}
         }catch{this.logger.warn('WhatsApp: falha no envio do cardápio; consulte o histórico.');}
       }
+      if ((sent.matchedCount || sent.modifiedCount) && followupKeys.length === 0) return 'sent';
       return;
     }
     if (await this.messages.exists({key:`bot:${message.key}`,restaurantId:connection.restaurantId})) {
